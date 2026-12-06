@@ -185,9 +185,202 @@ function cleanPlaceLabel(raw: string): string {
   if (s.endsWith('社區') && s.length >= 4) {
     s = s.slice(0, -2);
   }
-  if ((s.endsWith('公交站') || s.endsWith('招呼站')) && s.length > 4) {
+  if ((s.endsWith('公交站') || s.endsWith('招呼站') || s.endsWith('公車站')) && s.length > 4) {
     s = s.slice(0, -3);
   }
+  return s;
+}
+
+const MINOR_COMMERCIAL_OR_NOISE_RE =
+  /(?:有限公司|責任公司|集團|分公司|辦事處|門市部|專賣店|便利店|藥房|藥店|大藥房|牙科|診所|衛生室|衛生站|美容|美髮|理髮|餐飲|餐廳|小吃|奶茶|咖啡|旅館|賓館|招待所|網吧|網咖|棋牌室|停車場|洗車|維修|加油站|快遞|驛站|儲蓄所|營業廳|支行|物業|售樓處|售樓部|服務站|公廁|垃圾站|配電房|變電站)$/;
+
+const SENTENCE_OR_UNIT_NOISE_RE = /(?:的|與|及|之一|第[一二三四五六七八九十\d]+期|\d+號樓|\d+單元|\d+號院)/;
+
+const MAJOR_CIVIC_LANDMARK_RE =
+  /(?:公園|植物園|動物園|大學|學院|中學|附中|一中|二中|三中|四中|五中|六中|七中|八中|九中|十中|醫院|醫學院|圖書館|博物館|美術館|紀念館|科技館|文化館|展覽館|大劇院|劇院|音樂廳|體育館|體育場|奧體|體育中心|會展中心|博覽中心|市民中心|藝術中心|文化中心|文化宮|少年宮|寺|廟|祠|觀|塔|門|宮|壇|陵|古鎮|古城|火車站|高鐵站|客運站|機場|碼頭|廣場)$/;
+
+const UNIVERSITY_ABBR_MAP: Array<[RegExp, string]> = [
+  [/北京大學第三(?:附屬)?醫院/, '北醫三院'],
+  [/北京大學第一(?:附屬)?醫院/, '北大醫院'],
+  [/北京大學人民醫院/, '人民醫院'],
+  [/上海交通大學$/, '上海交大'],
+  [/上海交通大學.*校區$/, '交大校區'],
+  [/華東師範大學/, '華東師大'],
+  [/北京師範大學/, '北師大'],
+  [/華中師範大學/, '華中師大'],
+  [/南京師範大學/, '南師大'],
+  [/東北師範大學/, '東北師大'],
+  [/陝西師範大學/, '陝師大'],
+  [/華南師範大學/, '華南師大'],
+  [/中國科學技術大學/, '中科大'],
+  [/北京航空航天大學/, '北航'],
+  [/南京航空航天大學/, '南航'],
+  [/哈爾濱工業大學/, '哈工大'],
+  [/西安電子科技大學/, '西電'],
+  [/中國人民大學/, '人民大學'],
+  [/北京理工大學/, '北理工'],
+  [/華南理工大學/, '華南理工'],
+  [/大連理工大學/, '大連理工'],
+  [/電子科技大學/, '電子科大'],
+  [/中國海洋大學/, '海洋大學'],
+  [/同濟大學醫學院附屬/, ''],
+];
+
+function cjkLen(s: string): number {
+  return (s.match(/[\u4e00-\u9fff]/g) || []).length;
+}
+
+function isPureCjk(s: string): boolean {
+  return /^[\u4e00-\u9fff]+$/.test(s);
+}
+
+/**
+ * Distills verbose institution, civic landmark, road, or neighborhood names into crisp
+ * Mainland China metro station names (strictly 2–5 CJK chars preferred, max 6 CJK chars).
+ * Returns null if the name is commercial clutter or >6 chars without a meaningful short form.
+ */
+function distillMetroStationName(
+  raw: string,
+  role: 'landmark' | 'road' | 'geography'
+): string | null {
+  let s = cleanPlaceLabel(raw);
+  if (!s || s.length < 2 || isColdCodeName(s)) return null;
+
+  // Strip trailing parentheticals like "（北院區）", "(新館)" when stem >= 2 chars
+  s = s.replace(/(?:（[^）]*）|\([^)]*\))$/, '').trim();
+  if (!s || s.length < 2) return null;
+
+  if (MINOR_COMMERCIAL_OR_NOISE_RE.test(s) || SENTENCE_OR_UNIT_NOISE_RE.test(s)) {
+    return null;
+  }
+
+  if (role === 'road') {
+    s = s.replace(/(?:延伸段|延長段|連接線|輔路|高架快速路|高架橋|高架路|快速道路|快速路|支路)$/, (m, off) =>
+      off >= 2 ? '' : m
+    );
+    if (s.length > 5) {
+      s = s.replace(/(?:[一二三四五六七八九十]+|[0-9]+)段$/, '');
+    }
+    if (isPureCjk(s) && s.length > 6) {
+      return null;
+    }
+    return s.length >= 2 ? s : null;
+  }
+
+  // Known exact abbreviations
+  for (const [pat, repl] of UNIVERSITY_ABBR_MAP) {
+    if (pat.test(s)) {
+      if (repl) {
+        s = repl;
+      } else {
+        s = s.replace(pat, '');
+      }
+      break;
+    }
+  }
+
+  // Strip annex / campus / building-wing suffixes
+  s = s.replace(
+    /(?:[東西南北中]?校區|[東西南北中]?院區|分院|門診部|急診部|住院部|國際部|初中部|高中部|附小|主樓|綜合樓|教學樓|實驗樓|辦公樓|游泳館|網球館|羽毛球館|籃球場)$/,
+    (m, off) => (off >= 2 ? '' : m)
+  );
+
+  // Strip "(大學/醫學院)附屬" prefix -> e.g. "復旦大學附屬中山醫院" -> "中山醫院", "上海交通大學醫學院附屬瑞金醫院" -> "瑞金醫院"
+  s = s.replace(/^[\u4e00-\u9fff]{2,8}(?:大學|醫學院)(?:醫學院)?附屬(?=[\u4e00-\u9fff]{2,})/, '');
+  // Numbered affiliated hospital e.g. "中山大學附屬第一醫院" / "浙江大學醫學院附屬第一醫院" -> "中山一院" / "浙大一院"
+  s = s.replace(
+    /^([\u4e00-\u9fff]{2,4})大學(?:醫學院)?附屬第([一二三四五六七八九十])醫院$/,
+    (_, uni: string, num: string) => `${uni.slice(0, 2)}大${num}院`
+  );
+  // University-affiliated high schools e.g. "華師大附屬中學" -> "華師附中"
+  s = s.replace(
+    /^([\u4e00-\u9fff]{2,4})大學附屬(?:高級|初級|實驗)?中學$/,
+    (_, uni: string) => `${uni.slice(0, 2)}附中`
+  );
+
+  // Olympic / Exhibition / Cultural Sports Centers
+  if (/奧林匹克體育中心/.test(s)) {
+    s = '奧體中心';
+  } else if (/奧林匹克公園/.test(s) && s.length > 6) {
+    s = '奧林匹克公園';
+  } else if (/文化藝術中心/.test(s)) {
+    s = '文化中心';
+  } else if (/文化體育中心/.test(s)) {
+    s = '文體中心';
+  } else if (/市民活動中心|公共服務中心/.test(s)) {
+    s = '市民中心';
+  } else if (/國際會展中心/.test(s)) {
+    const pre = s.replace(/國際會展中心$/, '');
+    s = pre.length === 2 ? `${pre}會展` : '會展中心';
+  } else if (/國際博覽中心/.test(s)) {
+    s = '博覽中心';
+  } else if (/會展中心$/.test(s) && s.length > 6) {
+    s = '會展中心';
+  } else if (/體育中心$/.test(s) && s.length > 6) {
+    s = s.replace(/^[\u4e00-\u9fff]{2,3}(?:省|市|區|縣)/, '');
+    if (s.length > 6) s = '體育中心';
+  }
+
+  // Numbered & Senior Middle Schools: e.g. "北京市第八中學" -> "北京八中", "深圳高級中學" -> "深圳中學"
+  s = s.replace(
+    /^([\u4e00-\u9fff]{2,3})(?:省|市|區|縣)?第([一二三四五六七八九十]+)(?:高級|初級|實驗)?中學$/,
+    (_, loc: string, num: string) => `${loc.slice(0, 2)}${num}中`
+  );
+  s = s.replace(
+    /^([\u4e00-\u9fff]{2,4})(?:高級中學|完全中學)$/,
+    (_, stem: string) => `${stem.replace(/(?:省|市|區|縣)$/, '').slice(0, 2)}中學`
+  );
+
+  // Generic over-long specialized universities e.g. "北京理工大學" handled, "南京工業大學" -> "南京工大"
+  if (s.length > 5) {
+    s = s.replace(
+      /^([\u4e00-\u9fff]{2})(師範|理工|科技|醫科|財經|政法|工業|農業|林業|中醫藥)大學$/,
+      (_, loc: string, kind: string) => `${loc}${kind[0]}大`
+    );
+  }
+
+  // Strip leading administrative/rank prefixes ("國立/市立/XX省/XX市/XX區") when verbose (> 5 chars)
+  s = s.replace(/^(?:國立|市立|省立|區立|縣立)(?=[\u4e00-\u9fff]{3,})/, '');
+  if (s.length > 5) {
+    // First remove just the admin marker ("廣東省人民醫院" -> "省人民醫院" or "深圳市圖書館" -> "深圳圖書館")
+    if (/^[\u4e00-\u9fff]{2,3}省人民醫院$/.test(s)) {
+      s = '省人民醫院';
+    } else {
+      const dropAdminChar = s.replace(/^([\u4e00-\u9fff]{2,3})[省市區縣](?=[\u4e00-\u9fff]{3,})/, '$1');
+      if (dropAdminChar.length <= 6) {
+        s = dropAdminChar;
+      } else {
+        const dropFullPrefix = s.replace(/^[\u4e00-\u9fff]{2,4}(?:省|市|自治區|區|縣)(?=[\u4e00-\u9fff]{3,})/, '');
+        if (dropFullPrefix.length >= 3) s = dropFullPrefix;
+      }
+    }
+  }
+
+  // Compact verbose modifiers if still > 6 CJK chars (e.g. "人民第一中心醫院" -> "第一醫院", "朝陽城市森林公園" -> "朝陽公園")
+  if (isPureCjk(s) && s.length > 6) {
+    s = s.replace(/(?:城市|生態|中央|綜合|現代|國際|中心)/g, '');
+  }
+  if (isPureCjk(s) && s.length > 6) {
+    // Strip minor commercial suffixes on plazas/buildings only if prefix itself is meaningful (>=3)
+    const strippedBuilding = s.replace(/(?:大廈|大樓|廣場|中心)$/, '');
+    if (strippedBuilding.length >= 3 && strippedBuilding.length <= 5) {
+      s = strippedBuilding;
+    }
+  }
+
+  // Enforce strict Mainland metro character length (2..5 preferred, max 6 CJK chars)
+  if (isPureCjk(s)) {
+    if (s.length < 2 || s.length > 6) return null;
+  } else {
+    const cc = cjkLen(s);
+    if (cc > 0 && cc > 6) return null;
+    if (s.length < 2 || s.length > 14) return null;
+  }
+
+  if (MINOR_COMMERCIAL_OR_NOISE_RE.test(s) || SENTENCE_OR_UNIT_NOISE_RE.test(s)) {
+    return null;
+  }
+
   return s;
 }
 
@@ -250,7 +443,6 @@ function getRoadTierWeight(tier?: string): number {
  */
 function extractRoadKeyword(rawName: string): string {
   let s = cleanPlaceLabel(rawName);
-  // Strip Taiwanese/Mainland section suffixes and lane numbers
   s = s.replace(/(?:[一二三四五六七八九十]+|[0-9]+)段$/, '');
   s = s.replace(/\d+(?:巷|弄|號)$/, '');
   s = s.replace(/(?:高架快速路|快速道路|高架橋|高架路|快速路)$/, (m, off) =>
@@ -281,13 +473,13 @@ function combineIntersectionRoads(roadA: string, roadB: string): string | null {
   if (!kwA || !kwB || kwA.length < 2 || kwB.length < 2) return null;
   if (kwA === kwB || kwA.includes(kwB) || kwB.includes(kwA)) return null;
 
-  const isCjkA = /^[\u4e00-\u9fff]+$/.test(kwA);
-  const isCjkB = /^[\u4e00-\u9fff]+$/.test(kwB);
-  if (isCjkA && isCjkB) {
+  if (isPureCjk(kwA) && isPureCjk(kwB)) {
+    if (kwA.length + kwB.length <= 5) return `${kwA}${kwB}`;
     if (kwA.length + kwB.length <= 6) return `${kwA}${kwB}`;
-    return `${kwA.slice(0, 3)}${kwB.slice(0, 3)}`;
+    return `${kwA.slice(0, 2)}${kwB.slice(0, 2)}`;
   }
-  return `${kwA}·${kwB}`;
+  const joined = `${kwA}·${kwB}`;
+  return joined.length <= 12 ? joined : null;
 }
 
 interface IntersectionHit {
@@ -641,8 +833,13 @@ function ensureUniqueStationName(
     ) {
       continue;
     }
-    const combo = `${base}·${cleanHint}`;
-    if (!used.has(combo)) return combo;
+    const kwHint = extractRoadKeyword(cleanHint);
+    const shortHint = kwHint.length >= 2 && kwHint.length <= 3 ? kwHint : cleanHint.slice(0, 2);
+    const combo =
+      isPureCjk(base) && isPureCjk(shortHint) && base.length + shortHint.length <= 6
+        ? `${base}${shortHint}`
+        : `${base.slice(0, 3)}·${shortHint.slice(0, 2)}`;
+    if (!used.has(combo) && cjkLen(combo) <= 6) return combo;
   }
 
   if (allowDirectionalExit) {
@@ -818,6 +1015,7 @@ interface LandmarkItem {
   name: string;
   distM: number;
   band: DistanceBand;
+  isMajorCivic: boolean;
   isBuilding: boolean;
   isBusStop: boolean;
   isMajorExitAnchor: boolean;
@@ -830,6 +1028,7 @@ interface RankedSpatialCandidate {
   label: string;
   band: DistanceBand;
   distM: number;
+  isMajorCivic?: boolean;
   baseScore: number;
   roots: string[];
   roadA?: string;
@@ -878,37 +1077,40 @@ function collectSpatialFeatures600m(
 
   const landmarksMap = new Map<
     string,
-    { distM: number; isBuilding: boolean; isBusStop: boolean; isMajorExitAnchor: boolean }
+    { distM: number; isMajorCivic: boolean; isBuilding: boolean; isBusStop: boolean; isMajorExitAnchor: boolean }
   >();
   const addLandmark = (
     rawName: string | undefined,
     distM: number,
-    opts: { isBuilding?: boolean; isBusStop?: boolean; isMajorExitAnchor?: boolean } = {}
+    opts: { isMajorCivic?: boolean; isBuilding?: boolean; isBusStop?: boolean; isMajorExitAnchor?: boolean } = {}
   ) => {
     if (!rawName || distM > 600) return;
-    const clean = cleanPlaceLabel(rawName);
-    if (!clean || clean.length < 2 || clean.length > 16 || isColdCodeName(clean)) return;
-    if (/(?:停車場|收費站|公廁|垃圾站|配電房|變電站)$/.test(clean)) return;
-    // Deprioritize generic corporate shells unless they are right at the click (<= 110m)
-    if (distM > 110 && /(?:有限公司|寫字樓|辦公樓)$/.test(clean)) return;
+    const distilled = distillMetroStationName(rawName, 'landmark');
+    if (!distilled) return;
 
-    const prev = landmarksMap.get(clean);
-    if (!prev || distM < prev.distM) {
-      landmarksMap.set(clean, {
-        distM,
-        isBuilding: Boolean(opts.isBuilding && (!prev || prev.isBuilding)),
+    const inferredMajor =
+      !opts.isBusStop &&
+      Boolean(opts.isMajorCivic || MAJOR_CIVIC_LANDMARK_RE.test(distilled));
+
+    const prev = landmarksMap.get(distilled);
+    if (!prev || distM < prev.distM || (inferredMajor && !prev.isMajorCivic && distM <= prev.distM + 80)) {
+      landmarksMap.set(distilled, {
+        distM: prev ? Math.min(distM, prev.distM) : distM,
+        isMajorCivic: Boolean(inferredMajor || prev?.isMajorCivic),
+        isBuilding: Boolean(opts.isBuilding && !inferredMajor && (!prev || prev.isBuilding)),
         isBusStop: Boolean(opts.isBusStop && (!prev || prev.isBusStop)),
         isMajorExitAnchor: Boolean(
           opts.isMajorExitAnchor ||
+            inferredMajor ||
             prev?.isMajorExitAnchor ||
-            /(?:火車站|車站|機場|公園|大學|廣場|醫院)$/.test(clean)
+            /(?:火車站|車站|機場|公園|大學|廣場|醫院)$/.test(distilled)
         ),
       });
     }
   };
 
   if (cachedGeo?.landmark) {
-    addLandmark(cachedGeo.landmark, 32, { isMajorExitAnchor: true });
+    addLandmark(cachedGeo.landmark, 32, { isMajorCivic: true, isMajorExitAnchor: true });
   }
   if (cachedGeo?.buildingName) {
     addLandmark(cachedGeo.buildingName, 22, { isBuilding: true });
@@ -920,12 +1122,12 @@ function collectSpatialFeatures600m(
       if (actualDistM > 600) continue;
       if (p.category === 'building') {
         if (actualDistM <= 240) {
-          addLandmark(p.name, actualDistM, { isBuilding: true });
+          addLandmark(p.name, actualDistM, { isMajorCivic: Boolean(p.isMajorCivic), isBuilding: true });
         }
       } else if (p.category === 'facility' || p.category === 'landmark') {
-        addLandmark(p.name, actualDistM, { isMajorExitAnchor: true });
-      } else if (p.category === 'transit' && actualDistM <= 280) {
-        addLandmark(p.name, actualDistM + 35, { isBusStop: true });
+        addLandmark(p.name, actualDistM, { isMajorCivic: Boolean(p.isMajorCivic), isMajorExitAnchor: true });
+      } else if (p.category === 'transit' && actualDistM <= 260) {
+        addLandmark(p.name, actualDistM + 40, { isBusStop: true });
       }
     }
   }
@@ -933,21 +1135,30 @@ function collectSpatialFeatures600m(
   for (const op of getNearbyLocalOsmPlaces(map, wx, wy, r600px)) {
     const distM = op.dist * mPerPx;
     if (op.kind === 'facility' || op.kind === 'landmark') {
-      addLandmark(op.name, distM, { isMajorExitAnchor: true });
-    } else if (op.kind === 'transit' && distM <= 250) {
-      addLandmark(op.name, distM + 40, { isBusStop: true });
+      addLandmark(op.name, distM, {
+        isMajorCivic: op.kind === 'landmark' || MAJOR_CIVIC_LANDMARK_RE.test(op.name),
+        isMajorExitAnchor: true,
+      });
+    } else if (op.kind === 'transit' && distM <= 240) {
+      addLandmark(op.name, distM + 45, { isBusStop: true });
     }
   }
 
   for (const poi of map.pois) {
     const dist = Math.hypot(wx - poi.x, wy - poi.y);
     if (dist <= r600px) {
+      const majorPoi =
+        poi.kind === 'rail' ||
+        poi.kind === 'airport' ||
+        poi.kind === 'park' ||
+        poi.kind === 'university' ||
+        poi.kind === 'hospital' ||
+        poi.kind === 'civic' ||
+        poi.kind === 'museum' ||
+        MAJOR_CIVIC_LANDMARK_RE.test(poi.name);
       addLandmark(poi.name, dist * mPerPx, {
-        isMajorExitAnchor:
-          poi.kind === 'rail' ||
-          poi.kind === 'airport' ||
-          poi.kind === 'park' ||
-          poi.kind === 'university',
+        isMajorCivic: majorPoi,
+        isMajorExitAnchor: majorPoi,
       });
     }
   }
@@ -956,24 +1167,31 @@ function collectSpatialFeatures600m(
   for (const gp of gazetteer) {
     const dist = Math.hypot(wx - gp.x, wy - gp.y);
     if (dist <= r600px && gp.kind === 'landmark') {
-      addLandmark(gp.name, dist * mPerPx, { isMajorExitAnchor: true });
+      addLandmark(gp.name, dist * mPerPx, { isMajorCivic: true, isMajorExitAnchor: true });
     }
   }
 
-  // Sort strictly by Band (0–150m > 150–350m > 350–600m), then civic > building > bus_stop, then distance
+  // Prioritize verified major civic landmarks (parks, schools, hospitals, museums, stadiums, hubs, temples)
+  // within 350m, preferring concise 2–5 char names
   const landmarks: LandmarkItem[] = Array.from(landmarksMap.entries())
     .map(([name, meta]) => ({
       name,
       distM: meta.distM,
       band: getDistanceBand(meta.distM),
+      isMajorCivic: meta.isMajorCivic,
       isBuilding: meta.isBuilding,
       isBusStop: meta.isBusStop,
       isMajorExitAnchor: meta.isMajorExitAnchor,
     }))
     .sort((a, b) => {
+      const aMaj350 = a.isMajorCivic && a.distM <= 350 ? 0 : 1;
+      const bMaj350 = b.isMajorCivic && b.distM <= 350 ? 0 : 1;
+      if (aMaj350 !== bMaj350) return aMaj350 - bMaj350;
       if (a.band !== b.band) return a.band - b.band;
-      const aCost = a.distM + (a.isBusStop ? 48 : a.isBuilding ? 18 : 0);
-      const bCost = b.distM + (b.isBusStop ? 48 : b.isBuilding ? 18 : 0);
+      const aLenBonus = isPureCjk(a.name) && a.name.length <= 5 ? -15 : 0;
+      const bLenBonus = isPureCjk(b.name) && b.name.length <= 5 ? -15 : 0;
+      const aCost = a.distM + (a.isBusStop ? 95 : a.isBuilding ? 35 : 0) + aLenBonus;
+      const bCost = b.distM + (b.isBusStop ? 95 : b.isBuilding ? 35 : 0) + bLenBonus;
       return aCost - bCost;
     });
 
@@ -981,8 +1199,8 @@ function collectSpatialFeatures600m(
   const bridgesMap = new Map<string, number>();
   const addBridge = (raw: string | undefined, distM: number) => {
     if (!raw || distM > 600) return;
-    const clean = cleanPlaceLabel(raw);
-    if (!clean || clean.length < 2 || isColdCodeName(clean)) return;
+    const clean = distillMetroStationName(raw, 'geography');
+    if (!clean) return;
     const prev = bridgesMap.get(clean);
     if (prev === undefined || distM < prev) bridgesMap.set(clean, distM);
   };
@@ -1001,8 +1219,8 @@ function collectSpatialFeatures600m(
   const microMap = new Map<string, number>();
   const addMicro = (raw: string | undefined, distM: number) => {
     if (!raw || distM > 600) return;
-    const clean = cleanPlaceLabel(raw);
-    if (!clean || clean.length < 2 || isColdCodeName(clean)) return;
+    const clean = distillMetroStationName(raw, 'geography');
+    if (!clean) return;
     const prev = microMap.get(clean);
     if (prev === undefined || distM < prev) microMap.set(clean, distM);
   };
@@ -1027,8 +1245,8 @@ function collectSpatialFeatures600m(
   const waterwayMap = new Map<string, number>();
   const addWaterway = (raw: string | undefined, distM: number) => {
     if (!raw || distM > 600) return;
-    const clean = cleanPlaceLabel(raw);
-    if (!clean || clean.length < 2 || isColdCodeName(clean)) return;
+    const clean = distillMetroStationName(raw, 'geography');
+    if (!clean) return;
     const prev = waterwayMap.get(clean);
     if (prev === undefined || distM < prev) waterwayMap.set(clean, distM);
   };
@@ -1044,11 +1262,11 @@ function collectSpatialFeatures600m(
     addWaterway(gf.name, gf.distM);
   }
 
-  // 4. Single roads within 600m (preserving alleys / branch roads right at 0–150m!)
+  // 4. Single roads within 600m (distilled to <= 6 chars cleanly)
   const singleRoadMap = new Map<string, { distM: number; tierWeight: number; isAlley: boolean }>();
   if (cachedGeo?.road && isValidStreetName(cachedGeo.road) && !isHighwayCode(cachedGeo.road)) {
-    const rc = cleanPlaceLabel(cachedGeo.road);
-    if (rc.length >= 2) {
+    const rc = distillMetroStationName(cachedGeo.road, 'road');
+    if (rc) {
       singleRoadMap.set(rc, {
         distM: 20,
         tierWeight: 1.0,
@@ -1058,20 +1276,23 @@ function collectSpatialFeatures600m(
   }
   for (const nr of nearbyRoads) {
     if (nr.isCode || nr.isBridge) continue;
-    const prev = singleRoadMap.get(nr.name);
+    const rc = distillMetroStationName(nr.name, 'road');
+    if (!rc) continue;
+    const prev = singleRoadMap.get(rc);
     if (!prev || nr.distM < prev.distM) {
-      singleRoadMap.set(nr.name, {
+      singleRoadMap.set(rc, {
         distM: nr.distM,
         tierWeight: nr.tierWeight,
-        isAlley: nr.tierWeight <= 0.8 || /(?:巷|弄|胡同|里|支路)$/.test(nr.name),
+        isAlley: nr.tierWeight <= 0.8 || /(?:巷|弄|胡同|里|支路)$/.test(rc),
       });
     }
   }
   for (const gp of gazetteer) {
     if (gp.kind !== 'road') continue;
     const distM = Math.hypot(wx - gp.x, wy - gp.y) * mPerPx;
-    if (distM <= 600 && !singleRoadMap.has(gp.name)) {
-      singleRoadMap.set(gp.name, { distM, tierWeight: 0.9, isAlley: false });
+    const rc = distillMetroStationName(gp.name, 'road');
+    if (rc && distM <= 600 && !singleRoadMap.has(rc)) {
+      singleRoadMap.set(rc, { distM, tierWeight: 0.9, isAlley: false });
     }
   }
 
@@ -1099,7 +1320,7 @@ function collectSpatialFeatures600m(
 
   const subdistrict =
     cachedGeo?.subdistrict && !isColdCodeName(cachedGeo.subdistrict)
-      ? cleanPlaceLabel(cachedGeo.subdistrict)
+      ? distillMetroStationName(cachedGeo.subdistrict, 'geography') ?? undefined
       : undefined;
 
   const hints: string[] = [];
@@ -1135,13 +1356,13 @@ export function generateEngineeringCode(existingStations: Station[]): string {
 }
 
 /**
- * Generates 3 spatially sensitive, multi-angle station name proposals around (wx, wy)
- * using a strict tiered radius search:
- *   - Band 0 (0–150m): near-core building/gate, close intersection, alley, bridge, or local landmark
- *   - Band 1 (150–350m): nearest cross-road intersection, market/facility, neighborhood, or corridor combo
- *   - Band 2 (350–600m): far supplementary reference ONLY when 0–350m yields no distinct feature
- * Enforces anti-collision against duplicate/overly-similar adjacent stations and ensures
- * the 3 proposals represent distinct naming angles (road/intersection vs landmark/building vs neighborhood/waterway).
+ * Generates 3 concise (2–5 chars, max 6 chars) Mainland-metro-style station name proposals:
+ *   - Balances ~5:5 between Civic Landmarks (when a major park/school/hospital/museum/stadium/temple/hub
+ *     lies within 350m) and Cross-Road Intersections / Traditional Settlements.
+ *   - Strictly allocates 3 diverse proposal sources whenever available:
+ *       1) Distilled Civic Landmark / Public Facility
+ *       2) Cross-Road Intersection or Main Arterial
+ *       3) Traditional Neighborhood / Old Settlement / Bridge / Waterway
  */
 export function suggestStationNameCandidates(
   map: CityMap,
@@ -1157,20 +1378,36 @@ export function suggestStationNameCandidates(
   const seenBaseInPool = new Set<string>();
 
   const pushCandidate = (cand: Omit<RankedSpatialCandidate, 'roots'>) => {
-    const clean = cleanPlaceLabel(cand.name);
-    if (!clean || clean.length < 2 || isColdCodeName(clean)) return;
-    const base = stripStationSuffix(clean);
+    if (!cand.name || cand.name.length < 2 || isColdCodeName(cand.name)) return;
+    if (isPureCjk(cand.name) && cand.name.length > 6) return;
+    const base = stripStationSuffix(cand.name);
     const dedupeKey = `${cand.angle}_${base}`;
     if (seenBaseInPool.has(dedupeKey)) return;
     seenBaseInPool.add(dedupeKey);
     pool.push({
       ...cand,
-      name: clean,
-      roots: extractStemTokens(clean),
+      roots: extractStemTokens(cand.name),
     });
   };
 
-  // Angle 1: Intersections, close alleys/side streets, long-road cross-differentiation, single roads
+  // Angle 1: Distilled Civic Landmarks, Public Facilities, Historic Temples & Hubs (boosted inside 350m)
+  for (const lm of search.landmarks) {
+    const typePenalty = lm.isMajorCivic ? -60 : lm.isBusStop ? 260 : lm.isBuilding ? 120 : 40;
+    const label = lm.isMajorCivic ? '地標設施' : lm.isBuilding ? '近距建築' : lm.isBusStop ? '公車站' : '設施';
+    pushCandidate({
+      name: lm.name,
+      sourceType: 'landmark',
+      angle: 'landmark',
+      label,
+      band: lm.band,
+      distM: lm.distM,
+      isMajorCivic: lm.isMajorCivic,
+      baseScore: lm.band * 1000 + lm.distM + typePenalty + (isPureCjk(lm.name) && lm.name.length <= 5 ? -15 : 0),
+      allowDirExit: lm.isMajorExitAnchor && search.singleRoads.length > 0,
+    });
+  }
+
+  // Angle 2: Cross-Road Intersections & Main Arterials
   for (const inter of search.intersections) {
     const band = getDistanceBand(inter.distM);
     pushCandidate({
@@ -1180,58 +1417,20 @@ export function suggestStationNameCandidates(
       label: '路口',
       band,
       distM: inter.distM,
-      baseScore: band * 1000 + inter.score,
+      baseScore: band * 1000 + inter.score + 45,
       roadA: inter.roadA,
       roadB: inter.roadB,
       allowDirExit: false,
     });
   }
 
-  // Synthesize long-road + nearby distinct anchor combos (0–280m) so consecutive stations along
-  // the same long avenue differentiate naturally even when a pure intersection isn't present
-  const anchorRoad = search.singleRoads[0];
-  if (anchorRoad && anchorRoad.distM <= 260) {
-    const roadKw = extractRoadKeyword(anchorRoad.name);
-    const localAnchors: Array<{ name: string; distM: number }> = [
-      ...search.landmarks.filter((l) => l.distM <= 260 && !l.isBusStop).map((l) => ({ name: l.name, distM: l.distM })),
-      ...search.microPlaces.filter((m) => m.distM <= 280).map((m) => ({ name: m.name, distM: m.distM })),
-      ...search.bridges.filter((b) => b.distM <= 280).map((b) => ({ name: b.name, distM: b.distM })),
-      ...search.landmarks.filter((l) => l.distM <= 220 && l.isBusStop).map((l) => ({ name: l.name, distM: l.distM })),
-    ];
-    for (const anch of localAnchors.slice(0, 4)) {
-      const anchClean = cleanPlaceLabel(anch.name);
-      if (
-        !anchClean ||
-        anchClean.includes(roadKw) ||
-        roadKw.includes(anchClean) ||
-        anchClean.length > 8 ||
-        roadKw.length < 2
-      ) {
-        continue;
-      }
-      const comboName = `${roadKw}·${anchClean}`;
-      const comboBand = getDistanceBand(Math.max(anchorRoad.distM, anch.distM));
-      pushCandidate({
-        name: comboName,
-        sourceType: 'compound',
-        angle: 'road',
-        label: '路段',
-        band: comboBand,
-        distM: anch.distM,
-        baseScore: comboBand * 1000 + anch.distM + 75,
-        allowDirExit: false,
-      });
-    }
-  }
-
   for (const sr of search.singleRoads) {
-    // Immediate narrow alley / secondary road within 150m is more location-specific than distant far roads
-    const effective = sr.distM / sr.tierWeight + (sr.isAlley && sr.band === 0 ? 55 : 135);
+    const effective = sr.distM / sr.tierWeight + (sr.isAlley && sr.band === 0 ? 110 : 195);
     pushCandidate({
       name: sr.name,
       sourceType: 'road',
       angle: 'road',
-      label: sr.isAlley && sr.band === 0 ? '巷弄' : '路名',
+      label: sr.tierWeight >= 0.95 ? '主幹道' : sr.isAlley && sr.band === 0 ? '巷弄' : '路名',
       band: sr.band,
       distM: sr.distM,
       baseScore: sr.band * 1000 + effective,
@@ -1239,29 +1438,7 @@ export function suggestStationNameCandidates(
     });
   }
 
-  // Angle 2: Near-core buildings, gates, civic landmarks, facilities & local bus stops
-  for (const lm of search.landmarks) {
-    const typePenalty = lm.isBusStop ? 65 : lm.isBuilding ? 22 : 0;
-    const label = lm.isBuilding
-      ? '近距建築'
-      : lm.band === 0
-      ? '近距地標'
-      : lm.isBusStop
-      ? '站點'
-      : '地標';
-    pushCandidate({
-      name: lm.name,
-      sourceType: 'landmark',
-      angle: 'landmark',
-      label,
-      band: lm.band,
-      distM: lm.distM,
-      baseScore: lm.band * 1000 + lm.distM + typePenalty,
-      allowDirExit: lm.isMajorExitAnchor && search.singleRoads.length > 0,
-    });
-  }
-
-  // Angle 3: Bridges, Micro-places / Traditional Settlements & Waterways
+  // Angle 3: Traditional Settlements, Old Place Names, Bridges & Waterways
   for (const br of search.bridges) {
     pushCandidate({
       name: br.name,
@@ -1270,7 +1447,7 @@ export function suggestStationNameCandidates(
       label: '橋梁',
       band: br.band,
       distM: br.distM,
-      baseScore: br.band * 1000 + br.distM + 8,
+      baseScore: br.band * 1000 + br.distM + 20,
       allowDirExit: false,
     });
   }
@@ -1279,10 +1456,10 @@ export function suggestStationNameCandidates(
       name: mp.name,
       sourceType: 'settlement',
       angle: 'geography',
-      label: mp.band === 0 ? '街區' : '聚落',
+      label: '片區',
       band: mp.band,
       distM: mp.distM,
-      baseScore: mp.band * 1000 + mp.distM + 26,
+      baseScore: mp.band * 1000 + mp.distM + 35,
       allowDirExit: false,
     });
   }
@@ -1294,7 +1471,7 @@ export function suggestStationNameCandidates(
       label: '水系',
       band: ww.band,
       distM: ww.distM,
-      baseScore: ww.band * 1000 + ww.distM + 48,
+      baseScore: ww.band * 1000 + ww.distM + 60,
       allowDirExit: false,
     });
   }
@@ -1314,73 +1491,93 @@ export function suggestStationNameCandidates(
       return {
         ...item,
         blocked: col.blocked,
+        nearbySimilar: col.nearbySimilarPenalty > 200,
         finalScore: item.baseScore + col.nearbySimilarPenalty,
       };
     })
     .filter((item) => !item.blocked)
     .sort((a, b) => a.finalScore - b.finalScore);
 
-  const proposals: StationNameProposal[] = [];
+  const pickBestForAngle = (
+    angle: CandidateAngle,
+    pickedNames: Set<string>,
+    pickedRoots: Set<string>,
+    avoidRootOverlap: boolean
+  ) => {
+    for (const c of evaluated) {
+      if (c.angle !== angle || pickedNames.has(c.name)) continue;
+      if (avoidRootOverlap && !c.roadA && !c.roadB && c.roots.some((r) => pickedRoots.has(r))) {
+        continue;
+      }
+      return c;
+    }
+    return null;
+  };
+
   const pickedNames = new Set<string>();
-  const usedAngles = new Set<CandidateAngle>();
-  const pickedRootTokens = new Set<string>();
-
-  const sharesPickedRoot = (cand: { roots: string[]; roadA?: string; roadB?: string }) => {
-    // Allow distinct 2-road intersection even if one road matches another proposal's road name
-    if (cand.roadA && cand.roadB) return false;
-    return cand.roots.some((r) => pickedRootTokens.has(r));
+  const pickedRoots = new Set<string>();
+  const markPicked = (c: (typeof evaluated)[number]) => {
+    pickedNames.add(c.name);
+    for (const r of c.roots) pickedRoots.add(r);
   };
 
-  const acceptCandidate = (cand: (typeof evaluated)[number]) => {
-    if (pickedNames.has(cand.name) || proposals.length >= 3) return;
-    pickedNames.add(cand.name);
-    usedAngles.add(cand.angle);
-    for (const r of cand.roots) pickedRootTokens.add(r);
-    proposals.push({
-      name: cand.name,
-      sourceType: cand.sourceType,
-      label: cand.label,
-    });
-  };
+  // Pick top non-colliding representative from each of the 3 distinct sources
+  const bestLandmark = pickBestForAngle('landmark', pickedNames, pickedRoots, false);
+  if (bestLandmark) markPicked(bestLandmark);
+  const bestRoad = pickBestForAngle('road', pickedNames, pickedRoots, true) ?? pickBestForAngle('road', pickedNames, pickedRoots, false);
+  if (bestRoad) markPicked(bestRoad);
+  const bestGeo = pickBestForAngle('geography', pickedNames, pickedRoots, true) ?? pickBestForAngle('geography', pickedNames, pickedRoots, false);
+  if (bestGeo) markPicked(bestGeo);
 
-  // Pass 1: Pick Candidate #1 (overall best strictly respecting Band 0 -> Band 1 -> Band 2 & anti-collision)
-  if (evaluated[0]) {
-    acceptCandidate(evaluated[0]);
+  // Determine whether a clean Major Civic Landmark exists within 350m (drives ~5:5 landmark vs road/settlement split)
+  const hasMajorLandmarkWithin350m = Boolean(
+    bestLandmark && bestLandmark.isMajorCivic && bestLandmark.distM <= 350 && !bestLandmark.nearbySimilar
+  );
+
+  // Order proposals so proposals[0] (default station name) selects the Major Civic Landmark when within 350m,
+  // or falls back to Cross-Road / Settlement when no major civic landmark is within 350m,
+  // while keeping the 3 sources strictly diversified across the 3 chips!
+  const orderedRaw: Array<(typeof evaluated)[number]> = [];
+  if (hasMajorLandmarkWithin350m) {
+    if (bestLandmark) orderedRaw.push(bestLandmark);
+    if (bestRoad) orderedRaw.push(bestRoad);
+    if (bestGeo) orderedRaw.push(bestGeo);
+  } else {
+    const primaryNonLandmark =
+      bestGeo && (!bestRoad || bestGeo.finalScore < bestRoad.finalScore) ? bestGeo : bestRoad;
+    if (primaryNonLandmark) orderedRaw.push(primaryNonLandmark);
+    if (bestLandmark) orderedRaw.push(bestLandmark);
+    if (primaryNonLandmark === bestRoad && bestGeo) orderedRaw.push(bestGeo);
+    else if (primaryNonLandmark === bestGeo && bestRoad) orderedRaw.push(bestRoad);
   }
 
-  // Pass 2: Enforce angle diversity for Proposals #2 and #3 (remaining unused angles with non-overlapping stems)
-  for (const cand of evaluated) {
-    if (proposals.length >= 3) break;
-    if (usedAngles.has(cand.angle)) continue;
-    if (sharesPickedRoot(cand)) continue;
-    acceptCandidate(cand);
+  const proposals: StationNameProposal[] = orderedRaw.map((c) => ({
+    name: c.name,
+    sourceType: c.sourceType,
+    label: c.label,
+  }));
+
+  // Backfill if one of the 3 sources had no valid features within 600m
+  if (proposals.length < 3) {
+    for (const cand of evaluated) {
+      if (proposals.length >= 3) break;
+      if (pickedNames.has(cand.name)) continue;
+      if (!cand.roadA && !cand.roadB && cand.roots.some((r) => pickedRoots.has(r))) continue;
+      markPicked(cand);
+      proposals.push({ name: cand.name, sourceType: cand.sourceType, label: cand.label });
+    }
+    for (const cand of evaluated) {
+      if (proposals.length >= 3) break;
+      if (pickedNames.has(cand.name)) continue;
+      markPicked(cand);
+      proposals.push({ name: cand.name, sourceType: cand.sourceType, label: cand.label });
+    }
   }
 
-  // Pass 3: If an angle had only root-sharing matches, still prefer an unused angle before repeating angles
-  for (const cand of evaluated) {
-    if (proposals.length >= 3) break;
-    if (usedAngles.has(cand.angle)) continue;
-    acceptCandidate(cand);
-  }
-
-  // Pass 4: Backfill remaining slots (when < 2 angles exist locally) using next distinct unpicked hits
-  for (const cand of evaluated) {
-    if (proposals.length >= 3) break;
-    if (pickedNames.has(cand.name)) continue;
-    if (sharesPickedRoot(cand)) continue;
-    acceptCandidate(cand);
-  }
-  for (const cand of evaluated) {
-    if (proposals.length >= 3) break;
-    if (pickedNames.has(cand.name)) continue;
-    acceptCandidate(cand);
-  }
-
-  // Pass 5: Subdistrict / unique fallback if 600m search was completely empty or every hit collided
   if (proposals.length < 3) {
     const usedNames = new Set(existingStations.map((s) => s.name.trim()));
     if (search.subdistrict && !pickedNames.has(search.subdistrict) && !usedNames.has(search.subdistrict)) {
-      proposals.push({ name: search.subdistrict, sourceType: 'settlement', label: '街區' });
+      proposals.push({ name: search.subdistrict, sourceType: 'settlement', label: '片區' });
       pickedNames.add(search.subdistrict);
     }
   }

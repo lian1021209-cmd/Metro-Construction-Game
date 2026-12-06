@@ -978,6 +978,9 @@ function classifyOsmPlaceKind(tags: Record<string, string>): LocalOsmPlace['kind
     tags.historic ||
     tags.tourism === 'attraction' ||
     tags.tourism === 'viewpoint' ||
+    tags.tourism === 'theme_park' ||
+    tags.tourism === 'zoo' ||
+    tags.tourism === 'gallery' ||
     tags.aeroway === 'terminal' ||
     tags.place === 'square' ||
     tags.man_made === 'bridge' ||
@@ -999,6 +1002,9 @@ function classifyOsmPlaceKind(tags: Record<string, string>): LocalOsmPlace['kind
     tags.amenity === 'museum' ||
     tags.amenity === 'theatre' ||
     tags.amenity === 'arts_centre' ||
+    tags.amenity === 'exhibition_centre' ||
+    tags.amenity === 'conference_centre' ||
+    tags.amenity === 'convention_centre' ||
     tags.amenity === 'marketplace' ||
     tags.amenity === 'townhall' ||
     tags.amenity === 'community_centre' ||
@@ -1017,6 +1023,7 @@ function classifyOsmPlaceKind(tags: Record<string, string>): LocalOsmPlace['kind
     tags.railway === 'station' ||
     tags.railway === 'halt' ||
     tags.tourism === 'museum' ||
+    tags.tourism === 'exhibition_centre' ||
     tags.building === 'hospital' ||
     tags.building === 'university' ||
     tags.building === 'school' ||
@@ -1026,6 +1033,45 @@ function classifyOsmPlaceKind(tags: Record<string, string>): LocalOsmPlace['kind
     return 'facility';
   }
   return 'neighborhood';
+}
+
+function isMajorCivicOsmTags(tags: Record<string, string>): boolean {
+  return Boolean(
+    tags.leisure === 'park' ||
+      tags.leisure === 'garden' ||
+      tags.leisure === 'stadium' ||
+      tags.leisure === 'sports_centre' ||
+      tags.amenity === 'university' ||
+      tags.amenity === 'college' ||
+      tags.amenity === 'school' ||
+      tags.amenity === 'hospital' ||
+      tags.amenity === 'library' ||
+      tags.amenity === 'museum' ||
+      tags.amenity === 'theatre' ||
+      tags.amenity === 'arts_centre' ||
+      tags.amenity === 'exhibition_centre' ||
+      tags.amenity === 'conference_centre' ||
+      tags.amenity === 'convention_centre' ||
+      tags.amenity === 'place_of_worship' ||
+      tags.amenity === 'bus_station' ||
+      tags.amenity === 'ferry_terminal' ||
+      tags.amenity === 'townhall' ||
+      tags.tourism === 'museum' ||
+      tags.tourism === 'attraction' ||
+      tags.tourism === 'gallery' ||
+      tags.tourism === 'theme_park' ||
+      tags.tourism === 'zoo' ||
+      tags.tourism === 'exhibition_centre' ||
+      tags.historic ||
+      tags.railway === 'station' ||
+      tags.railway === 'halt' ||
+      tags.aeroway === 'terminal' ||
+      tags.place === 'square' ||
+      tags.building === 'hospital' ||
+      tags.building === 'university' ||
+      tags.building === 'stadium' ||
+      tags.building === 'train_station'
+  );
 }
 
 const localOsmPlacesByGeoCell = new Map<string, LocalOsmPlace[]>();
@@ -1426,6 +1472,7 @@ export interface SpatialPlaceItem {
   y: number;
   distM: number;
   category: 'building' | 'facility' | 'landmark' | 'bridge' | 'waterway' | 'neighborhood' | 'transit';
+  isMajorCivic?: boolean;
 }
 
 export interface SpatialContext500m {
@@ -1494,9 +1541,9 @@ export async function fetchSpatialContext500m(
   node(around:240,${qLat.toFixed(5)},${qLon.toFixed(5)})["barrier"="gate"]["name"];
   node(around:240,${qLat.toFixed(5)},${qLon.toFixed(5)})["entrance"]["name"];
   node(around:320,${qLat.toFixed(5)},${qLon.toFixed(5)})["highway"="bus_stop"]["name"];
-  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["amenity"~"hospital|clinic|doctors|pharmacy|university|college|school|kindergarten|library|museum|theatre|arts_centre|marketplace|townhall|community_centre|social_facility|post_office|police|place_of_worship|bus_station|ferry_terminal"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["amenity"~"hospital|clinic|doctors|pharmacy|university|college|school|kindergarten|library|museum|theatre|arts_centre|exhibition_centre|conference_centre|convention_centre|marketplace|townhall|community_centre|social_facility|post_office|police|place_of_worship|bus_station|ferry_terminal"]["name"];
   nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["leisure"~"park|garden|playground|pitch|stadium|sports_centre"]["name"];
-  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["tourism"~"museum|attraction|gallery|theme_park|zoo|viewpoint"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["tourism"~"museum|attraction|gallery|theme_park|zoo|viewpoint|exhibition_centre"]["name"];
   nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["historic"]["name"];
   nwr(around:450,${qLat.toFixed(5)},${qLon.toFixed(5)})["shop"~"mall|department_store|supermarket"]["name"];
   nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["man_made"~"bridge|pier"]["name"];
@@ -1614,9 +1661,10 @@ out skel qt;
           if (elLat !== undefined && elLon !== undefined && tags.name) {
             const rawName = tags['name:zh-Hant'] || tags['name:zh-TW'] || tags['name:zh'] || tags.name;
             const tName = rawName ? toTraditionalPlaceName(rawName).trim() : '';
-            if (!tName || tName.length < 2 || tName.length > 18) continue;
+            if (!tName || tName.length < 2 || tName.length > 32) continue;
 
             let category: SpatialPlaceItem['category'] = 'neighborhood';
+            const majorCivic = isMajorCivicOsmTags(tags);
             if (tags.highway === 'bus_stop' || tags.amenity === 'bus_station' || tags.railway === 'tram_stop') {
               category = 'transit';
               registerLocalOsmPlace(tName, elLat, elLon, 'transit');
@@ -1643,6 +1691,7 @@ out skel qt;
                 y: pt.y,
                 distM: haversineKm(lat, lon, elLat, elLon) * 1000,
                 category,
+                isMajorCivic: majorCivic,
               });
             }
           }
@@ -1707,8 +1756,8 @@ export async function fetchLocalOverpassStreets(
   way["highway"~"motorway|trunk|primary|secondary|tertiary"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
   way["highway"~"residential|unclassified"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
   nwr["place"~"neighbourhood|quarter|suburb|town|village|hamlet"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
-  nwr["amenity"~"university|college|hospital|library|theatre|arts_centre|townhall|place_of_worship|bus_station"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
-  nwr["tourism"~"museum|attraction|gallery|theme_park|zoo"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["amenity"~"university|college|hospital|library|theatre|arts_centre|exhibition_centre|conference_centre|townhall|place_of_worship|bus_station"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["tourism"~"museum|attraction|gallery|theme_park|zoo|exhibition_centre"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
   nwr["historic"~"monument|memorial|palace|temple|city_gate|ruins"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
   nwr["railway"~"station|halt"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
   nwr["leisure"~"park|stadium|sports_centre"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
@@ -1771,7 +1820,7 @@ out skel qt;
             const rawPlace =
               el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
             const tName = rawPlace ? toTraditionalPlaceName(rawPlace) : '';
-            if (tName && tName.length >= 2 && tName.length <= 18) {
+            if (tName && tName.length >= 2 && tName.length <= 32) {
               registerLocalOsmPlace(tName, elLat, elLon, classifyOsmPlaceKind(el.tags));
             }
           } else if (
