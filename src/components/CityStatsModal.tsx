@@ -335,8 +335,22 @@ export const CityStatsModal: React.FC<CityStatsModalProps> = ({
                     <span className="font-semibold text-slate-900">{formatRidershipWan(stats.dailyTotalCityTrips, lang)}</span>
                   </div>
                   <div className="flex justify-between py-1 border-b border-slate-100">
-                    <span className="text-slate-500 font-sans">{lang === 'en' ? 'Metro Trips' : '地鐵承載出行'}</span>
+                    <span className="text-slate-500 font-sans">{lang === 'en' ? 'OD Projected Ridership' : 'OD 預估全日地鐵客流'}</span>
+                    <span className="text-teal-700 font-semibold">{formatRidershipWan(stats.projectedDailyRidership, lang)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-100">
+                    <span className="text-slate-500 font-sans">{lang === 'en' ? 'Today Metro Trips' : '今日地鐵已累計進站'}</span>
                     <span className="text-blue-700 font-semibold">{formatRidershipWan(stats.dailyRidership, lang)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-100">
+                    <span className="text-slate-500 font-sans">{lang === 'en' ? 'Served Corridor Capture' : '已連通走廊地鐵分擔率'}</span>
+                    <span className="text-indigo-700 font-semibold">{stats.odCaptureRatePercent.toFixed(1)}%</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-slate-100">
+                    <span className="text-slate-500 font-sans">{lang === 'en' ? 'Weekday / Weekend Share' : '平日 / 週末全城分擔率'}</span>
+                    <span className="text-slate-800 font-semibold">
+                      {stats.weekdayModeSharePercent.toFixed(1)}% / {stats.weekendModeSharePercent.toFixed(1)}%
+                    </span>
                   </div>
                   <div className="flex justify-between py-1">
                     <span className="text-slate-500 font-sans">{lang === 'en' ? 'Surface Road Saturation' : '平均道路飽和度'}</span>

@@ -40,6 +40,7 @@ import {
   analyzeTrackCrossing,
   applyDailyUrbanEvolution,
   computeNetworkMileageKm,
+  computeNetworkOdMatrix,
   DEFAULT_FARE_POLICY,
   findLockedDistrictAt,
   findRegionAtWorld,
@@ -50,6 +51,7 @@ import {
   getLineCurveAnalysis,
   getProvinceUnlockCost,
   getStationBuildCost,
+  getTimeOfDayDemand,
   isWaterAt,
   splitQuadraticBezier,
   stepSimulation,
@@ -184,6 +186,7 @@ function buildStarterNetwork(
       boardedTotal: 0,
       alightedTotal: 0,
       congestionLoad: 0,
+      builtYear: map.startYear,
     };
   };
 
@@ -203,12 +206,29 @@ function buildStarterNetwork(
   const s8 = makeSt('st_8', '虹口足球場', 0.5, 0.28, 'standard', 'EL', true, [31.2715, 121.4803]);
   const s9 = makeSt('st_9', '老西門', 0.48, 0.54, 'standard', 'B1', false, [31.2186, 121.484]);
   const stations: Station[] = [s1, s2, s3, s4, s5, s6, s7, s8, s9];
+  const existingSegs: TrackSegment[] = [];
 
   const makeSeg = (a: Station, b: Station, depth: TrackDepth, ctrlOffsetY = 0): TrackSegment => {
     const cx = (a.x + b.x) / 2;
     const cy = (a.y + b.y) / 2 + ctrlOffsetY;
-    const info = analyzeTrackCrossing(map, a.x, a.y, cx, cy, b.x, b.y, depth, DIFFICULTIES.normal, true);
-    return {
+    const info = analyzeTrackCrossing(
+      map,
+      a.x,
+      a.y,
+      cx,
+      cy,
+      b.x,
+      b.y,
+      depth,
+      DIFFICULTIES.normal,
+      true,
+      60,
+      a.elevationMeters,
+      b.elevationMeters,
+      existingSegs,
+      stations
+    );
+    const seg: TrackSegment = {
       id: `seg_${a.id}_${b.id}`,
       fromStationId: a.id,
       toStationId: b.id,
@@ -219,7 +239,16 @@ function buildStarterNetwork(
       isBridge: info.isBridge,
       length: info.length,
       buildCost: info.cost,
+      fromElevM: info.fromElevM,
+      toElevM: info.toElevM,
+      midElevM: info.midElevM,
+      maxGradePercent: info.maxGradePercent,
+      elevationPoints: info.elevationPoints,
+      groundElevationPoints: info.groundElevationPoints,
+      crossingLabel: info.crossingLabel,
     };
+    existingSegs.push(seg);
+    return seg;
   };
 
   const seg12 = makeSeg(s1, s2, 'B1', 8);
@@ -330,12 +359,29 @@ function createHistoryEntry(
 
 export default function App() {
   const routerRef = useRef(new TransitRouter());
-  const [{ initialMap, starter }] = useState(() => {
+  const [{ initialMap, starter, starterOd }] = useState(() => {
     const map = generateCityMap('real_city', 1990, 'shanghai');
     const net = buildStarterNetwork(map, 'shanghai');
     routerRef.current.rebuild(net.stations, net.segments, net.lines);
     recomputeMapCoverage(map, net.stations);
-    return { initialMap: map, starter: net };
+    const od = computeNetworkOdMatrix(
+      map,
+      net.stations,
+      net.lines,
+      routerRef.current,
+      DIFFICULTIES.normal,
+      DEFAULT_FARE_POLICY,
+      14 * 60 + 54,
+      13
+    );
+    const seedDaily = Math.round(od.projectedDailyRidership * 0.56);
+    if (net.lines.length > 0 && seedDaily > 0) {
+      const perLine = Math.round(seedDaily / net.lines.length);
+      for (const l of net.lines) {
+        l.dailyRidership = perLine;
+      }
+    }
+    return { initialMap: map, starter: net, starterOd: od };
   });
 
   const canvasHandleRef = useRef<MetroCanvasHandle>(null);
@@ -374,14 +420,15 @@ export default function App() {
   const [loans, setLoans] = useState<ActiveLoan[]>([]);
   const loansRef = useRef<ActiveLoan[]>([]);
 
+  const initialSeedDaily = Math.round(starterOd.projectedDailyRidership * 0.56);
   const timeRef = useRef({
     minutes: 14 * 60 + 54,
     day: 13,
     year: initialMap.startYear,
     money: DIFFICULTIES.normal.startingMoney,
-    dailyRidership: 0,
-    totalRidership: 0,
-    dailyRevenue: 0,
+    dailyRidership: initialSeedDaily,
+    totalRidership: starterOd.projectedDailyRidership * 12 + initialSeedDaily,
+    dailyRevenue: Number(((initialSeedDaily * 2.6) / 10000).toFixed(1)),
     satisfaction: 84,
     avgFare: 2.6,
   });
@@ -405,11 +452,11 @@ export default function App() {
   const [trackWaypoint, setTrackWaypoint] = useState<{ x: number; y: number } | null>(null);
 
   const [layers, setLayers] = useState<LayerVisibility>({
-    populationHeatmap: true,
+    populationHeatmap: false,
     metroCoverageOverlay: false,
     zones: false,
     catchmentRings: true,
-    congestionOverlay: true,
+    congestionOverlay: false,
     depthFilter: 'ALL',
   });
 
@@ -452,6 +499,18 @@ export default function App() {
       const liveSegments = sim.segments.filter((seg) => !seg.isDraft);
       const liveLines = sim.lines.filter((l) => !l.isDraft);
       const cov = recomputeMapCoverage(sim.map, liveStations);
+      const od = computeNetworkOdMatrix(
+        sim.map,
+        sim.stations,
+        sim.lines,
+        routerRef.current,
+        difficulty,
+        farePolicy,
+        timeRef.current.minutes,
+        timeRef.current.day
+      );
+      const demandInfo = getTimeOfDayDemand(timeRef.current.minutes, timeRef.current.day);
+
       const waitingTotal = liveStations.reduce((sum, s) => sum + s.waiting.length, 0);
       const dailyMaint = Math.round(
         (liveStations.reduce((sum, s) => sum + STATION_CONFIGS[s.size].maintenance, 0) +
@@ -463,16 +522,9 @@ export default function App() {
           )) *
           difficulty.maintenanceMultiplier
       );
-      const dailyTotalCityTrips = Math.max(120000, Math.round(cov.totalPopulation * 1.15));
-      const modeSharePercent = Math.min(
-        85,
-        Number(
-          Math.max(
-            cov.coveragePercent * 0.24,
-            (timeRef.current.dailyRidership / dailyTotalCityTrips) * 100
-          ).toFixed(1)
-        )
-      );
+
+      const dailyTotalCityTrips = od.dailyTotalCityTrips;
+      const modeSharePercent = od.modeSharePercent;
       const congestionIndex = Number((1.0 + (cov.avgCongestion / 100) * 1.65).toFixed(2));
       const peakCongestionIndex = Number((congestionIndex * 1.16).toFixed(2));
       const gdpBillions = Number(
@@ -490,6 +542,8 @@ export default function App() {
         peakCongestionIndex,
         satisfaction: timeRef.current.satisfaction,
         dailyRidership: timeRef.current.dailyRidership,
+        projectedDailyRidership: od.projectedDailyRidership,
+        odCaptureRatePercent: od.odCaptureRatePercent,
         dailyTotalCityTrips,
         totalRidership: timeRef.current.totalRidership,
         dailyRevenue: Number(timeRef.current.dailyRevenue.toFixed(1)),
@@ -497,9 +551,13 @@ export default function App() {
         activePassengersWaiting: waitingTotal,
         avgFare: timeRef.current.avgFare,
         gdpBillions,
+        isWeekend: demandInfo.isWeekend,
+        timePeriodLabel: demandInfo.periodLabel,
+        weekdayModeSharePercent: od.weekdayModeSharePercent,
+        weekendModeSharePercent: od.weekendModeSharePercent,
       };
     },
-    [difficulty]
+    [difficulty, farePolicy]
   );
 
   const [stats, setStats] = useState<SimulationStats>(() => computeStatsObj(simDataRef.current));
@@ -542,7 +600,33 @@ export default function App() {
       (res) => {
         if (!res || simDataRef.current.map !== targetMap) return;
         if (res.roads.length > 0) targetMap.roads = res.roads;
-        if (res.buildings.length > 0) targetMap.buildings = res.buildings;
+        if (res.buildings.length > 0) {
+          const validOsm = res.buildings.filter(
+            (b) => !isWaterAt(targetMap, b.x + b.w * 0.5, b.y + b.d * 0.5).isWater
+          );
+          if (validOsm.length > 0) {
+            let minX = Infinity;
+            let maxX = -Infinity;
+            let minY = Infinity;
+            let maxY = -Infinity;
+            for (const b of validOsm) {
+              if (b.x < minX) minX = b.x;
+              if (b.x + b.w > maxX) maxX = b.x + b.w;
+              if (b.y < minY) minY = b.y;
+              if (b.y + b.d > maxY) maxY = b.y + b.d;
+            }
+            const kept = targetMap.buildings.filter(
+              (b) =>
+                b.id.startsWith('tod_') ||
+                b.id.startsWith('bld_evo_') ||
+                b.x + b.w < minX ||
+                b.x > maxX ||
+                b.y + b.d < minY ||
+                b.y > maxY
+            );
+            targetMap.buildings = [...kept, ...validOsm];
+          }
+        }
         if (res.pois.length > 0) {
           const existingNames = new Set(targetMap.pois.map((p) => p.name));
           targetMap.pois = [
@@ -567,6 +651,17 @@ export default function App() {
         const extraRoads = res.roads.filter((r) => !existingRoadIds.has(r.id));
         if (extraRoads.length > 0) {
           targetMap.roads = [...targetMap.roads, ...extraRoads];
+        }
+      }
+      if (res.buildings.length > 0) {
+        const existingBldIds = new Set(targetMap.buildings.map((b) => b.id));
+        const extraBlds = res.buildings.filter(
+          (b) =>
+            !existingBldIds.has(b.id) &&
+            !isWaterAt(targetMap, b.x + b.w * 0.5, b.y + b.d * 0.5).isWater
+        );
+        if (extraBlds.length > 0) {
+          targetMap.buildings = [...targetMap.buildings, ...extraBlds];
         }
       }
       if (res.pois.length > 0) {
@@ -775,7 +870,19 @@ export default function App() {
             l.dailyRidership = 0;
             l.dailyRevenue = 0;
           }
-          applyDailyUrbanEvolution(sim.map, timeRef.current.day, timeRef.current.year);
+          const evo = applyDailyUrbanEvolution(
+            sim.map,
+            timeRef.current.day,
+            timeRef.current.year,
+            sim.stations,
+            sim.lines
+          );
+          if (evo.evolved) {
+            setMapVersion((v) => v + 1);
+          }
+          if (evo.events.length > 0 && nextMonth === prevMonth) {
+            showToast(`都市演化：${evo.events[0].title}`);
+          }
         }
         timeRef.current.minutes = nextMin;
 
@@ -789,7 +896,8 @@ export default function App() {
           sim.lines,
           routerRef.current,
           difficulty,
-          farePolicy
+          farePolicy,
+          timeRef.current.day
         );
 
         timeRef.current.dailyRidership += res.ridershipDelta;
@@ -953,13 +1061,25 @@ export default function App() {
 
   const handleAdvanceMonth = () => {
     const sim = simDataRef.current;
+    let anyEvolved = false;
+    let latestEvtTitle = '';
     for (let i = 0; i < 30; i++) {
       timeRef.current.day += 1;
       if (timeRef.current.day > 360) {
         timeRef.current.day = 1;
         timeRef.current.year += 1;
       }
-      applyDailyUrbanEvolution(sim.map, timeRef.current.day, timeRef.current.year);
+      const evo = applyDailyUrbanEvolution(
+        sim.map,
+        timeRef.current.day,
+        timeRef.current.year,
+        sim.stations,
+        sim.lines
+      );
+      if (evo.evolved) anyEvolved = true;
+      if (evo.events.length > 0) {
+        latestEvtTitle = evo.events[evo.events.length - 1].title;
+      }
     }
 
     const { totalTodRentWan, totalLoanPaidWan } = settleMonthlyFinances(sim);
@@ -971,6 +1091,11 @@ export default function App() {
       financeParts.push(`貸款扣繳 -${formatCurrencyWan(totalLoanPaidWan, lang)}`);
     }
     const financeMsg = financeParts.length > 0 ? ` · ${financeParts.join(' · ')}` : '';
+    const evoMsg = latestEvtTitle ? ` · ${latestEvtTitle}` : ' · 都市建築與周邊地標已更新';
+
+    if (anyEvolved) {
+      setMapVersion((v) => v + 1);
+    }
 
     const snapStats = computeStatsObj(sim);
     setHistory((prev) => [
@@ -986,7 +1111,7 @@ export default function App() {
     setMonthlyCapexWan(0);
     soundEngine.playUiClick();
     syncUiSnapshots();
-    showToast(`時間推進至 ${timeRef.current.year}年 · 都市演化已更新${financeMsg}`);
+    showToast(`時間推進至 ${timeRef.current.year}年${evoMsg}${financeMsg}`);
   };
 
   const handleTakeLoan = useCallback(
@@ -1132,6 +1257,7 @@ export default function App() {
         engineeringCode: engCode,
         provisionalName: initialName,
         namingPhase: draftMode ? 'planning' : 'operating',
+        builtYear: timeRef.current.year,
       };
 
       if (!draftMode) {
@@ -1276,6 +1402,7 @@ export default function App() {
         engineeringCode: engCode,
         provisionalName: initialName,
         namingPhase: draftMode ? 'planning' : 'operating',
+        builtYear: timeRef.current.year,
       };
 
       if (sim.map.geoBounds) {
@@ -1336,7 +1463,12 @@ export default function App() {
         newStation.y,
         seg.depth,
         difficulty,
-        true
+        true,
+        60,
+        stA.elevationMeters,
+        newStation.elevationMeters,
+        sim.segments,
+        sim.stations
       );
       const infoR = analyzeTrackCrossing(
         sim.map,
@@ -1348,7 +1480,12 @@ export default function App() {
         stB.y,
         seg.depth,
         difficulty,
-        true
+        true,
+        60,
+        newStation.elevationMeters,
+        stB.elevationMeters,
+        sim.segments,
+        sim.stations
       );
 
       const leftSeg: TrackSegment = {
@@ -1363,6 +1500,13 @@ export default function App() {
         length: infoL.length,
         buildCost: 0,
         isDraft: draftMode || seg.isDraft,
+        fromElevM: infoL.fromElevM,
+        toElevM: infoL.toElevM,
+        midElevM: infoL.midElevM,
+        maxGradePercent: infoL.maxGradePercent,
+        elevationPoints: infoL.elevationPoints,
+        groundElevationPoints: infoL.groundElevationPoints,
+        crossingLabel: infoL.crossingLabel,
       };
       const rightSeg: TrackSegment = {
         id: `seg_${Date.now()}_r_${Math.random().toString(36).slice(2, 4)}`,
@@ -1376,6 +1520,13 @@ export default function App() {
         length: infoR.length,
         buildCost: 0,
         isDraft: draftMode || seg.isDraft,
+        fromElevM: infoR.fromElevM,
+        toElevM: infoR.toElevM,
+        midElevM: infoR.midElevM,
+        maxGradePercent: infoR.maxGradePercent,
+        elevationPoints: infoR.elevationPoints,
+        groundElevationPoints: infoR.groundElevationPoints,
+        crossingLabel: infoR.crossingLabel,
       };
 
       sim.stations.push(newStation);
@@ -1466,7 +1617,11 @@ export default function App() {
         activeDepth,
         difficulty,
         true,
-        line.speedKmh ?? 60
+        line.speedKmh ?? 60,
+        stA.elevationMeters,
+        stB.elevationMeters,
+        sim.segments,
+        sim.stations
       );
 
       const payCost = info.cost;
@@ -1490,6 +1645,13 @@ export default function App() {
         length: info.length,
         buildCost: info.cost,
         isDraft: draftMode,
+        fromElevM: info.fromElevM,
+        toElevM: info.toElevM,
+        midElevM: info.midElevM,
+        maxGradePercent: info.maxGradePercent,
+        elevationPoints: info.elevationPoints,
+        groundElevationPoints: info.groundElevationPoints,
+        crossingLabel: info.crossingLabel,
       };
 
       sim.segments.push(seg);
@@ -1517,7 +1679,7 @@ export default function App() {
       setTrackWaypoint(null);
       syncUiSnapshots();
 
-      const tag = info.isUnderwater ? '（潛盾過江）' : info.isBridge ? '（跨河橋）' : '';
+      const tag = info.crossingLabel ? `（${info.crossingLabel} · 坡度 ${info.maxGradePercent}%）` : '';
       showToast(`${draftMode ? '[草案] ' : ''}${line.name}: ${stA.name} ↔ ${stB.name} ${tag}`);
     },
     [
@@ -1642,9 +1804,21 @@ export default function App() {
         if (!st.previousName) st.previousName = st.name;
         st.renamedYear = timeRef.current.year;
       }
-      patch = { ...patch, customNamed: true };
+      patch = {
+        ...patch,
+        customNamed: true,
+        suggestedRename: undefined,
+        renameReason: undefined,
+      };
     }
     Object.assign(st, patch);
+    if (patch.elevationMeters !== undefined || patch.depth !== undefined) {
+      for (const seg of sim.segments) {
+        if (seg.fromStationId === id || seg.toStationId === id) {
+          seg.elevationPoints = undefined;
+        }
+      }
+    }
     routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
     syncUiSnapshots();
   };
@@ -1758,17 +1932,21 @@ export default function App() {
       const baseAngle = st.x * 0.03 + st.y * 0.02 + nextLevel * 1.1;
       for (let i = 0; i < towerCount; i++) {
         const ang = baseAngle + (i * Math.PI * 2) / towerCount;
-        const dist = 20 + (i % 2) * 10;
-        const bw = activeKind === 'retail' ? 18 : 13;
-        const bd = activeKind === 'retail' ? 16 : 13;
-        const bh = Math.min(94, (activeKind === 'office' ? 68 : activeKind === 'apartment' ? 56 : 44) + nextLevel * 9 + i * 4);
+        const dist = 2.6 + (i % 2) * 1.4;
+        const bw = activeKind === 'retail' ? 2.2 : 1.55;
+        const bd = activeKind === 'retail' ? 1.85 : 1.45;
+        const bh = Math.min(115, (activeKind === 'office' ? 68 : activeKind === 'apartment' ? 54 : 42) + nextLevel * 10 + i * 5);
+        const bx = st.x + Math.cos(ang) * dist - bw * 0.5;
+        const by = st.y + Math.sin(ang) * dist - bd * 0.5;
+        if (isWaterAt(sim.map, bx + bw * 0.5, by + bd * 0.5).isWater) continue;
         sim.map.buildings.push({
           id: `tod_${st.id}_lv${nextLevel}_${i}_${Date.now()}`,
-          x: Math.round(st.x + Math.cos(ang) * dist - bw / 2),
-          y: Math.round(st.y + Math.sin(ang) * dist - bd / 2),
-          w: bw,
-          d: bd,
+          x: Number(bx.toFixed(2)),
+          y: Number(by.toFixed(2)),
+          w: Number(bw.toFixed(2)),
+          d: Number(bd.toFixed(2)),
           h: bh,
+          angle: Number((ang * 0.5).toFixed(3)),
           kind: buildingKind,
           lit: 0.92,
         });

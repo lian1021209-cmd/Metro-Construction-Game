@@ -11,7 +11,14 @@ export type ElevationMode = 'underground' | 'ground' | 'elevated';
 
 export type StationSize = 'small' | 'standard' | 'hub' | 'mall';
 
-export type ZoneType = 'none' | 'residential' | 'commercial' | 'industrial' | 'park';
+export type ZoneType =
+  | 'none'
+  | 'residential'
+  | 'commercial'
+  | 'industrial'
+  | 'civic'
+  | 'hub'
+  | 'park';
 
 export type TerrainType = 'water' | 'land' | 'hill';
 
@@ -139,6 +146,8 @@ export interface CityCell {
   landValue: number; // 0.5..3.0 (TOD boosted)
   roadCongestion: number; // 0..1
   coveredByMetro: boolean;
+  coverageRatio?: number; // 0..1 sub-cell walking accessibility
+  densityPerSqKm?: number; // urban population density (pop/km^2)
   lightSeed: number; // 0..1 for glowing urban night dots
 }
 
@@ -185,6 +194,17 @@ export interface SpawnConfig {
   wy: number;
 }
 
+export interface UrbanEvolutionEvent {
+  id: string;
+  year: number;
+  day: number;
+  title: string;
+  description: string;
+  x: number;
+  y: number;
+  stationId?: string;
+}
+
 export interface CityMap {
   cols: number;
   rows: number;
@@ -208,6 +228,7 @@ export interface CityMap {
   pois: CityPoi[];
   geoBounds?: GeoBounds;
   spawnConfig?: SpawnConfig;
+  evolutionLog?: UrbanEvolutionEvent[];
 }
 
 export interface WaitingPassenger {
@@ -217,6 +238,7 @@ export interface WaitingPassenger {
   nextHopStationId: string | null;
   spawnTime: number;
   patience: number; // 0..100
+  paxWeight?: number; // real commuters represented by this agent
 }
 
 export type TodPropertyKind = 'retail' | 'office' | 'apartment';
@@ -254,6 +276,11 @@ export interface Station {
   customNamed?: boolean;
   previousName?: string;
   renamedYear?: number;
+  builtYear?: number;
+  nearbyChangeNote?: string;
+  suggestedRename?: string;
+  renameReason?: string;
+  lastEvolutionYear?: number;
 }
 
 export interface TrackSegment {
@@ -268,6 +295,13 @@ export interface TrackSegment {
   length: number;
   buildCost: number; // in 萬元 (10k units)
   isDraft?: boolean;
+  fromElevM?: number;
+  toElevM?: number;
+  midElevM?: number;
+  maxGradePercent?: number;
+  elevationPoints?: number[];
+  groundElevationPoints?: number[];
+  crossingLabel?: string;
 }
 
 export interface TrainPassenger {
@@ -275,6 +309,7 @@ export interface TrainPassenger {
   destinationId: string;
   boardedAt: number;
   fareAmount: number;
+  paxWeight?: number;
 }
 
 export interface Train {
@@ -291,6 +326,7 @@ export interface Train {
   x: number;
   y: number;
   angle: number;
+  elevationM?: number;
   serviceRole?: 'local' | 'express' | 'short_turn';
 }
 
@@ -342,13 +378,15 @@ export interface LayerVisibility {
 export interface SimulationStats {
   totalPopulation: number;
   totalJobs: number;
-  coveragePercent: number; // population-weighted %
+  coveragePercent: number; // population-weighted % (500m core + 800m decay)
   modeSharePercent: number; // % of total city trips riding metro
   avgCongestion: number;
   congestionIndex: number; // 1.00 .. 3.50
   peakCongestionIndex: number;
   satisfaction: number; // 0..100
   dailyRidership: number; // scaled realistic daily trips
+  projectedDailyRidership: number; // OD matrix 24h projected metro demand
+  odCaptureRatePercent: number; // % of served OD corridor demand captured by metro
   dailyTotalCityTrips: number;
   totalRidership: number;
   dailyRevenue: number; // in 萬元
@@ -356,6 +394,10 @@ export interface SimulationStats {
   activePassengersWaiting: number;
   avgFare: number;
   gdpBillions: number; // 億元
+  isWeekend: boolean;
+  timePeriodLabel: string;
+  weekdayModeSharePercent: number;
+  weekendModeSharePercent: number;
 }
 
 export interface NetworkSnapshot {
@@ -412,7 +454,8 @@ export const STATION_CONFIGS: Record<
     defaultPlatforms: number;
     maxCars: number;
     hourlyCapacity: number; // 人次/時
-    catchment: number;
+    coreCatchmentPx: number; // ~500m core walk ring (~10.1 px at 49.5m/px)
+    catchment: number; // ~750-1150m outer walk/feeder catchment px
     throughput: number;
     radiusPx: number;
   }
@@ -425,7 +468,8 @@ export const STATION_CONFIGS: Record<
     defaultPlatforms: 2,
     maxCars: 4,
     hourlyCapacity: 15000,
-    catchment: 125,
+    coreCatchmentPx: 9, // ~450m
+    catchment: 15, // ~750m
     throughput: 220,
     radiusPx: 6,
   },
@@ -437,7 +481,8 @@ export const STATION_CONFIGS: Record<
     defaultPlatforms: 2,
     maxCars: 6,
     hourlyCapacity: 35000,
-    catchment: 165,
+    coreCatchmentPx: 10.1, // ~500m
+    catchment: 17, // ~840m
     throughput: 460,
     radiusPx: 8,
   },
@@ -449,7 +494,8 @@ export const STATION_CONFIGS: Record<
     defaultPlatforms: 4,
     maxCars: 8,
     hourlyCapacity: 70000,
-    catchment: 215,
+    coreCatchmentPx: 11.5, // ~570m (with hub feeder exits)
+    catchment: 21, // ~1040m
     throughput: 980,
     radiusPx: 11,
   },
@@ -461,7 +507,8 @@ export const STATION_CONFIGS: Record<
     defaultPlatforms: 6,
     maxCars: 12,
     hourlyCapacity: 150000,
-    catchment: 265,
+    coreCatchmentPx: 12.8, // ~630m
+    catchment: 24, // ~1190m
     throughput: 1750,
     radiusPx: 13,
   },

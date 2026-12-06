@@ -273,6 +273,25 @@ export const MetroCircleModal: React.FC<MetroCircleModalProps> = ({
       views: '7.5千',
     });
 
+    const evoEntries = [...(map.evolutionLog ?? [])].slice(-4).reverse();
+    for (const evt of evoEntries) {
+      list.unshift({
+        id: `post_evo_${evt.id}`,
+        author: lang === 'en' ? 'Urban Chronicle' : '城市變遷快報',
+        handle: `@urban_evolution · ${evt.year}年`,
+        badgeColor: '#0284C7',
+        badgeChar: '城',
+        category: 'praise',
+        tag: lang === 'en' ? '#UrbanEvolution' : '#都市演化',
+        body: `${evt.title} — ${evt.description}`,
+        replies: 18,
+        reposts: 46,
+        likes: 389,
+        views: '1.2萬',
+        targetXY: { x: evt.x, y: evt.y },
+      });
+    }
+
     return list;
   }, [stations, lines, map, lang]);
 

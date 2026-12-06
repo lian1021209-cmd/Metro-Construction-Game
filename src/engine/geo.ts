@@ -834,35 +834,76 @@ out skel qt;
             saturation: 0.12 + ((el.id % 30) / 100),
           });
         }
-      } else if (el.tags?.building && buildings.length < 480) {
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
+      } else if (el.tags?.building && buildings.length < 950) {
+        const pts: { x: number; y: number }[] = [];
         for (const nid of el.nodes) {
           const pt = nodeMap.get(nid);
-          if (!pt) continue;
-          if (pt.x < minX) minX = pt.x;
-          if (pt.x > maxX) maxX = pt.x;
-          if (pt.y < minY) minY = pt.y;
-          if (pt.y > maxY) maxY = pt.y;
+          if (pt) pts.push(pt);
         }
-        const bw = Math.min(44, Math.max(5, maxX - minX));
-        const bd = Math.min(44, Math.max(5, maxY - minY));
-        if (isFinite(minX) && bw >= 4 && bd >= 4) {
-          const levels = Number(el.tags['building:levels'] || 0);
-          const height = levels > 0 ? Math.min(95, 10 + levels * 3.8) : 14 + (el.id % 26);
-          const isTall = height > 40;
-          buildings.push({
-            id: `osm_bld_${el.id}`,
-            x: Math.round(minX),
-            y: Math.round(minY),
-            w: Math.round(bw),
-            d: Math.round(bd),
-            h: Number.isFinite(height) ? Math.round(height) : 18,
-            kind: isTall ? 'cbd' : el.tags.building === 'industrial' ? 'ind' : 'res',
-            lit: 0.4 + ((el.id % 60) / 100),
-          });
+        if (pts.length >= 3) {
+          let sumX = 0;
+          let sumY = 0;
+          let bestEdgeLen = 0;
+          let bestAngle = 0;
+          for (let i = 0; i < pts.length; i++) {
+            sumX += pts[i].x;
+            sumY += pts[i].y;
+            const next = pts[(i + 1) % pts.length];
+            const ex = next.x - pts[i].x;
+            const ey = next.y - pts[i].y;
+            const elen = Math.hypot(ex, ey);
+            if (elen > bestEdgeLen) {
+              bestEdgeLen = elen;
+              bestAngle = Math.atan2(ey, ex);
+            }
+          }
+          const cx = sumX / pts.length;
+          const cy = sumY / pts.length;
+          const cosA = Math.cos(-bestAngle);
+          const sinA = Math.sin(-bestAngle);
+          let minU = Infinity;
+          let maxU = -Infinity;
+          let minV = Infinity;
+          let maxV = -Infinity;
+          for (const p of pts) {
+            const dx = p.x - cx;
+            const dy = p.y - cy;
+            const u = dx * cosA - dy * sinA;
+            const v = dx * sinA + dy * cosA;
+            if (u < minU) minU = u;
+            if (u > maxU) maxU = u;
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+          const bw = Math.min(3.8, Math.max(0.45, maxU - minU));
+          const bd = Math.min(3.6, Math.max(0.42, maxV - minV));
+          if (Number.isFinite(cx) && Number.isFinite(cy)) {
+            const levels = Number(el.tags['building:levels'] || 0);
+            const isCommercial =
+              el.tags.building === 'commercial' ||
+              el.tags.building === 'office' ||
+              el.tags.building === 'retail' ||
+              el.tags.building === 'hotel';
+            const height =
+              levels > 0
+                ? Math.min(115, 8 + levels * 2.8)
+                : isCommercial
+                ? 24 + (el.id % 32)
+                : 12 + (el.id % 20);
+            const kind: BuildingModel['kind'] =
+              height > 66 ? 'landmark' : height > 32 || isCommercial ? 'cbd' : el.tags.building === 'industrial' || el.tags.building === 'warehouse' ? 'ind' : 'res';
+            buildings.push({
+              id: `osm_bld_${el.id}`,
+              x: Number((cx - bw * 0.5).toFixed(2)),
+              y: Number((cy - bd * 0.5).toFixed(2)),
+              w: Number(bw.toFixed(2)),
+              d: Number(bd.toFixed(2)),
+              h: Number.isFinite(height) ? Math.round(height) : 18,
+              angle: Number(bestAngle.toFixed(3)),
+              kind,
+              lit: 0.4 + ((el.id % 60) / 100),
+            });
+          }
         }
       }
     }
@@ -1898,14 +1939,13 @@ out skel qt;
 }
 
 export const POP_HEATMAP_STOPS: Array<{ t: number; r: number; g: number; b: number; a: number }> = [
-  { t: 0.0, r: 255, g: 248, b: 224, a: 158 }, // #FFF8E0 Warm Ivory-White (0 density — zero blank land gaps)
-  { t: 0.16, r: 254, g: 240, b: 138, a: 174 }, // #FEF08A Soft Luminous Yellow
-  { t: 0.32, r: 250, g: 204, b: 21, a: 192 }, // #FACC15 Golden Yellow
-  { t: 0.48, r: 249, g: 115, b: 22, a: 208 }, // #F97316 Vibrant Orange
-  { t: 0.64, r: 239, g: 68, b: 68, a: 222 }, // #EF4444 Crimson Red
-  { t: 0.8, r: 192, g: 38, b: 211, a: 236 }, // #C026D3 Magenta-Violet
-  { t: 0.92, r: 126, g: 34, b: 206, a: 246 }, // #7E22CE Royal Purple
-  { t: 1.0, r: 76, g: 29, b: 149, a: 254 }, // #4C1D95 Deepest Imperial Purple (60k+/km²)
+  { t: 0.0, r: 248, g: 245, b: 235, a: 0 },   // Sparse countryside: completely transparent
+  { t: 0.14, r: 253, g: 230, b: 138, a: 54 }, // #FDE68A Soft Feathered Gold
+  { t: 0.34, r: 251, g: 191, b: 36, a: 96 },  // #FBBF24 Warm Amber
+  { t: 0.54, r: 249, g: 115, b: 22, a: 132 }, // #F97316 Soft Tangerine
+  { t: 0.74, r: 239, g: 68, b: 68, a: 162 },  // #EF4444 Restrained Coral-Red
+  { t: 0.90, r: 192, g: 38, b: 211, a: 184 }, // #C026D3 Soft Magenta Halo
+  { t: 1.0, r: 126, g: 34, b: 206, a: 204 },  // #7E22CE Translucent Core (60k+/km²)
 ];
 
 function buildPopHeatmapLut(): Uint8ClampedArray {
@@ -2112,8 +2152,8 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
     }
   }
 
-  const landSmooth = smoothGrid5Tap(landRaw, cols, rows, 2);
-  const deltaSmooth = smoothGrid5Tap(deltaRaw, cols, rows, 2);
+  const landSmooth = smoothGrid5Tap(landRaw, cols, rows, 3);
+  const deltaSmooth = smoothGrid5Tap(deltaRaw, cols, rows, 3);
 
   const useHiRes = worldpopHiResCache !== null;
   const baseGrid = useHiRes ? worldpopHiResCache! : getSmoothedWorldPopSyncFallback();
@@ -2140,7 +2180,7 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
       const uNorm = (ox + 0.5) / outW;
 
       const landFrac = sampleBilinear(landSmooth, cols, rows, uNorm, vNorm);
-      if (landFrac <= 0.02) continue;
+      if (landFrac <= 0.04) continue;
 
       const baseNorm = sampleBilinear(baseGrid, baseW, baseH, uNorm, vNorm);
       const todDelta = sampleBilinear(deltaSmooth, cols, rows, uNorm, vNorm);
@@ -2149,7 +2189,7 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
       const lutIdx = Math.min(255, Math.max(0, Math.round(norm * 255))) * 4;
       const outIdx = (oy * outW + ox) * 4;
 
-      const coastFade = Math.min(1, Math.max(0, (landFrac - 0.02) * 1.65));
+      const coastFade = Math.min(1, Math.max(0, (landFrac - 0.04) * 1.45));
       px[outIdx] = POP_HEATMAP_LUT[lutIdx];
       px[outIdx + 1] = POP_HEATMAP_LUT[lutIdx + 1];
       px[outIdx + 2] = POP_HEATMAP_LUT[lutIdx + 2];
@@ -2159,6 +2199,248 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
 
   ctx.putImageData(img, 0, 0);
   return canvas;
+}
+
+export interface BuildingGeoJsonFeature {
+  type: 'Feature';
+  properties: {
+    tier: 'podium' | 'shaft' | 'crown' | 'roof_accent';
+    kind: BuildingModel['kind'];
+    height: number;
+    baseHeight: number;
+    lit: number;
+    tone: number;
+  };
+  geometry: {
+    type: 'Polygon';
+    coordinates: number[][][];
+  };
+}
+
+export interface BuildingGeoJsonCollection {
+  type: 'FeatureCollection';
+  features: BuildingGeoJsonFeature[];
+}
+
+const buildingsGeoJsonCache = new WeakMap<
+  CityMap,
+  { bCount: number; rCount: number; data: BuildingGeoJsonCollection }
+>();
+
+function rotatedBoxLonLatRing(
+  cx: number,
+  cy: number,
+  w: number,
+  d: number,
+  angle: number,
+  geo: GeoBounds,
+  mapW: number,
+  mapH: number
+): number[][] {
+  const hw = w * 0.5;
+  const hd = d * 0.5;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const corners: [number, number][] = [
+    [-hw, -hd],
+    [hw, -hd],
+    [hw, hd],
+    [-hw, hd],
+  ];
+  const ring: number[][] = [];
+  for (const [lx, ly] of corners) {
+    const wx = cx + lx * cos - ly * sin;
+    const wy = cy + lx * sin + ly * cos;
+    const ll = worldToLatLon(wx, wy, geo, mapW, mapH);
+    ring.push([ll.lon, ll.lat]);
+  }
+  ring.push([ring[0][0], ring[0][1]]);
+  return ring;
+}
+
+/**
+ * Generates multi-tier stepped 3D architectural GeoJSON polygons (podium + shaft + setback tower + lit crown)
+ * filtered against roads and water channels for crisp MapLibre WebGL fill-extrusion rendering.
+ */
+export function buildBuildingsGeoJson(cityMap: CityMap): BuildingGeoJsonCollection {
+  if (!cityMap.geoBounds || cityMap.buildings.length === 0) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const cached = buildingsGeoJsonCache.get(cityMap);
+  if (
+    cached &&
+    cached.bCount === cityMap.buildings.length &&
+    cached.rCount === cityMap.roads.length
+  ) {
+    return cached.data;
+  }
+
+  const geo = cityMap.geoBounds;
+  const mapW = cityMap.width;
+  const mapH = cityMap.height;
+
+  // Spatial hash of major roads so buildings stay strictly outside street carriageways
+  const ROAD_GRID = 4;
+  const roadGrid = new Map<number, Array<{ x1: number; y1: number; x2: number; y2: number; pad: number }>>();
+  for (const r of cityMap.roads) {
+    if (r.tier === 'local') continue;
+    const pad = r.tier === 'highway' ? 0.58 : r.tier === 'arterial' ? 0.44 : 0.30;
+    const pts = r.points && r.points.length >= 2 ? r.points : [{ x: r.x1, y: r.y1 }, { x: r.x2, y: r.y2 }];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      const seg = { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, pad };
+      const minGx = Math.floor((Math.min(p1.x, p2.x) - pad) / ROAD_GRID);
+      const maxGx = Math.floor((Math.max(p1.x, p2.x) + pad) / ROAD_GRID);
+      const minGy = Math.floor((Math.min(p1.y, p2.y) - pad) / ROAD_GRID);
+      const maxGy = Math.floor((Math.max(p1.y, p2.y) + pad) / ROAD_GRID);
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        for (let gy = minGy; gy <= maxGy; gy++) {
+          const k = (gx + 5000) * 16384 + (gy + 5000);
+          let arr = roadGrid.get(k);
+          if (!arr) {
+            arr = [];
+            roadGrid.set(k, arr);
+          }
+          arr.push(seg);
+        }
+      }
+    }
+  }
+
+  const hitsMajorRoad = (px: number, py: number, extraPad: number): boolean => {
+    if (roadGrid.size === 0) return false;
+    const gx = Math.floor(px / ROAD_GRID);
+    const gy = Math.floor(py / ROAD_GRID);
+    const k = (gx + 5000) * 16384 + (gy + 5000);
+    const arr = roadGrid.get(k);
+    if (!arr) return false;
+    for (const s of arr) {
+      const dx = s.x2 - s.x1;
+      const dy = s.y2 - s.y1;
+      const lenSq = dx * dx + dy * dy;
+      let t = lenSq === 0 ? 0 : ((px - s.x1) * dx + (py - s.y1) * dy) / lenSq;
+      t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(px - (s.x1 + t * dx), py - (s.y1 + t * dy));
+      if (d < s.pad + extraPad) return true;
+    }
+    return false;
+  };
+
+  const features: BuildingGeoJsonFeature[] = [];
+  for (let i = 0; i < cityMap.buildings.length; i++) {
+    const b = cityMap.buildings[i];
+    const cx = b.x + b.w * 0.5;
+    const cy = b.y + b.d * 0.5;
+    const angle = b.angle ?? 0;
+
+    if (hitsMajorRoad(cx, cy, Math.min(b.w, b.d) * 0.28)) continue;
+
+    // Convert abstract height to architectural meters (low 12m warehouses -> 280m landmarks)
+    const fullMeters = Math.max(12, Math.min(295, b.h * 2.35));
+    const tone = ((i * 37 + Math.round(cx * 13 + cy * 7)) % 100) / 100;
+
+    if ((b.kind === 'cbd' || b.kind === 'landmark') && fullMeters >= 62) {
+      // Stepped architectural podium + main tower shaft + inset upper crown
+      const podiumH = Math.round(Math.min(26, fullMeters * 0.19));
+      const midH = Math.round(fullMeters * (b.kind === 'landmark' ? 0.72 : 0.84));
+
+      features.push({
+        type: 'Feature',
+        properties: {
+          tier: 'podium',
+          kind: b.kind,
+          height: podiumH,
+          baseHeight: 0,
+          lit: b.lit,
+          tone,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [rotatedBoxLonLatRing(cx, cy, b.w * 1.16, b.d * 1.16, angle, geo, mapW, mapH)],
+        },
+      });
+
+      features.push({
+        type: 'Feature',
+        properties: {
+          tier: 'shaft',
+          kind: b.kind,
+          height: midH,
+          baseHeight: podiumH,
+          lit: b.lit,
+          tone,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [rotatedBoxLonLatRing(cx, cy, b.w * 0.92, b.d * 0.92, angle, geo, mapW, mapH)],
+        },
+      });
+
+      if (fullMeters > midH + 8) {
+        features.push({
+          type: 'Feature',
+          properties: {
+            tier: 'crown',
+            kind: b.kind,
+            height: Math.round(fullMeters),
+            baseHeight: midH,
+            lit: b.lit,
+            tone,
+          },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [rotatedBoxLonLatRing(cx, cy, b.w * 0.66, b.d * 0.66, angle, geo, mapW, mapH)],
+          },
+        });
+      }
+
+      if (b.lit >= 0.58) {
+        const capW = fullMeters > midH + 8 ? b.w * 0.68 : b.w * 0.94;
+        const capD = fullMeters > midH + 8 ? b.d * 0.68 : b.d * 0.94;
+        features.push({
+          type: 'Feature',
+          properties: {
+            tier: 'roof_accent',
+            kind: b.kind,
+            height: Math.round(fullMeters) + 2.5,
+            baseHeight: Math.round(fullMeters) - 1.5,
+            lit: b.lit,
+            tone,
+          },
+          geometry: {
+            type: 'Polygon',
+            coordinates: [rotatedBoxLonLatRing(cx, cy, capW, capD, angle, geo, mapW, mapH)],
+          },
+        });
+      }
+    } else {
+      // Residential slabs, civic mid-rises & industrial low-slung halls
+      features.push({
+        type: 'Feature',
+        properties: {
+          tier: 'shaft',
+          kind: b.kind,
+          height: Math.round(fullMeters),
+          baseHeight: 0,
+          lit: b.lit,
+          tone,
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [rotatedBoxLonLatRing(cx, cy, b.w, b.d, angle, geo, mapW, mapH)],
+        },
+      });
+    }
+  }
+
+  const data: BuildingGeoJsonCollection = { type: 'FeatureCollection', features };
+  buildingsGeoJsonCache.set(cityMap, {
+    bCount: cityMap.buildings.length,
+    rCount: cityMap.roads.length,
+    data,
+  });
+  return data;
 }
 
 export const WORLDPOP_CHINA_MAIN_BOUNDS = {

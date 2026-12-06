@@ -28,7 +28,7 @@ import {
   toTraditionalPlaceName,
   worldToLatLon,
 } from './geo';
-import { getWorldPopCellQ } from './worldpopBaseline';
+import { decodeWorldPopQToDensityKm2, getWorldPopCellQ } from './worldpopBaseline';
 import {
   SHANGHAI_DIANSHAN_LAKE_WGS84,
   SHANGHAI_DISHUI_LAKE_WGS84,
@@ -1748,74 +1748,263 @@ function isPointInRing(px: number, py: number, ring: { x: number; y: number }[])
 }
 
 
+export interface BuildingWaterEnv {
+  rivers?: RiverPath[];
+  waterPolygons?: { points: { x: number; y: number }[] }[];
+  districts?: DistrictInfo[];
+}
+
+interface RingWithBBox {
+  ring: { x: number; y: number }[];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function buildRingsWithBBox(rings: { x: number; y: number }[][]): RingWithBBox[] {
+  const out: RingWithBBox[] = [];
+  for (const ring of rings) {
+    if (ring.length < 3) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of ring) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    out.push({ ring, minX, maxX, minY, maxY });
+  }
+  return out;
+}
+
 export function generateBuildingsFromCells(
   _cols: number,
   _rows: number,
   cellSize: number,
   cells: CityCell[],
   seed: number,
-  _centers: { x: number; y: number; radius: number; type: 'cbd' | 'res' | 'ind' }[] = []
+  _centers: { x: number; y: number; radius: number; type: 'cbd' | 'res' | 'ind' }[] = [],
+  waterEnv?: BuildingWaterEnv
 ): BuildingModel[] {
   const buildings: BuildingModel[] = [];
   let bIdx = 0;
 
-  // Pick dense urban cells first so megaregion rendering remains crisp at 60 FPS across all 201 districts
+  const waterBoxes = waterEnv?.waterPolygons
+    ? buildRingsWithBBox(waterEnv.waterPolygons.map((w) => w.points))
+    : [];
+
+  const riverBoxes = (waterEnv?.rivers ?? [])
+    .filter((rv) => !rv.skipPolylineWaterCheck && rv.points.length >= 2)
+    .map((rv) => {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const p of rv.points) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const pad = rv.width * 0.5 + 1.25;
+      return { pts: rv.points, pad, minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad };
+    });
+
+  const districtBoxes = (waterEnv?.districts ?? []).map((d) => {
+    const rawRings = d.polygons ?? (d.polygon ? [d.polygon] : []);
+    const rings = buildRingsWithBBox(rawRings);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const r of rings) {
+      if (r.minX < minX) minX = r.minX;
+      if (r.maxX > maxX) maxX = r.maxX;
+      if (r.minY < minY) minY = r.minY;
+      if (r.maxY > maxY) maxY = r.maxY;
+    }
+    return { rings, minX, maxX, minY, maxY };
+  });
+
+  const isPointClearOfWater = (px: number, py: number, waterfrontPad = 0.85): boolean => {
+    // Must lie on land inside at least one district polygon when districts are available
+    if (districtBoxes.length > 0) {
+      let insideLand = false;
+      for (const db of districtBoxes) {
+        if (px < db.minX || px > db.maxX || py < db.minY || py > db.maxY) continue;
+        for (const rb of db.rings) {
+          if (px < rb.minX || px > rb.maxX || py < rb.minY || py > rb.maxY) continue;
+          if (isPointInRing(px, py, rb.ring)) {
+            insideLand = true;
+            break;
+          }
+        }
+        if (insideLand) break;
+      }
+      if (!insideLand) return false;
+    }
+
+    for (const wb of waterBoxes) {
+      if (
+        px < wb.minX - waterfrontPad ||
+        px > wb.maxX + waterfrontPad ||
+        py < wb.minY - waterfrontPad ||
+        py > wb.maxY + waterfrontPad
+      ) {
+        continue;
+      }
+      if (
+        isPointInRing(px, py, wb.ring) ||
+        isPointInRing(px - waterfrontPad, py, wb.ring) ||
+        isPointInRing(px + waterfrontPad, py, wb.ring) ||
+        isPointInRing(px, py - waterfrontPad, wb.ring) ||
+        isPointInRing(px, py + waterfrontPad, wb.ring)
+      ) {
+        return false;
+      }
+    }
+
+    for (const rv of riverBoxes) {
+      if (px < rv.minX || px > rv.maxX || py < rv.minY || py > rv.maxY) continue;
+      if (distToPolyline(px, py, rv.pts) <= rv.pad) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  const hashBuilding = (ix: number, iy: number, s: number): number => {
+    let h =
+      Math.imul(ix | 0, 374761393) ^
+      Math.imul(iy | 0, 668265263) ^
+      Math.imul(s | 0, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  };
+
+  // Pick dense urban cells first so megaregion rendering remains crisp across all districts
   const denseCells = cells
-    .filter((c) => c.terrain === 'land' && c.zone !== 'park' && c.population + c.jobs >= 520)
+    .filter((c) => c.terrain === 'land' && c.zone !== 'park' && c.population + c.jobs >= 280)
     .sort((a, b) => b.population + b.jobs - (a.population + a.jobs));
 
-  const MAX_BUILDINGS = 6500;
+  const MAX_BUILDINGS = 8500;
 
   for (const cell of denseCells) {
     if (buildings.length >= MAX_BUILDINGS) break;
     const density = cell.population + cell.jobs;
-    const count = density > 2100 ? 4 : density > 1400 ? 3 : density > 850 ? 2 : 1;
+    const isCommercial = cell.zone === 'commercial' || cell.zone === 'hub' || cell.zone === 'civic';
+    const isIndustrial = cell.zone === 'industrial';
+
+    // Generate authentic urban street-block density (multiple smaller real-scale footprints per 3.1km cell)
+    const count = isCommercial
+      ? density > 2200
+        ? 9
+        : density > 1400
+        ? 7
+        : 5
+      : isIndustrial
+      ? density > 1300
+        ? 4
+        : 3
+      : density > 2000
+      ? 7
+      : density > 1100
+      ? 5
+      : 3;
+
     const baseX = cell.gx * cellSize;
     const baseY = cell.gy * cellSize;
-    const angle = (hash2D(cell.gx >> 2, cell.gy >> 2, seed + 17) - 0.5) * 0.45;
+    // Cohesive district-block orientation (gentle variation per neighborhood)
+    const streetAngle = (hashBuilding(cell.gx >> 1, cell.gy >> 1, seed + 17) - 0.5) * 0.42;
+
+    const colsSub = count >= 7 ? 3 : 2;
+    const rowsSub = Math.ceil(count / colsSub);
+    const slotW = (cellSize - 4) / colsSub;
+    const slotH = (cellSize - 4) / rowsSub;
 
     for (let k = 0; k < count; k++) {
       if (buildings.length >= MAX_BUILDINGS) break;
-      const r1 = hash2D(cell.gx * 7 + k * 3, cell.gy * 11 + k, seed + 41);
-      const r2 = hash2D(cell.gx * 13 + k, cell.gy * 5 + k * 7, seed + 73);
-      const r3 = hash2D(cell.gx + k * 3, cell.gy + k * 5, seed + 109);
+      const r1 = hashBuilding(cell.gx * 7 + k * 3, cell.gy * 11 + k, seed + 41);
+      const r2 = hashBuilding(cell.gx * 13 + k, cell.gy * 5 + k * 7, seed + 73);
+      const r3 = hashBuilding(cell.gx + k * 3, cell.gy + k * 5, seed + 109);
+      const r4 = hashBuilding(cell.gx * 17 + k, cell.gy * 19 + k, seed + 151);
 
-      if (count === 1 && density < 720 && r1 < 0.35) continue;
+      if (count <= 3 && density < 680 && r1 < 0.28) continue;
 
       let kind: BuildingModel['kind'] = 'res';
-      let w = 8 + r1 * 6;
-      let d = 7 + r2 * 6;
-      let h = 10 + (density / 2600) * 24 + r3 * 10;
+      // Realistic meter proportions at ~49.5m/px:
+      // res slab: ~55-115m x 30-60m (1.1-2.3px x 0.6-1.2px)
+      let w = 1.15 + r1 * 1.15;
+      let d = 0.65 + r2 * 0.6;
+      let h = 12 + (density / 2600) * 18 + r3 * 12;
+      let angle = streetAngle + (r4 > 0.62 ? Math.PI * 0.5 : 0);
 
-      if (cell.zone === 'commercial') {
-        kind = density > 2100 && r3 > 0.84 ? 'landmark' : 'cbd';
-        w = kind === 'landmark' ? 14 : 9 + r1 * 7;
-        d = kind === 'landmark' ? 13 : 8 + r2 * 7;
-        h = kind === 'landmark' ? 68 + r3 * 36 : 24 + (density / 2600) * 48 + r3 * 16;
-      } else if (cell.zone === 'industrial') {
+      if (cell.zone === 'commercial' || cell.zone === 'hub') {
+        const towerScore = r3 * 0.45 + r4 * 0.55;
+        const isTower =
+          (cell.zone === 'hub' && towerScore > 0.54) ||
+          (density > 900 && towerScore > 0.62) ||
+          (density > 580 && r4 > 0.84);
+        kind = isTower ? 'landmark' : r3 > 0.25 ? 'cbd' : 'res';
+        if (kind === 'landmark') {
+          w = 1.45 + r1 * 0.85;
+          d = 1.35 + r2 * 0.75;
+          h = 74 + r4 * 48;
+        } else if (kind === 'cbd') {
+          w = 1.15 + r1 * 0.95;
+          d = 0.95 + r2 * 0.85;
+          h = 30 + (density / 2600) * 44 + r3 * 18;
+        } else {
+          w = 1.1 + r1 * 0.85;
+          d = 0.75 + r2 * 0.65;
+          h = 16 + r3 * 16;
+        }
+      } else if (cell.zone === 'civic') {
+        kind = r3 > 0.6 ? 'cbd' : 'res';
+        w = 1.4 + r1 * 0.9;
+        d = 1.0 + r2 * 0.7;
+        h = 18 + r3 * 22;
+      } else if (isIndustrial) {
         kind = 'ind';
-        w = 14 + r1 * 8;
-        d = 11 + r2 * 7;
-        h = 7 + r3 * 8;
+        w = 1.9 + r1 * 1.7;
+        d = 1.3 + r2 * 1.1;
+        h = 6 + r3 * 7;
+        angle = streetAngle;
       }
 
-      // Spread multiple buildings cleanly inside the 64x64px block
-      const slotX = k % 2;
-      const slotY = Math.floor(k / 2) % 2;
-      const cellHalf = cellSize * 0.5;
-      const ox = baseX + slotX * (cellHalf - 4) + 4 + r1 * Math.max(2, cellHalf - w - 6);
-      const oy = baseY + slotY * (cellHalf - 4) + 4 + r2 * Math.max(2, cellHalf - d - 6);
+      const sx = k % colsSub;
+      const sy = Math.floor(k / colsSub);
+      const cx = baseX + 2 + sx * slotW + slotW * (0.28 + r1 * 0.44);
+      const cy = baseY + 2 + sy * slotH + slotH * (0.28 + r2 * 0.44);
+      const bx = Number((cx - w * 0.5).toFixed(2));
+      const by = Number((cy - d * 0.5).toFixed(2));
+
+      // Strict river, lake, and coastline setback check (center + footprint extent)
+      const hw = w * 0.55;
+      const hd = d * 0.55;
+      if (
+        !isPointClearOfWater(cx, cy, 0.95) ||
+        !isPointClearOfWater(cx - hw, cy - hd, 0.6) ||
+        !isPointClearOfWater(cx + hw, cy + hd, 0.6)
+      ) {
+        continue;
+      }
 
       buildings.push({
         id: `bld_${bIdx++}`,
-        x: Math.round(ox),
-        y: Math.round(oy),
-        w: Math.round(w),
-        d: Math.round(d),
+        x: bx,
+        y: by,
+        w: Number(w.toFixed(2)),
+        d: Number(d.toFixed(2)),
         h: Math.round(h),
-        angle,
+        angle: Number(angle.toFixed(3)),
         kind,
-        lit: 0.35 + r3 * 0.65,
+        lit: Number((0.32 + r4 * 0.68).toFixed(2)),
       });
     }
   }
@@ -2279,10 +2468,12 @@ export function generateCityMap(
       let zone: ZoneType = 'none';
       let population = 0;
       let jobs = 0;
+      let densityPerSqKm = 0;
 
       if (terrain === 'land') {
         const wpQ = wpQGrid[gy * cols + gx] ?? 0;
         const wpRatio = wpQ / 255;
+        densityPerSqKm = Math.round(decodeWorldPopQToDensityKm2(wpQ));
 
         let bestScore = 0;
         let bestType: 'cbd' | 'res' | 'ind' = 'res';
@@ -2300,11 +2491,34 @@ export function generateCityMap(
           }
         }
 
+        // Check proximity to regional civic/hub/park POIs so land-use reflects hospitals, campuses, rail hubs, and parks
+        let nearestPoiKind: CityPoi['kind'] | null = null;
+        let nearestPoiDist = Infinity;
+        for (const p of pois) {
+          const d = Math.hypot(wx - p.x, wy - p.y);
+          if (d < cellSize * 1.1 && d < nearestPoiDist) {
+            nearestPoiDist = d;
+            nearestPoiKind = p.kind;
+          }
+        }
+
         const wpScalar = Math.round(Math.max(60, Math.pow(wpRatio, 1.35) * 2450 + bestScore * 180));
 
-        if (bestScore > 0.14 || wpRatio >= 0.26) {
+        if (nearestPoiKind === 'rail' || nearestPoiKind === 'airport') {
+          zone = 'hub';
+          jobs = Math.max(85, Math.round(wpScalar * 0.72));
+          population = Math.max(45, Math.round(wpScalar * 0.36));
+        } else if (nearestPoiKind === 'university' || nearestPoiKind === 'hospital') {
+          zone = 'civic';
+          jobs = Math.max(75, Math.round(wpScalar * 0.65));
+          population = Math.max(55, Math.round(wpScalar * 0.45));
+        } else if (nearestPoiKind === 'park') {
+          zone = 'park';
+          population = Math.max(45, Math.round(wpScalar * 0.48));
+          jobs = Math.max(25, Math.round(wpScalar * 0.32));
+        } else if (bestScore > 0.14 || wpRatio >= 0.26) {
           if (bestType === 'cbd' && bestScore > 0.35) {
-            if (wpRatio < 0.32 || localJitter > 0.86) {
+            if (wpRatio < 0.32 || localJitter > 0.88) {
               zone = 'park';
               population = Math.max(45, Math.round(wpScalar * 0.65));
               jobs = Math.max(15, Math.round(wpScalar * 0.35));
@@ -2317,8 +2531,12 @@ export function generateCityMap(
             zone = 'industrial';
             jobs = Math.max(45, Math.round(wpScalar * 0.76));
             population = Math.max(45, Math.round(wpScalar * 0.24));
+          } else if (localJitter > 0.90 && wpRatio > 0.35) {
+            zone = 'civic';
+            jobs = Math.max(45, Math.round(wpScalar * 0.56));
+            population = Math.max(45, Math.round(wpScalar * 0.44));
           } else {
-            zone = localJitter > 0.85 && wpRatio > 0.42 ? 'commercial' : 'residential';
+            zone = localJitter > 0.84 && wpRatio > 0.42 ? 'commercial' : 'residential';
             if (zone === 'residential') {
               population = Math.max(45, Math.round(wpScalar * 0.82));
               jobs = Math.max(15, Math.round(wpScalar * 0.18));
@@ -2342,9 +2560,11 @@ export function generateCityMap(
         zone,
         population,
         jobs,
-        landValue: zone === 'commercial' ? 1.5 : 1.0,
+        landValue: zone === 'commercial' || zone === 'hub' ? 1.5 : zone === 'civic' ? 1.3 : 1.0,
         roadCongestion: Math.min(1, (population + jobs) / 2800),
         coveredByMetro: false,
+        coverageRatio: 0,
+        densityPerSqKm,
         lightSeed: hash2D(gx, gy, seed + 303),
       });
     }
@@ -2352,7 +2572,11 @@ export function generateCityMap(
 
   registerCityCellsBaseline(cells);
   const roads: CityMap['roads'] = []; // Loaded asynchronously via OpenStreetMap Overpass
-  const buildings = generateBuildingsFromCells(cols, rows, cellSize, cells, seed);
+  const buildings = generateBuildingsFromCells(cols, rows, cellSize, cells, seed, [], {
+    rivers,
+    waterPolygons,
+    districts,
+  });
 
   const spawnConfig: SpawnConfig = spawn ?? {
     provinceId: 'prov_sh',

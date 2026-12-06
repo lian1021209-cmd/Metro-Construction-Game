@@ -41,6 +41,7 @@ import {
 } from '../engine/simulation';
 import { getShortTurnRange, isStationExpressStop } from '../engine/pathfinding';
 import { formatCurrencyWan, formatRidershipWan, t } from '../i18n/translations';
+import { LineElevationProfile } from './LineElevationProfile';
 
 interface MetroCoreModalProps {
   open: boolean;
@@ -948,6 +949,13 @@ export const MetroCoreModal: React.FC<MetroCoreModalProps> = ({
                         />
                       </div>
                     </div>
+
+                    <LineElevationProfile
+                      map={map}
+                      line={activeLine}
+                      stations={stations}
+                      segments={segments}
+                    />
                   </div>
                 )}
               </div>
@@ -969,7 +977,12 @@ export const MetroCoreModal: React.FC<MetroCoreModalProps> = ({
                   <tbody className="divide-y divide-slate-100 font-mono-tabular">
                     {liveStations.map((st) => (
                       <tr key={st.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3 font-sans font-semibold text-slate-900">{st.name}</td>
+                        <td className="py-2.5 px-3 font-sans">
+                          <div className="font-semibold text-slate-900">{st.name}</div>
+                          {st.nearbyChangeNote && (
+                            <div className="text-[10px] text-sky-700 mt-0.5">{st.nearbyChangeNote}</div>
+                          )}
+                        </td>
                         <td className="py-2.5 px-3 text-slate-600">{STATION_CONFIGS[st.size].label}</td>
                         <td className="py-2.5 px-3 text-blue-700">
                           {st.depth} ({st.elevationMeters}m)

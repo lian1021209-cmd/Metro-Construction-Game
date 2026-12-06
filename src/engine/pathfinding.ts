@@ -1,4 +1,4 @@
-import { CityMap, Station, TrackSegment, TransitLine } from '../types/game';
+import { CityMap, Station, STATION_CONFIGS, TrackSegment, TransitLine } from '../types/game';
 
 interface GraphEdge {
   toStationId: string;
@@ -76,6 +76,7 @@ export class TransitRouter {
   private nextHopCache = new Map<string, RouteResult>();
   private adjacency = new Map<string, GraphEdge[]>();
   private throughLinks = new Map<string, Set<string>>();
+  private componentMap = new Map<string, number>();
 
   public rebuild(
     stations: Station[],
@@ -85,6 +86,7 @@ export class TransitRouter {
     this.nextHopCache.clear();
     this.adjacency.clear();
     this.throughLinks.clear();
+    this.componentMap.clear();
 
     const stationMap = new Map(stations.map((s) => [s.id, s]));
     const segMap = new Map<string, TrackSegment>();
@@ -183,11 +185,44 @@ export class TransitRouter {
         if (!stA || !stB) continue;
 
         const seg = segMap.get(`${a}_${b}`);
-        const dist = seg ? seg.length : Math.hypot(stB.x - stA.x, stB.y - stA.y);
+        const dist =
+          seg && Number.isFinite(seg.length) && seg.length > 0
+            ? seg.length
+            : Math.hypot(stB.x - stA.x, stB.y - stA.y);
         const travelMinutes = dist / speedDenominator + 0.6 + headwayPenalty * 0.15;
         addBiEdge(a, b, line.id, travelMinutes);
       }
     }
+
+    // Compute connected components via BFS for O(1) OD network connectivity checks
+    let compId = 0;
+    for (const stId of this.adjacency.keys()) {
+      if (this.componentMap.has(stId)) continue;
+      compId += 1;
+      const stack = [stId];
+      this.componentMap.set(stId, compId);
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        const edges = this.adjacency.get(cur) || [];
+        for (const e of edges) {
+          if (!this.componentMap.has(e.toStationId)) {
+            this.componentMap.set(e.toStationId, compId);
+            stack.push(e.toStationId);
+          }
+        }
+      }
+    }
+  }
+
+  public getComponentId(stationId: string): number {
+    return this.componentMap.get(stationId) ?? 0;
+  }
+
+  public areStationsConnected(aId: string, bId: string): boolean {
+    if (aId === bId) return false;
+    const ca = this.componentMap.get(aId);
+    const cb = this.componentMap.get(bId);
+    return ca !== undefined && ca > 0 && ca === cb;
   }
 
   public findRoute(originId: string, destId: string): RouteResult {
@@ -341,6 +376,22 @@ function getCellDistrictIndices(map: CityMap): Int16Array {
   return arr;
 }
 
+export function computeWalkCaptureWeight(
+  distPx: number,
+  corePx: number,
+  maxPx: number
+): number {
+  if (distPx > maxPx) return 0;
+  if (distPx <= corePx) {
+    // 0–500m core walk ring: high 85%–100% capture
+    return 1.0 - 0.15 * (distPx / Math.max(1, corePx));
+  }
+  // 500–800m decay ring: steep drop from 85% down to 0%
+  const span = Math.max(1, maxPx - corePx);
+  const t = Math.min(1, (distPx - corePx) / span);
+  return 0.85 * Math.pow(1 - t, 1.45);
+}
+
 export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
   coveragePercent: number;
   totalPopulation: number;
@@ -359,28 +410,49 @@ export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
 
   for (let i = 0; i < map.cells.length; i++) {
     map.cells[i].coveredByMetro = false;
+    map.cells[i].coverageRatio = 0;
   }
 
   const cs = map.cellSize;
-  for (const st of stations) {
-    const r = st.catchmentRadius;
-    const rSq = r * r;
-    const minGx = Math.max(0, Math.floor((st.x - r) / cs));
-    const maxGx = Math.min(map.cols - 1, Math.floor((st.x + r) / cs));
-    const minGy = Math.max(0, Math.floor((st.y - r) / cs));
-    const maxGy = Math.min(map.rows - 1, Math.floor((st.y + r) / cs));
+  const liveStations = stations.filter((s) => !s.isDraft);
+  // Track max capture per sub-block (4x4 sub-blocks per cell = ~790m resolution) so overlapping stations don't double-count >100%
+  const subCellMax = new Float32Array(map.cells.length * 16);
+
+  for (const st of liveStations) {
+    const cfg = STATION_CONFIGS[st.size];
+    const maxR = Math.max(cfg.catchment, st.catchmentRadius);
+    const coreR = cfg.coreCatchmentPx;
+    const minGx = Math.max(0, Math.floor((st.x - maxR) / cs));
+    const maxGx = Math.min(map.cols - 1, Math.floor((st.x + maxR) / cs));
+    const minGy = Math.max(0, Math.floor((st.y - maxR) / cs));
+    const maxGy = Math.min(map.rows - 1, Math.floor((st.y + maxR) / cs));
 
     if (minGx <= maxGx && minGy <= maxGy) {
       for (let gy = minGy; gy <= maxGy; gy++) {
-        const cy = (gy + 0.5) * cs;
-        const dy = cy - st.y;
         const rowOffset = gy * map.cols;
+        const cellTopY = gy * cs;
         for (let gx = minGx; gx <= maxGx; gx++) {
-          const cx = (gx + 0.5) * cs;
-          const dx = cx - st.x;
-          if (dx * dx + dy * dy <= rSq) {
-            const cell = map.cells[rowOffset + gx];
-            if (cell) cell.coveredByMetro = true;
+          const cellIdx = rowOffset + gx;
+          const cell = map.cells[cellIdx];
+          if (!cell || cell.terrain === 'water') continue;
+
+          const cellLeftX = gx * cs;
+          const subBase = cellIdx * 16;
+          for (let sy = 0; sy < 4; sy++) {
+            const py = cellTopY + ((sy + 0.5) * cs) / 4;
+            const dy = py - st.y;
+            for (let sx = 0; sx < 4; sx++) {
+              const px = cellLeftX + ((sx + 0.5) * cs) / 4;
+              const dx = px - st.x;
+              const dist = Math.hypot(dx, dy);
+              if (dist <= maxR) {
+                const cap = computeWalkCaptureWeight(dist, coreR, maxR);
+                const sIdx = subBase + sy * 4 + sx;
+                if (cap > subCellMax[sIdx]) {
+                  subCellMax[sIdx] = cap;
+                }
+              }
+            }
           }
         }
       }
@@ -389,6 +461,15 @@ export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
 
   for (let i = 0; i < map.cells.length; i++) {
     const cell = map.cells[i];
+    if (cell.terrain !== 'water') {
+      const subBase = i * 16;
+      let sum = 0;
+      for (let k = 0; k < 16; k++) sum += subCellMax[subBase + k];
+      const ratio = Math.min(1, sum / 16);
+      cell.coverageRatio = ratio;
+      cell.coveredByMetro = ratio >= 0.06;
+    }
+
     const dIdx = districtIndices ? districtIndices[i] : -1;
     const w = cell.population + cell.jobs;
     if (dIdx >= 0 && w > 0) yrdDistrictSet.add(dIdx);
@@ -398,7 +479,9 @@ export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
       totalPop += cell.population;
       totalJobs += cell.jobs;
       totalWeight += w;
-      if (cell.coveredByMetro) coveredWeight += w;
+      if ((cell.coverageRatio ?? 0) > 0) {
+        coveredWeight += w * (cell.coverageRatio ?? 0);
+      }
 
       if (cell.terrain !== 'water') {
         landCells++;
@@ -413,7 +496,6 @@ export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
   let extTotalPop = 0;
   let extCoveredPop = 0;
 
-  const liveStations = stations.filter((s) => !s.isDraft);
   for (let dIdx = 0; dIdx < map.districts.length; dIdx++) {
     const d = map.districts[dIdx];
     const distPop = typeof d.realPopulation === 'number' ? d.realPopulation : 0;
@@ -425,18 +507,22 @@ export function recomputeMapCoverage(map: CityMap, stations: Station[]): {
 
     const popW = Math.max(10000, distPop);
     extTotalPop += popW;
-    // Estimate coverage of this non-YRD district by counting stations inside/near its territory
+    // Estimate realistic 500m core + 800m fringe catchment coverage inside this non-YRD district
     let localStationCatch = 0;
     const urbanR = Math.max(80, d.radius * 0.85);
+    const distDensity = Math.min(34000, Math.max(5500, popW / Math.max(18, (urbanR * 0.0495) ** 2 * Math.PI)));
     for (const st of liveStations) {
+      const cfg = STATION_CONFIGS[st.size];
       const dist = Math.hypot(st.x - d.x, st.y - d.y);
-      if (dist <= urbanR + st.catchmentRadius) {
-        const effAreaKm2 = Math.max(3, (st.catchmentRadius * 0.0495) ** 2 * Math.PI);
-        localStationCatch += effAreaKm2 * 22000;
+      if (dist <= urbanR + cfg.catchment) {
+        const coreKm = cfg.coreCatchmentPx * 0.0495;
+        const maxKm = cfg.catchment * 0.0495;
+        const effAreaKm2 = Math.PI * (coreKm * coreKm * 0.92 + (maxKm * maxKm - coreKm * coreKm) * 0.36);
+        localStationCatch += effAreaKm2 * distDensity;
       }
     }
     if (localStationCatch > 0) {
-      extCoveredPop += Math.min(popW * 0.92, localStationCatch);
+      extCoveredPop += Math.min(popW * 0.90, localStationCatch);
     }
   }
 

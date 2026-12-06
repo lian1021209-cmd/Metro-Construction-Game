@@ -437,21 +437,29 @@ export const KpiPopovers: React.FC<KpiPopoversProps> = ({
 
         <div className="space-y-1.5 text-xs font-mono-tabular border-t border-slate-200 pt-2.5">
           <div className="flex justify-between">
-            <span className="text-slate-500">{lang === 'en' ? 'Daily Total Trips (Car+Metro)' : '日均出行 (汽車+地鐵)'}</span>
+            <span className="text-slate-500">{lang === 'en' ? 'Daily Total Trips (Car+Metro)' : '全城總日出行 (含地面)'}</span>
             <span className="text-slate-800">{formatRidershipWan(stats.dailyTotalCityTrips, lang)}</span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-500">{lang === 'en' ? 'Metro Ridership' : '其中地鐵日運量'}</span>
-            <span className="text-teal-700 font-semibold">{formatRidershipWan(stats.dailyRidership, lang)}</span>
+            <span className="text-slate-500">{lang === 'en' ? 'OD Projected Ridership' : 'OD 預估全日地鐵客流'}</span>
+            <span className="text-teal-700 font-semibold">{formatRidershipWan(stats.projectedDailyRidership, lang)}</span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-500">{lang === 'en' ? 'Weekday / Weekend Split' : '工作日 / 週末分擔率'}</span>
+            <span className="text-slate-500">{lang === 'en' ? 'Today Cumulative Riders' : '今日已累計進站客流'}</span>
+            <span className="text-slate-800">{formatRidershipWan(stats.dailyRidership, lang)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-500">{lang === 'en' ? 'Served OD Capture' : '已連接走廊地鐵分擔率'}</span>
+            <span className="text-blue-700 font-semibold">{stats.odCaptureRatePercent.toFixed(1)}%</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-500">{lang === 'en' ? 'Weekday / Weekend Split' : '平日 / 週末全城分擔率'}</span>
             <span className="text-slate-800">
-              {stats.modeSharePercent.toFixed(1)}% / {(stats.modeSharePercent * 1.04).toFixed(1)}%
+              {stats.weekdayModeSharePercent.toFixed(1)}% / {stats.weekendModeSharePercent.toFixed(1)}%
             </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-500">{lang === 'en' ? '15-min Walk Access' : '步行 15 分鐘可達人口'}</span>
+            <span className="text-slate-500">{lang === 'en' ? '500-800m Walk Access' : '站點 500–800m 覆蓋人口'}</span>
             <span className="text-emerald-700 font-semibold">{stats.coveragePercent.toFixed(1)}%</span>
           </div>
           <div className="flex justify-between">

@@ -1,5 +1,6 @@
 import {
   CityMap,
+  CityPoi,
   CityRegionInfo,
   DEPTH_LEVELS,
   DifficultyConfig,
@@ -15,10 +16,12 @@ import {
   TrackSegment,
   Train,
   TransitLine,
+  UrbanEvolutionEvent,
 } from '../types/game';
 import { getShortTurnRange, isStationExpressStop, TransitRouter } from './pathfinding';
 import { getLoadedUrbanCores } from './chinaGeoLoader';
 import { haversineKm, worldToLatLon } from './geo';
+import { suggestStationNameCandidates } from './noise';
 
 export const DEFAULT_FARE_POLICY: FarePolicy = {
   baseFare: 2,
@@ -824,7 +827,289 @@ export function validateProposedTrackSegment(
 }
 
 /**
- * Computes realistic track capex in 萬元 (e.g. ~8,000–35,000 萬 = 0.8–3.5 億元 per segment)
+ * Continuous terrain elevation (meters above sea level / local river datum) combining
+ * base grid elevation, Gaussian hills, and water channel depression.
+ */
+export function getGroundElevationMeters(map: CityMap, wx: number, wy: number): number {
+  const gx = Math.min(map.cols - 1, Math.max(0, Math.floor(wx / map.cellSize)));
+  const gy = Math.min(map.rows - 1, Math.max(0, Math.floor(wy / map.cellSize)));
+  const cell = map.cells[gy * map.cols + gx];
+  let groundM = cell ? Math.max(0, (cell.elevation - 0.3) * 20) : 2;
+
+  // Smooth regional hills / ridges
+  for (const hill of map.hills) {
+    const dx = wx - hill.cx;
+    const dy = wy - hill.cy;
+    const maxR = Math.max(hill.rx, hill.ry) * 1.4;
+    if (Math.abs(dx) > maxR || Math.abs(dy) > maxR) continue;
+    const cos = Math.cos(-hill.rotation);
+    const sin = Math.sin(-hill.rotation);
+    const lx = (dx * cos - dy * sin) / Math.max(1, hill.rx);
+    const ly = (dx * sin + dy * cos) / Math.max(1, hill.ry);
+    const dSq = lx * lx + ly * ly;
+    if (dSq < 2.2) {
+      groundM += 28 * Math.exp(-dSq * 1.55);
+    }
+  }
+
+  // Deterministic subtle urban micro-undulation when hills list is sparse
+  const seedHash =
+    typeof map.seed === 'number' && Number.isFinite(map.seed)
+      ? map.seed
+      : String(map.seed ?? '')
+          .split('')
+          .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const micro = Math.sin(wx * 0.0085 + seedHash * 0.13) * Math.cos(wy * 0.0085 - seedHash * 0.07);
+  groundM = Math.max(0.5, groundM + micro * 2.2);
+
+  if (isWaterAt(map, wx, wy).isWater) {
+    return -3.5;
+  }
+  return Number((Number.isFinite(groundM) ? groundM : 2).toFixed(1));
+}
+
+export function computeSegmentElevationProfile(
+  map: CityMap,
+  x0: number,
+  y0: number,
+  cx: number,
+  cy: number,
+  x1: number,
+  y1: number,
+  depth: TrackDepth,
+  fromRelElevM?: number,
+  toRelElevM?: number,
+  existingSegments: TrackSegment[] = [],
+  existingStations: Station[] = []
+): {
+  fromElevM: number;
+  toElevM: number;
+  midElevM: number;
+  maxGradePercent: number;
+  elevationPoints: number[];
+  groundElevationPoints: number[];
+  isUnderwater: boolean;
+  isBridge: boolean;
+  hasHillTunnel: boolean;
+  hasCrossUnderpass: boolean;
+  crossingLabel?: string;
+} {
+  const N = 8;
+  const depthCfg = DEPTH_LEVELS.find((d) => d.id === depth) ?? DEPTH_LEVELS[1];
+  const defaultRelM = depthCfg.defaultMeters;
+  const groundElevationPoints: number[] = [];
+  const waterFlags: boolean[] = [];
+  const samplePts: { x: number; y: number }[] = [];
+
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const pt = evalQuadraticBezier(x0, y0, cx, cy, x1, y1, t);
+    samplePts.push({ x: pt.x, y: pt.y });
+    groundElevationPoints.push(getGroundElevationMeters(map, pt.x, pt.y));
+    waterFlags.push(isWaterAt(map, pt.x, pt.y).isWater);
+  }
+
+  const startRel = fromRelElevM ?? defaultRelM;
+  const endRel = toRelElevM ?? defaultRelM;
+  const startAbs = groundElevationPoints[0] + startRel;
+  const endAbs = groundElevationPoints[N] + endRel;
+
+  const stMap = new Map(existingStations.map((s) => [s.id, s]));
+  const elevationPoints: number[] = new Array(N + 1).fill(0);
+  elevationPoints[0] = startAbs;
+  elevationPoints[N] = endAbs;
+
+  let waterHits = 0;
+  let hasHillTunnel = false;
+  let hasCrossUnderpass = false;
+
+  for (let i = 1; i < N; i++) {
+    const t = i / N;
+    const gM = groundElevationPoints[i];
+    const baseLinear = startAbs * (1 - t) + endAbs * t;
+    const archWeight = Math.sin(t * Math.PI);
+    const targetGroundRel = gM + defaultRelM;
+
+    // Blend straight grade between endpoints with selected track depth profile
+    let z = baseLinear * (1 - 0.55 * archWeight) + targetGroundRel * (0.55 * archWeight);
+
+    if (waterFlags[i]) {
+      waterHits++;
+      if (depth === 'EL') {
+        // Cross-river elevated viaduct climbs to clear shipping navigation clearance (+14m)
+        z = Math.max(z, 14.5, gM + 17.5);
+      } else {
+        // Shield tunnel dives beneath riverbed (-28m to -36m below datum)
+        const shieldFloor = Math.min(defaultRelM - 10, -29);
+        z = Math.min(z, shieldFloor);
+      }
+    } else if (depth === 'EL') {
+      z = Math.max(z, gM + 9.5);
+    } else {
+      // Hill boring: if ground rises high above tunnel chord, bore through hill rather than climbing steeply
+      const overburden = gM - z;
+      if (gM > 14 && overburden > 22) {
+        hasHillTunnel = true;
+      }
+      // Guarantee at least -8m cover for underground segments (unless smoothly ramping to a surface/elevated portal)
+      if (startRel < -2 && endRel < -2) {
+        z = Math.min(z, gM - 10);
+      }
+    }
+
+    // Check vertical separation against existing track segments to avoid clipping at grade
+    if (existingSegments.length > 0 && existingStations.length > 0 && depth !== 'EL') {
+      const pt = samplePts[i];
+      for (const other of existingSegments) {
+        if (
+          (Math.abs(other.controlX - pt.x) > 120 && Math.abs(other.controlY - pt.y) > 120) ||
+          other.isDraft
+        ) {
+          continue;
+        }
+        const oa = stMap.get(other.fromStationId);
+        const ob = stMap.get(other.toStationId);
+        if (!oa || !ob) continue;
+        // Ignore segments sharing endpoint stations
+        if (
+          (Math.hypot(oa.x - x0, oa.y - y0) < 2 && Math.hypot(ob.x - x1, ob.y - y1) < 2) ||
+          Math.hypot(oa.x - pt.x, oa.y - pt.y) < 3 ||
+          Math.hypot(ob.x - pt.x, ob.y - pt.y) < 3
+        ) {
+          continue;
+        }
+        const oMid = evalQuadraticBezier(oa.x, oa.y, other.controlX, other.controlY, ob.x, ob.y, 0.5);
+        if (Math.hypot(oMid.x - pt.x, oMid.y - pt.y) < 16) {
+          const otherElev = other.midElevM ?? (getGroundElevationMeters(map, oMid.x, oMid.y) + (DEPTH_LEVELS.find((d) => d.id === other.depth)?.defaultMeters ?? -15));
+          if (Math.abs(otherElev - z) < 6.5) {
+            z = Math.min(z, otherElev - 8.5);
+            hasCrossUnderpass = true;
+            break;
+          }
+        }
+      }
+    }
+
+    elevationPoints[i] = z;
+  }
+
+  // Smooth parabolic vertical curve passes (real civil engineering transition curves)
+  for (let pass = 0; pass < 3; pass++) {
+    const next = [...elevationPoints];
+    for (let i = 1; i < N; i++) {
+      next[i] = Number((elevationPoints[i - 1] * 0.25 + elevationPoints[i] * 0.5 + elevationPoints[i + 1] * 0.25).toFixed(1));
+    }
+    for (let i = 1; i < N; i++) elevationPoints[i] = next[i];
+  }
+  elevationPoints[0] = Number(elevationPoints[0].toFixed(1));
+  elevationPoints[N] = Number(elevationPoints[N].toFixed(1));
+
+  const spanMeters = Math.max(200, estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1) * 1000);
+  const stepMeters = spanMeters / N;
+  let maxGradePercent = 0;
+  for (let i = 0; i < N; i++) {
+    const grade = (Math.abs(elevationPoints[i + 1] - elevationPoints[i]) / Math.max(60, stepMeters)) * 100;
+    if (grade > maxGradePercent) maxGradePercent = grade;
+  }
+
+  const crossesWater = waterHits > 0;
+  const isBridge = crossesWater && depth === 'EL';
+  const isUnderwater = crossesWater && depth !== 'EL';
+  const hasPortalTransition =
+    (startRel > 2 && endRel < -2) ||
+    (startRel < -2 && endRel > 2) ||
+    (depth === 'EL' && (startRel < -2 || endRel < -2)) ||
+    (depth !== 'EL' && (startRel > 2 || endRel > 2));
+
+  let crossingLabel: string | undefined;
+  if (isBridge) crossingLabel = '跨河高架橋';
+  else if (isUnderwater) crossingLabel = '潛盾下穿水系';
+  else if (hasHillTunnel) crossingLabel = '穿山深埋隧道';
+  else if (hasPortalTransition) crossingLabel = '高架-地下過渡坡道';
+  else if (hasCrossUnderpass) crossingLabel = '穿層下鑽立交';
+
+  return {
+    fromElevM: elevationPoints[0],
+    toElevM: elevationPoints[N],
+    midElevM: elevationPoints[Math.floor(N / 2)],
+    maxGradePercent: Number(maxGradePercent.toFixed(1)),
+    elevationPoints,
+    groundElevationPoints,
+    isUnderwater,
+    isBridge,
+    hasHillTunnel,
+    hasCrossUnderpass,
+    crossingLabel,
+  };
+}
+
+/**
+ * Evaluates absolute rail elevation (m), terrain ground elevation (m), relative clearance (m),
+ * and longitudinal slope (rise/run) at normalized position t in [0, 1].
+ */
+export function evalSegmentElevationAt(
+  map: CityMap,
+  stA: Station,
+  stB: Station,
+  seg: TrackSegment | undefined,
+  t: number
+): { absElevM: number; groundElevM: number; clearanceM: number; slope: number } {
+  const clampedT = Math.max(0, Math.min(1, t));
+  const cx = seg ? seg.controlX : (stA.x + stB.x) / 2;
+  const cy = seg ? seg.controlY : (stA.y + stB.y) / 2;
+
+  let pts = seg?.elevationPoints;
+  let gPts = seg?.groundElevationPoints;
+  if (!pts || pts.length < 2) {
+    const prof = computeSegmentElevationProfile(
+      map,
+      stA.x,
+      stA.y,
+      cx,
+      cy,
+      stB.x,
+      stB.y,
+      seg?.depth ?? stA.depth,
+      stA.elevationMeters,
+      stB.elevationMeters
+    );
+    pts = prof.elevationPoints;
+    gPts = prof.groundElevationPoints;
+    if (seg) {
+      seg.elevationPoints = pts;
+      seg.groundElevationPoints = gPts;
+      seg.fromElevM = prof.fromElevM;
+      seg.toElevM = prof.toElevM;
+      seg.midElevM = prof.midElevM;
+      seg.maxGradePercent = prof.maxGradePercent;
+      if (!seg.crossingLabel && prof.crossingLabel) seg.crossingLabel = prof.crossingLabel;
+    }
+  }
+
+  const n = pts.length - 1;
+  const fIdx = clampedT * n;
+  const i0 = Math.min(n - 1, Math.floor(fIdx));
+  const frac = fIdx - i0;
+  const absElevM = pts[i0] * (1 - frac) + pts[i0 + 1] * frac;
+  const groundElevM =
+    gPts && gPts.length === pts.length
+      ? gPts[i0] * (1 - frac) + gPts[i0 + 1] * frac
+      : 2;
+  const segMeters = Math.max(200, pixelsToKmAt(seg?.length ?? Math.hypot(stB.x - stA.x, stB.y - stA.y), map, cy) * 1000);
+  const stepMeters = segMeters / n;
+  const slope = (pts[i0 + 1] - pts[i0]) / Math.max(60, stepMeters);
+
+  return {
+    absElevM,
+    groundElevM,
+    clearanceM: absElevM - groundElevM,
+    slope,
+  };
+}
+
+/**
+ * Computes realistic track capex in 萬元 (e.g. ~8,000–35,000 萬 = 0.8–3.5 億元 per segment),
+ * incorporating terrain hills, water crossings, vertical elevation transitions, and grade steepness.
  */
 export function analyzeTrackCrossing(
   map: CityMap,
@@ -837,47 +1122,73 @@ export function analyzeTrackCrossing(
   depth: TrackDepth,
   difficulty: DifficultyConfig,
   _forDisplayEstimate = false,
-  speedKmh: LineSpeedKmh = 60
-): { isUnderwater: boolean; isBridge: boolean; length: number; cost: number; minRadiusM: number } {
-  const steps = 24;
-  let waterHits = 0;
-  let hillHits = 0;
-
-  for (let i = 0; i <= steps; i++) {
-    const p = evalQuadraticBezier(x0, y0, cx, cy, x1, y1, i / steps);
-    if (isWaterAt(map, p.x, p.y).isWater) {
-      waterHits++;
-    }
-    const gx = Math.floor(p.x / map.cellSize);
-    const gy = Math.floor(p.y / map.cellSize);
-    if (gx >= 0 && gx < map.cols && gy >= 0 && gy < map.rows) {
-      const cell = map.cells[gy * map.cols + gx];
-      if (cell && cell.terrain === 'hill') {
-        hillHits++;
-      }
-    }
-  }
-
-  const crossesWater = waterHits > 0;
-  const isBridge = crossesWater && depth === 'EL';
-  const isUnderwater = crossesWater && depth !== 'EL';
-
+  speedKmh: LineSpeedKmh = 60,
+  fromRelElevM?: number,
+  toRelElevM?: number,
+  existingSegments: TrackSegment[] = [],
+  existingStations: Station[] = []
+): {
+  isUnderwater: boolean;
+  isBridge: boolean;
+  length: number;
+  cost: number;
+  minRadiusM: number;
+  fromElevM: number;
+  toElevM: number;
+  midElevM: number;
+  maxGradePercent: number;
+  elevationPoints: number[];
+  groundElevationPoints: number[];
+  crossingLabel?: string;
+} {
   const length = estimateQuadraticLength(x0, y0, cx, cy, x1, y1);
   const km = estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1);
   const depthCfg = DEPTH_LEVELS.find((d) => d.id === depth) ?? DEPTH_LEVELS[1];
+
+  const profile = computeSegmentElevationProfile(
+    map,
+    x0,
+    y0,
+    cx,
+    cy,
+    x1,
+    y1,
+    depth,
+    fromRelElevM,
+    toRelElevM,
+    existingSegments,
+    existingStations
+  );
 
   // ~6,500 萬元 / km base cost for underground B1 (~0.65億/km)
   const baseCostPerKmWan = 6500;
   const speedCapexMult = Math.max(0.95, LINE_SPEED_CONFIGS[speedKmh]?.costMult ?? 1);
   let multiplier = depthCfg.costMult * speedCapexMult;
-  if (isUnderwater) multiplier *= 1.85;
-  if (isBridge) multiplier *= 1.45;
-  if (hillHits > 0 && depth !== 'EL') multiplier *= 1.25;
+  if (profile.isUnderwater) multiplier *= 1.85;
+  if (profile.isBridge) multiplier *= 1.45;
+  if (profile.hasHillTunnel && depth !== 'EL') multiplier *= 1.28;
+  if (profile.hasCrossUnderpass) multiplier *= 1.15;
+  // Steep longitudinal grade (>2.5%) & vertical portal ramp engineering surcharge
+  const gradeSurcharge = 1 + Math.min(0.45, Math.max(0, profile.maxGradePercent - 2.2) * 0.08);
+  multiplier *= gradeSurcharge;
 
   const cost = Math.round(km * baseCostPerKmWan * multiplier * difficulty.costMultiplier);
   const minRadiusM = computeBezierMinRadiusMeters(map, x0, y0, cx, cy, x1, y1);
 
-  return { isUnderwater, isBridge, length, cost, minRadiusM };
+  return {
+    isUnderwater: profile.isUnderwater,
+    isBridge: profile.isBridge,
+    length,
+    cost,
+    minRadiusM,
+    fromElevM: profile.fromElevM,
+    toElevM: profile.toElevM,
+    midElevM: profile.midElevM,
+    maxGradePercent: profile.maxGradePercent,
+    elevationPoints: profile.elevationPoints,
+    groundElevationPoints: profile.groundElevationPoints,
+    crossingLabel: profile.crossingLabel,
+  };
 }
 
 export function getStationBuildCost(
@@ -893,25 +1204,692 @@ export function getStationBuildCost(
   return Math.round(cfg.cost * depthCfg.costMult * waterMult * difficulty.costMultiplier);
 }
 
-export function getTimeOfDayDemand(minutesOfDay: number): {
+export interface TimeDemandProfile {
   multiplier: number;
   periodLabel: string;
-  flowBias: 'to_work' | 'to_home' | 'balanced';
-} {
-  const hour = minutesOfDay / 60;
-  if (hour >= 7 && hour < 9.5) {
-    return { multiplier: 2.35, periodLabel: '早高峰通勤', flowBias: 'to_work' };
-  }
-  if (hour >= 17 && hour < 19.8) {
-    return { multiplier: 2.45, periodLabel: '晚高峰返家', flowBias: 'to_home' };
-  }
+  flowBias: 'to_work' | 'to_home' | 'leisure' | 'balanced';
+  isWeekend: boolean;
+  dayOfWeek: number; // 1 (Mon) .. 7 (Sun)
+}
+
+export function getTimeOfDayDemand(minutesOfDay: number, day = 1): TimeDemandProfile {
+  const dayOfWeek = (((Math.max(1, Math.floor(day)) - 1) % 7) + 1);
+  const isWeekend = dayOfWeek >= 6;
+  const hour = (minutesOfDay / 60) % 24;
+
   if (hour >= 1 && hour < 4.5) {
-    return { multiplier: 0.18, periodLabel: '深夜維修時段', flowBias: 'balanced' };
+    return {
+      multiplier: 0.1,
+      periodLabel: isWeekend ? '週末深夜維修' : '深夜維修時段',
+      flowBias: 'balanced',
+      isWeekend,
+      dayOfWeek,
+    };
+  }
+
+  if (isWeekend) {
+    if (hour >= 4.5 && hour < 8.5) {
+      return { multiplier: 0.58, periodLabel: '週末清晨', flowBias: 'balanced', isWeekend, dayOfWeek };
+    }
+    if (hour >= 8.5 && hour < 12.5) {
+      return { multiplier: 1.28, periodLabel: '週末上午出遊', flowBias: 'leisure', isWeekend, dayOfWeek };
+    }
+    if (hour >= 12.5 && hour < 20.5) {
+      return { multiplier: 1.48, periodLabel: '週末商圈人潮', flowBias: 'leisure', isWeekend, dayOfWeek };
+    }
+    return { multiplier: 0.82, periodLabel: '週末夜間返程', flowBias: 'to_home', isWeekend, dayOfWeek };
+  }
+
+  if (hour >= 4.5 && hour < 7) {
+    return { multiplier: 0.62, periodLabel: '清晨首班通勤', flowBias: 'to_work', isWeekend, dayOfWeek };
+  }
+  if (hour >= 7 && hour < 9.5) {
+    return { multiplier: 2.45, periodLabel: '早高峰通勤', flowBias: 'to_work', isWeekend, dayOfWeek };
   }
   if (hour >= 9.5 && hour < 17) {
-    return { multiplier: 1.05, periodLabel: '日間平峰', flowBias: 'balanced' };
+    return { multiplier: 1.05, periodLabel: '日間平峰', flowBias: 'balanced', isWeekend, dayOfWeek };
   }
-  return { multiplier: 0.72, periodLabel: '夜間離峰', flowBias: 'balanced' };
+  if (hour >= 17 && hour < 19.8) {
+    return { multiplier: 2.55, periodLabel: '晚高峰返家', flowBias: 'to_home', isWeekend, dayOfWeek };
+  }
+  return { multiplier: 0.7, periodLabel: '夜間離峰', flowBias: 'to_home', isWeekend, dayOfWeek };
+}
+
+export interface StationCatchmentMass {
+  stationId: string;
+  popCovered: number;
+  jobsCovered: number;
+  originDailyTrips: number; // total outbound daily motorized trips generated (all modes)
+  destMass: number; // destination attractiveness across city
+  localCongestion: number; // 0..1 surface congestion around station
+  zoneBias: 'residential' | 'commercial' | 'industrial' | 'civic' | 'hub' | 'park';
+}
+
+export interface OdPairDemand {
+  fromId: string;
+  toId: string;
+  dailyMetroTrips: number;
+  currentTripsPerMin: number;
+  metroShare: number;
+  distKm: number;
+  estFare: number;
+}
+
+export interface OdMatrixSummary {
+  projectedDailyRidership: number;
+  weekdayProjectedRidership: number;
+  weekendProjectedRidership: number;
+  dailyTotalCityTrips: number;
+  modeSharePercent: number;
+  weekdayModeSharePercent: number;
+  weekendModeSharePercent: number;
+  odCaptureRatePercent: number; // mode share among OD pairs that actually have metro access on both ends
+  avgServedModeShare: number; // 0..1
+  stationMassMap: Map<string, StationCatchmentMass>;
+  stationOutboundPairs: Map<string, OdPairDemand[]>;
+  stationInboundRatio: Map<string, number>; // local congestion relief proxy per station
+  totalRatePerMin: number;
+}
+
+function sampleCellBilinear(
+  map: CityMap,
+  wx: number,
+  wy: number
+): {
+  pop: number;
+  jobs: number;
+  densityKm2: number;
+  landValue: number;
+  congestion: number;
+  zone: CityMap['cells'][number]['zone'];
+} {
+  const cs = map.cellSize;
+  const fxGrid = Math.max(0, Math.min(map.cols - 1.001, wx / cs - 0.5));
+  const fyGrid = Math.max(0, Math.min(map.rows - 1.001, wy / cs - 0.5));
+  const x0 = Math.floor(fxGrid);
+  const y0 = Math.floor(fyGrid);
+  const x1 = Math.min(map.cols - 1, x0 + 1);
+  const y1 = Math.min(map.rows - 1, y0 + 1);
+  const tx = fxGrid - x0;
+  const ty = fyGrid - y0;
+
+  const c00 = map.cells[y0 * map.cols + x0];
+  const c10 = map.cells[y0 * map.cols + x1];
+  const c01 = map.cells[y1 * map.cols + x0];
+  const c11 = map.cells[y1 * map.cols + x1];
+
+  const weights = [
+    { c: c00, w: (1 - tx) * (1 - ty) },
+    { c: c10, w: tx * (1 - ty) },
+    { c: c01, w: (1 - tx) * ty },
+    { c: c11, w: tx * ty },
+  ];
+
+  let pop = 0;
+  let jobs = 0;
+  let densityKm2 = 0;
+  let landValue = 0;
+  let congestion = 0;
+  let wSum = 0;
+  let bestLandCell = c00;
+  let bestLandW = -1;
+
+  for (const item of weights) {
+    if (!item.c || item.c.terrain === 'water') continue;
+    wSum += item.w;
+    pop += item.c.population * item.w;
+    jobs += item.c.jobs * item.w;
+    const cellDens = item.c.densityPerSqKm ?? (item.c.population + item.c.jobs) * 24;
+    densityKm2 += cellDens * item.w;
+    landValue += item.c.landValue * item.w;
+    congestion += item.c.roadCongestion * item.w;
+    if (item.w > bestLandW) {
+      bestLandW = item.w;
+      bestLandCell = item.c;
+    }
+  }
+
+  if (wSum <= 0.001) {
+    const center = map.cells[y0 * map.cols + x0];
+    return {
+      pop: center?.population ?? 60,
+      jobs: center?.jobs ?? 30,
+      densityKm2: center?.densityPerSqKm ?? 1500,
+      landValue: center?.landValue ?? 1.0,
+      congestion: center?.roadCongestion ?? 0.2,
+      zone: center?.zone ?? 'residential',
+    };
+  }
+
+  return {
+    pop: pop / wSum,
+    jobs: jobs / wSum,
+    densityKm2: densityKm2 / wSum,
+    landValue: landValue / wSum,
+    congestion: congestion / wSum,
+    zone: bestLandCell?.zone ?? 'residential',
+  };
+}
+
+function computeStationCatchmentMass(
+  map: CityMap,
+  st: Station,
+  extraCores: ReturnType<typeof getLoadedUrbanCores>,
+  servingLineCount: number
+): StationCatchmentMass {
+  const cfg = STATION_CONFIGS[st.size];
+  const coreKm = cfg.coreCatchmentPx * 0.0495; // ~0.45–0.63 km
+  const maxKm = cfg.catchment * 0.0495; // ~0.75–1.19 km
+  // Effective catchment area integrating 500m core (0.90) + 500-800m steep decay (0.34)
+  const rawAreaKm2 = Math.PI * (coreKm * coreKm * 0.9 + (maxKm * maxKm - coreKm * coreKm) * 0.34);
+
+  // Sample 5-point land ratio around station so riverfront/coastal stations discount open water
+  const probeOffset = cfg.coreCatchmentPx * 0.65;
+  const probes = [
+    [0, 0],
+    [probeOffset, 0],
+    [-probeOffset, 0],
+    [0, probeOffset],
+    [0, -probeOffset],
+  ];
+  let landHits = 0;
+  for (const [ox, oy] of probes) {
+    if (!isWaterAt(map, st.x + ox, st.y + oy).isWater) landHits++;
+  }
+  const landFraction = Math.max(0.25, landHits / probes.length);
+  const effAreaKm2 = rawAreaKm2 * landFraction;
+
+  const gx = Math.floor(st.x / map.cellSize);
+  const gy = Math.floor(st.y / map.cellSize);
+  const inYrdGrid = gx >= 0 && gx < map.cols && gy >= 0 && gy < map.rows;
+  const sampled = sampleCellBilinear(map, st.x, st.y);
+
+  let popCovered = 0;
+  let jobsCovered = 0;
+  let localCongestion = sampled.congestion;
+  let zoneBias: StationCatchmentMass['zoneBias'] =
+    sampled.zone === 'none' ? 'residential' : sampled.zone;
+
+  if (inYrdGrid && sampled.pop + sampled.jobs > 35) {
+    const totalActivity = Math.max(1, sampled.pop + sampled.jobs);
+    const popShare = sampled.pop / totalActivity;
+    const jobShare = sampled.jobs / totalActivity;
+    // WorldPop density (pop/km^2) scaled by TOD landValue growth; fallback safely for sparse/boosted cells
+    const effResDensityKm2 = Math.max(sampled.densityKm2, sampled.pop * 26) * (0.85 + 0.15 * sampled.landValue);
+    popCovered = effResDensityKm2 * effAreaKm2 * (0.45 + popShare * 0.85);
+    const jobToResRatio = jobShare / Math.max(0.2, popShare);
+    jobsCovered = popCovered * Math.min(2.6, Math.max(0.22, jobToResRatio)) * (0.88 + 0.18 * sampled.landValue);
+  } else {
+    // National mode outside YRD populated grid: synthesize density from unlocked district & urban cores
+    let hostDist: DistrictInfo | undefined;
+    for (const d of map.districts) {
+      if (pointInDistrict(d, st.x, st.y)) {
+        hostDist = d;
+        break;
+      }
+    }
+    const baseDistPop = hostDist?.realPopulation ?? 650000;
+    const urbanR = Math.max(80, (hostDist?.radius ?? 160) * 0.85);
+    const avgUrbanDensity = Math.min(36000, Math.max(4500, baseDistPop / Math.max(18, (urbanR * 0.0495) ** 2 * Math.PI)));
+
+    let coreScore = 0.25;
+    let coreType: 'cbd' | 'res' | 'ind' = 'res';
+    for (const c of extraCores) {
+      const dist = Math.hypot(st.x - c.wx, st.y - c.wy);
+      if (dist < c.radiusPx) {
+        const s = 1 - dist / c.radiusPx;
+        if (s > coreScore) {
+          coreScore = s;
+          coreType = c.type;
+        }
+      }
+    }
+    const localDensKm2 = avgUrbanDensity * (0.55 + coreScore * 1.45);
+    if (coreType === 'cbd') {
+      zoneBias = 'commercial';
+      popCovered = localDensKm2 * effAreaKm2 * 0.65;
+      jobsCovered = localDensKm2 * effAreaKm2 * 1.45;
+    } else if (coreType === 'ind') {
+      zoneBias = 'industrial';
+      popCovered = localDensKm2 * effAreaKm2 * 0.55;
+      jobsCovered = localDensKm2 * effAreaKm2 * 1.15;
+    } else {
+      zoneBias = 'residential';
+      popCovered = localDensKm2 * effAreaKm2 * 1.1;
+      jobsCovered = localDensKm2 * effAreaKm2 * 0.45;
+    }
+    localCongestion = Math.min(0.95, 0.25 + coreScore * 0.6);
+  }
+
+  // Nearby regional POIs within 800m walking/feeder distance strongly shape station O/D profile
+  const poiRadiusPx = cfg.catchment * 1.15;
+  let poiOriginBoost = 0;
+  let poiDestBoost = 0;
+  for (const poi of map.pois) {
+    const d = Math.hypot(poi.x - st.x, poi.y - st.y);
+    if (d <= poiRadiusPx) {
+      const prox = 1 - d / (poiRadiusPx * 1.15);
+      if (poi.kind === 'rail' || poi.kind === 'airport') {
+        zoneBias = 'hub';
+        poiOriginBoost += 9500 * prox;
+        poiDestBoost += 18000 * prox;
+      } else if (poi.kind === 'university' || poi.kind === 'hospital') {
+        if (zoneBias !== 'hub') zoneBias = 'civic';
+        poiOriginBoost += 3600 * prox;
+        poiDestBoost += 11000 * prox;
+      } else if (poi.kind === 'park') {
+        if (zoneBias !== 'hub' && zoneBias !== 'commercial' && jobsCovered < 28000) {
+          zoneBias = 'park';
+        }
+        poiDestBoost += 6500 * prox;
+      }
+    }
+  }
+  if ((st.size === 'hub' || st.size === 'mall' || servingLineCount >= 2) && jobsCovered >= 32000 && zoneBias === 'park') {
+    zoneBias = 'commercial';
+  }
+
+  // TOD property and multi-line interchange node attractiveness
+  if (st.todProperty) {
+    const lvScale = 1 + (st.todProperty.level - 1) * 0.55;
+    if (st.todProperty.kind === 'apartment') {
+      popCovered += 9500 * lvScale;
+      jobsCovered += 1800 * lvScale;
+    } else if (st.todProperty.kind === 'office') {
+      popCovered += 2000 * lvScale;
+      jobsCovered += 15500 * lvScale;
+    } else {
+      popCovered += 2600 * lvScale;
+      jobsCovered += 11500 * lvScale;
+    }
+  }
+  const transferNodeFactor = servingLineCount >= 2 ? 1 + Math.min(0.45, (servingLineCount - 1) * 0.16) : 1;
+
+  // Motorized trip generation rate (~1.25 outbound trips/resident/day + non-home-based origin trips from jobs/hubs)
+  const originDailyTrips =
+    (popCovered * 1.22 + jobsCovered * 0.28 + poiOriginBoost) * transferNodeFactor;
+  const destMass = (jobsCovered * 1.18 + popCovered * 0.34 + poiDestBoost) * transferNodeFactor;
+
+  return {
+    stationId: st.id,
+    popCovered,
+    jobsCovered,
+    originDailyTrips,
+    destMass,
+    localCongestion,
+    zoneBias,
+  };
+}
+
+let cachedOdMatrixKey = '';
+let cachedOdMatrixSummary: OdMatrixSummary | null = null;
+
+export function computeNetworkOdMatrix(
+  map: CityMap,
+  stations: Station[],
+  lines: TransitLine[],
+  router: TransitRouter,
+  difficulty: DifficultyConfig,
+  farePolicy: FarePolicy,
+  minutesOfDay = 12 * 60,
+  day = 1
+): OdMatrixSummary {
+  const liveStations = stations.filter((s) => !s.isDraft);
+  const liveLines = lines.filter((l) => !l.isDraft && l.stationIds.length >= 2);
+  const demandInfo = getTimeOfDayDemand(minutesOfDay, day);
+  const timeBucket = Math.floor(minutesOfDay / 30);
+
+  // Compute total unlocked metropolitan population & competing destination pool
+  let unlockedPop = 0;
+  let hasRealDistPop = false;
+  for (const d of map.districts) {
+    if (typeof d.realPopulation === 'number') {
+      hasRealDistPop = true;
+      if (d.unlocked) unlockedPop += d.realPopulation;
+    }
+  }
+  if (!hasRealDistPop || unlockedPop <= 0) {
+    let cellPop = 0;
+    for (const c of map.cells) cellPop += c.population;
+    unlockedPop = Math.max(400000, cellPop * 18);
+  }
+  const dailyTotalCityTrips = Math.max(120000, Math.round(unlockedPop * 1.25));
+
+  // Build coarse cache key so 60fps simulation reuses OD matrix cleanly
+  const topoSig = `${liveStations.map((s) => `${s.id}:${s.size}:${s.todProperty?.level ?? 0}:${Math.round(s.congestionLoad * 10)}`).join('|')}__${liveLines.map((l) => `${l.id}:${l.stationIds.length}:${l.headwayMin}:${l.carCount}:${l.speedKmh ?? 60}:${l.serviceMode}:${l.nightMaintenance ? 1 : 0}`).join('|')}`;
+  const fullKey = `${map.seed}_${unlockedPop}_${topoSig}_${farePolicy.baseFare}_${farePolicy.stepFare}_${farePolicy.maxFare}_${difficulty.id}_${demandInfo.isWeekend ? 'WE' : 'WD'}_${timeBucket}`;
+  if (cachedOdMatrixKey === fullKey && cachedOdMatrixSummary) {
+    return cachedOdMatrixSummary;
+  }
+
+  const stationMassMap = new Map<string, StationCatchmentMass>();
+  const stationOutboundPairs = new Map<string, OdPairDemand[]>();
+  const stationInboundRatio = new Map<string, number>();
+
+  if (liveStations.length < 2 || liveLines.length === 0) {
+    const empty: OdMatrixSummary = {
+      projectedDailyRidership: 0,
+      weekdayProjectedRidership: 0,
+      weekendProjectedRidership: 0,
+      dailyTotalCityTrips,
+      modeSharePercent: 0,
+      weekdayModeSharePercent: 0,
+      weekendModeSharePercent: 0,
+      odCaptureRatePercent: 0,
+      avgServedModeShare: 0,
+      stationMassMap,
+      stationOutboundPairs,
+      stationInboundRatio,
+      totalRatePerMin: 0,
+    };
+    cachedOdMatrixKey = fullKey;
+    cachedOdMatrixSummary = empty;
+    return empty;
+  }
+
+  const extraCores = getLoadedUrbanCores(map);
+  const servingLinesByStation = new Map<string, TransitLine[]>();
+  for (const st of liveStations) {
+    servingLinesByStation.set(st.id, []);
+    stationOutboundPairs.set(st.id, []);
+  }
+  for (const line of liveLines) {
+    for (const stId of line.stationIds) {
+      servingLinesByStation.get(stId)?.push(line);
+    }
+  }
+
+  for (const st of liveStations) {
+    const servingCount = servingLinesByStation.get(st.id)?.length ?? 0;
+    stationMassMap.set(st.id, computeStationCatchmentMass(map, st, extraCores, servingCount));
+  }
+
+  // Competing destination field across the unlocked urban footprint
+  const effectiveCompetingPool = Math.max(
+    750000,
+    Math.min(unlockedPop * 0.48, 3600000)
+  );
+
+  // Network-size & transfer maturity factor per connected component:
+  // Isolated 2-station lines carry realistic opening ridership (~hundreds to ~1,200 pax/day),
+  // scaling non-linearly via Metcalfe/network effect as lines & interchange hubs expand.
+  const compStationCount = new Map<number, number>();
+  const compLineSets = new Map<number, Set<string>>();
+  for (const st of liveStations) {
+    const cid = router.getComponentId(st.id);
+    if (cid <= 0) continue;
+    compStationCount.set(cid, (compStationCount.get(cid) ?? 0) + 1);
+    if (!compLineSets.has(cid)) compLineSets.set(cid, new Set());
+    for (const l of servingLinesByStation.get(st.id) ?? []) {
+      compLineSets.get(cid)!.add(l.id);
+    }
+  }
+  const getComponentNetworkFactor = (cid: number): number => {
+    const nSt = compStationCount.get(cid) ?? 0;
+    const nLines = compLineSets.get(cid)?.size ?? 0;
+    if (nSt < 2) return 0;
+    const baseReach =
+      nSt === 2
+        ? 0.21
+        : nSt === 3
+        ? 0.34
+        : nSt <= 5
+        ? 0.48
+        : Math.min(1.16, 0.42 + Math.log2(nSt - 1) * 0.17);
+    const transferBonus = nSt >= 3 && nLines >= 2 ? Math.min(0.24, (nLines - 1) * 0.07) : 0;
+    return Math.min(1.32, baseReach + transferBonus);
+  };
+
+  // Compute each line's headway & capacity stress
+  const lineHourlyCap = new Map<string, number>();
+  for (const l of liveLines) {
+    const headway = Math.max(2, l.headwayMin);
+    const freqPerHr = 60 / headway;
+    const cars = l.carCount || 6;
+    const cap = freqPerHr * 2 * cars * 310;
+    lineHourlyCap.set(l.id, cap);
+  }
+
+  const hour = (minutesOfDay / 60) % 24;
+  const isNightWindow = hour >= 1 && hour < 4.5;
+
+  let projectedDailyRidership = 0;
+  let weekdayProjectedRidership = 0;
+  let weekendProjectedRidership = 0;
+  let totalPotentialServedCorridor = 0;
+  let totalRatePerMin = 0;
+
+  // Compute connected OD Matrix for every ordered pair (i -> j) in the same connected network component
+  for (let i = 0; i < liveStations.length; i++) {
+    const stA = liveStations[i];
+    const massA = stationMassMap.get(stA.id)!;
+    const linesA = servingLinesByStation.get(stA.id) ?? [];
+    if (linesA.length === 0) continue;
+    const compFactor = getComponentNetworkFactor(router.getComponentId(stA.id));
+    if (compFactor <= 0) continue;
+
+    // Effective wait time at origin station (half of best serving active line headway)
+    const activeLinesA = linesA.filter((l) => !(l.nightMaintenance && isNightWindow));
+    const bestHeadwayA =
+      linesA.length > 0 ? Math.min(...linesA.map((l) => l.headwayMin)) : 10;
+    const avgWaitMin = bestHeadwayA * 0.5;
+
+    // Track total destination share captured out of massA.originDailyTrips so sum(share_j) <= 0.90
+    const rawPairEntries: Array<{
+      stB: Station;
+      massB: StationCatchmentMass;
+      distKm: number;
+      rawGravityShare: number;
+      routeCostMin: number;
+      transfers: number;
+      lineClosed: boolean;
+      estFare: number;
+      metroShare: number;
+    }> = [];
+
+    let sumDestShare = 0;
+    for (let j = 0; j < liveStations.length; j++) {
+      if (i === j) continue;
+      const stB = liveStations[j];
+      // Strict Condition 1: Must belong to the exact same connected metro network component
+      if (!router.areStationsConnected(stA.id, stB.id)) continue;
+
+      const route = router.findRoute(stA.id, stB.id);
+      if (!route.reachable) continue;
+
+      const massB = stationMassMap.get(stB.id)!;
+      const distKm = Math.max(0.15, measureWorldSegmentKm(map, stA.x, stA.y, stB.x, stB.y));
+
+      // Strict Condition 2: Short-hop walk-instead deterrence under 600m
+      let shortHopFactor = 1.0;
+      if (distKm < 0.35) {
+        shortHopFactor = 0.04;
+      } else if (distKm < 0.6) {
+        shortHopFactor = 0.04 + 0.16 * ((distKm - 0.35) / 0.25);
+      } else if (distKm < 1.2) {
+        shortHopFactor = 0.2 + 0.8 * ((distKm - 0.6) / 0.6);
+      }
+
+      // Gravity decay over urban distance: pairs 2-12 km apart interact strongly, 40km+ tapers smoothly
+      const gravityKernel = (1.35 / Math.pow(1 + distKm / 5.2, 1.22)) * compFactor;
+      const rawGravityShare = (massB.destMass / effectiveCompetingPool) * gravityKernel * shortHopFactor;
+      sumDestShare += rawGravityShare;
+
+      // Mode Choice: Generalized Cost comparison (Metro vs Surface Road)
+      const estFare = computeProgressiveFare(distKm * 1.15, farePolicy);
+      const crowdingPenalty =
+        ((stA.congestionLoad + stB.congestionLoad) * 0.5) * 4.8 +
+        (route.transfers > 0 ? 1.5 : 0);
+      const transferMin = route.transfers * 5.2;
+      const accessEgressMin = 7.2; // 500m-800m walk at origin + destination + station entry/exit
+      const fareMin = Math.max(0, estFare - 1.5) * 1.45;
+      const lineClosed = activeLinesA.length === 0;
+
+      const uMetro =
+        accessEgressMin +
+        avgWaitMin +
+        route.totalCost +
+        transferMin +
+        fareMin +
+        crowdingPenalty +
+        (lineClosed ? 180 : 0);
+
+      // Surface car / bus / e-bike generalized time
+      const avgSurfCong = 0.5 * (massA.localCongestion + massB.localCongestion);
+      const roadDistKm = distKm * 1.22;
+      const surfSpeedKmh = (27.5 / (1 + 1.65 * avgSurfCong)) * (0.9 + 0.2 * difficulty.roadCompetition);
+      const surfParkingWait = 6.2 + 3.8 * avgSurfCong;
+      const surfCostMin = distKm * 0.85;
+      const uSurface = (roadDistKm / Math.max(7.5, surfSpeedKmh)) * 60 + surfParkingWait + surfCostMin;
+
+      const logitBeta = 0.135;
+      const rawMetroShare = lineClosed
+        ? 0
+        : 1 / (1 + Math.exp(logitBeta * (uMetro - uSurface)));
+      // Clamp walk-instead pairs (<600m) even further on mode share
+      const metroShare = distKm < 0.6 ? Math.min(rawMetroShare, 0.28) : rawMetroShare;
+
+      rawPairEntries.push({
+        stB,
+        massB,
+        distKm,
+        rawGravityShare,
+        routeCostMin: route.totalCost,
+        transfers: route.transfers,
+        lineClosed,
+        estFare,
+        metroShare,
+      });
+    }
+
+    // Conservation cap: outbound trips to all served destinations cannot exceed 90% of station A's trips
+    const normFactor = sumDestShare > 0.9 ? 0.9 / sumDestShare : 1.0;
+
+    let stationServedOriginTrips = 0;
+    let stationTotalMetroTrips = 0;
+    const outboundList: OdPairDemand[] = [];
+
+    for (const entry of rawPairEntries) {
+      const destFrac = entry.rawGravityShare * normFactor;
+      // Total person trips across all modes wanting to travel A -> B per day
+      const potentialCorridorDaily = massA.originDailyTrips * destFrac;
+      const dailyMetroTrips = potentialCorridorDaily * entry.metroShare;
+
+      // Weekday vs Weekend multipliers based on land-use zones
+      let weekdayBias = 1.0;
+      let weekendBias = 0.92;
+      if (entry.massB.zoneBias === 'commercial') {
+        weekdayBias = 1.08;
+        weekendBias = 1.18;
+      } else if (entry.massB.zoneBias === 'industrial') {
+        weekdayBias = 1.14;
+        weekendBias = 0.36;
+      } else if (entry.massB.zoneBias === 'park') {
+        weekdayBias = 0.65;
+        weekendBias = 1.75;
+      } else if (entry.massB.zoneBias === 'civic') {
+        weekdayBias = 1.05;
+        weekendBias = 1.12;
+      } else if (entry.massB.zoneBias === 'hub') {
+        weekdayBias = 1.05;
+        weekendBias = 1.25;
+      }
+
+      // Current period directional bias
+      let periodDirBias = 1.0;
+      if (demandInfo.flowBias === 'to_work') {
+        const fromRes = massA.zoneBias === 'residential' ? 1.28 : 0.78;
+        const toWork =
+          entry.massB.zoneBias === 'commercial' ||
+          entry.massB.zoneBias === 'industrial' ||
+          entry.massB.zoneBias === 'civic' ||
+          entry.massB.zoneBias === 'hub'
+            ? 1.35
+            : 0.72;
+        periodDirBias = fromRes * toWork;
+      } else if (demandInfo.flowBias === 'to_home') {
+        const fromWork =
+          massA.zoneBias === 'commercial' ||
+          massA.zoneBias === 'industrial' ||
+          massA.zoneBias === 'civic'
+            ? 1.32
+            : 0.85;
+        const toRes = entry.massB.zoneBias === 'residential' ? 1.35 : 0.78;
+        periodDirBias = fromWork * toRes;
+      } else if (demandInfo.flowBias === 'leisure') {
+        const toLeisure =
+          entry.massB.zoneBias === 'commercial' ||
+          entry.massB.zoneBias === 'park' ||
+          entry.massB.zoneBias === 'civic' ||
+          entry.massB.zoneBias === 'hub'
+            ? 1.42
+            : entry.massB.zoneBias === 'industrial'
+            ? 0.35
+            : 0.88;
+        periodDirBias = toLeisure;
+      }
+
+      const activeDaily = dailyMetroTrips * (demandInfo.isWeekend ? weekendBias : weekdayBias);
+      const currentTripsPerMin = (activeDaily / 1440) * demandInfo.multiplier * periodDirBias;
+
+      projectedDailyRidership += activeDaily;
+      weekdayProjectedRidership += dailyMetroTrips * weekdayBias;
+      weekendProjectedRidership += dailyMetroTrips * weekendBias;
+      totalPotentialServedCorridor += potentialCorridorDaily;
+      stationServedOriginTrips += potentialCorridorDaily;
+      stationTotalMetroTrips += activeDaily;
+      totalRatePerMin += currentTripsPerMin;
+
+      if (currentTripsPerMin > 0.001 || dailyMetroTrips > 5) {
+        outboundList.push({
+          fromId: stA.id,
+          toId: entry.stB.id,
+          dailyMetroTrips,
+          currentTripsPerMin,
+          metroShare: entry.metroShare,
+          distKm: entry.distKm,
+          estFare: entry.estFare,
+        });
+      }
+    }
+
+    stationOutboundPairs.set(stA.id, outboundList);
+    // Station local congestion relief depends on actual OD mode share & destination coverage
+    const reliefFraction =
+      massA.originDailyTrips > 0
+        ? Math.min(0.68, stationTotalMetroTrips / massA.originDailyTrips)
+        : 0;
+    stationInboundRatio.set(stA.id, reliefFraction);
+    void stationServedOriginTrips;
+  }
+
+  const odCaptureRatePercent =
+    totalPotentialServedCorridor > 0
+      ? Math.min(100, (projectedDailyRidership / totalPotentialServedCorridor) * 100)
+      : 0;
+  const modeSharePercent = Math.min(85, (projectedDailyRidership / dailyTotalCityTrips) * 100);
+  const weekdayModeSharePercent = Math.min(85, (weekdayProjectedRidership / dailyTotalCityTrips) * 100);
+  const weekendModeSharePercent = Math.min(85, (weekendProjectedRidership / dailyTotalCityTrips) * 100);
+
+  const summary: OdMatrixSummary = {
+    projectedDailyRidership: Math.round(projectedDailyRidership),
+    weekdayProjectedRidership: Math.round(weekdayProjectedRidership),
+    weekendProjectedRidership: Math.round(weekendProjectedRidership),
+    dailyTotalCityTrips,
+    modeSharePercent: Number(modeSharePercent.toFixed(2)),
+    weekdayModeSharePercent: Number(weekdayModeSharePercent.toFixed(2)),
+    weekendModeSharePercent: Number(weekendModeSharePercent.toFixed(2)),
+    odCaptureRatePercent: Number(odCaptureRatePercent.toFixed(1)),
+    avgServedModeShare: odCaptureRatePercent / 100,
+    stationMassMap,
+    stationOutboundPairs,
+    stationInboundRatio,
+    totalRatePerMin,
+  };
+
+  cachedOdMatrixKey = fullKey;
+  cachedOdMatrixSummary = summary;
+  return summary;
 }
 
 export interface TickResult {
@@ -919,6 +1897,7 @@ export interface TickResult {
   revenueDelta: number; // in 萬元
   satisfaction: number;
   avgFare: number;
+  odSummary: OdMatrixSummary;
 }
 
 export function stepSimulation(
@@ -931,7 +1910,8 @@ export function stepSimulation(
   lines: TransitLine[],
   router: TransitRouter,
   difficulty: DifficultyConfig,
-  farePolicy: FarePolicy
+  farePolicy: FarePolicy,
+  day = 1
 ): TickResult {
   const liveStations = stations.filter((s) => !s.isDraft);
   const liveLines = lines.filter((l) => !l.isDraft);
@@ -943,128 +1923,70 @@ export function stepSimulation(
     segMap.set(`${seg.toStationId}_${seg.fromStationId}`, seg);
   }
 
-  const demandInfo = getTimeOfDayDemand(gameMinutesOfDay);
-  const hour = gameMinutesOfDay / 60;
+  const demandInfo = getTimeOfDayDemand(gameMinutesOfDay, day);
+  const hour = (gameMinutesOfDay / 60) % 24;
   const isNightWindow = hour >= 1 && hour < 4.5;
 
-  // Each simulated agent represents ~480 real daily commuters for city-scale metrics
-  const AGENT_TO_CITY_PAX = 480;
+  const odSummary = computeNetworkOdMatrix(
+    map,
+    stations,
+    lines,
+    router,
+    difficulty,
+    farePolicy,
+    gameMinutesOfDay,
+    day
+  );
+
+  // Dynamic visual scaling: keeps small 2-station lines lively (12 pax/dot -> ~2,000-8,000 pax/day)
+  // while keeping mega multi-million-pax networks smooth at 60fps (up to 480 pax/dot).
+  const agentPaxScale = Math.max(
+    12,
+    Math.min(480, Math.round(odSummary.projectedDailyRidership / 3400))
+  );
+
   let ridershipDelta = 0;
   let revenueDeltaWan = 0;
   let fareSum = 0;
   let fareCount = 0;
 
-  // 1. Spawn commuters into stations
-  if (liveStations.length >= 2 && dtSimMinutes > 0) {
-    const residentialStations: Station[] = [];
-    const jobStations: Station[] = [];
-
-    const extraCores = getLoadedUrbanCores(map);
-
+  // 1. Spawn commuters strictly from connected OD Matrix pairs
+  if (liveStations.length >= 2 && dtSimMinutes > 0 && odSummary.projectedDailyRidership > 0) {
     for (const st of liveStations) {
-      const gx = Math.floor(st.x / map.cellSize);
-      const gy = Math.floor(st.y / map.cellSize);
-      let localPop = 0;
-      let localJobs = 0;
+      const pairs = odSummary.stationOutboundPairs.get(st.id);
+      if (!pairs || pairs.length === 0) continue;
 
-      const inYrdGrid = gx >= 0 && gx < map.cols && gy >= 0 && gy < map.rows;
-      if (inYrdGrid) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dx = -1; dx <= 1; dx++) {
-            const cx = gx + dx;
-            const cy = gy + dy;
-            if (cx >= 0 && cx < map.cols && cy >= 0 && cy < map.rows) {
-              const c = map.cells[cy * map.cols + cx];
-              localPop += c.population * c.landValue;
-              localJobs += c.jobs * c.landValue;
-            }
-          }
-        }
-      }
-      if (!inYrdGrid || localPop + localJobs < 20) {
-        // National mode outside YRD populated grid: synthesize realistic local density from containing district & urban cores
-        let hostDist: DistrictInfo | undefined;
-        for (const d of map.districts) {
-          if (pointInDistrict(d, st.x, st.y)) {
-            hostDist = d;
+      let totalStationTripsPerMin = 0;
+      for (const p of pairs) totalStationTripsPerMin += p.currentTripsPerMin;
+      if (totalStationTripsPerMin <= 0) continue;
+
+      const expectedAgents = (totalStationTripsPerMin / agentPaxScale) * dtSimMinutes;
+      const count = Math.floor(expectedAgents) + (Math.random() < expectedAgents % 1 ? 1 : 0);
+
+      for (let i = 0; i < Math.min(count, 8); i++) {
+        if (st.waiting.length >= st.throughputCapacity * 0.4 + 90) break;
+
+        // Weighted sample destination proportional to OD pair current demand
+        let pick = Math.random() * totalStationTripsPerMin;
+        let chosenPair = pairs[pairs.length - 1];
+        for (const p of pairs) {
+          pick -= p.currentTripsPerMin;
+          if (pick <= 0) {
+            chosenPair = p;
             break;
           }
         }
-        const popScale = hostDist?.realPopulation
-          ? Math.min(2.6, Math.max(0.55, Math.sqrt(hostDist.realPopulation / 800000)))
-          : 1.0;
-        const growthScale = hostDist?.growthMultiplier ?? 1.25;
-        let coreScore = 0.3;
-        let coreType: 'cbd' | 'res' | 'ind' = 'res';
-        for (const c of extraCores) {
-          const dist = Math.hypot(st.x - c.wx, st.y - c.wy);
-          if (dist < c.radiusPx) {
-            const s = 1 - dist / c.radiusPx;
-            if (s > coreScore) {
-              coreScore = s;
-              coreType = c.type;
-            }
-          }
-        }
-        const todBonus = st.todProperty ? 1 + st.todProperty.level * 0.25 : 1;
-        const baseWeight = 2200 * popScale * growthScale * (0.65 + coreScore * 1.1) * todBonus;
-        if (coreType === 'cbd') {
-          localPop = baseWeight * 0.42;
-          localJobs = baseWeight * 0.85;
-        } else if (coreType === 'ind') {
-          localPop = baseWeight * 0.35;
-          localJobs = baseWeight * 0.78;
-        } else {
-          localPop = baseWeight * 0.82;
-          localJobs = baseWeight * 0.38;
-        }
-      }
-
-      if (localPop > 320) residentialStations.push(st);
-      if (localJobs > 320) jobStations.push(st);
-
-      const intensity =
-        demandInfo.flowBias === 'to_work'
-          ? localPop * 0.00048 + localJobs * 0.0001
-          : demandInfo.flowBias === 'to_home'
-          ? localJobs * 0.00048 + localPop * 0.0001
-          : (localPop + localJobs) * 0.00022;
-
-      const expectedNew = intensity * demandInfo.multiplier * dtSimMinutes;
-      const count = Math.floor(expectedNew) + (Math.random() < expectedNew % 1 ? 1 : 0);
-
-      for (let i = 0; i < Math.min(count, 6); i++) {
-        if (st.waiting.length >= st.throughputCapacity * 0.35 + 80) break;
-        const pool =
-          demandInfo.flowBias === 'to_work' && jobStations.length > 0
-            ? jobStations
-            : demandInfo.flowBias === 'to_home' && residentialStations.length > 0
-            ? residentialStations
-            : liveStations;
-        const target = pool[Math.floor(Math.random() * pool.length)];
-        if (!target || target.id === st.id) continue;
-
-        const route = router.findRoute(st.id, target.id);
+        const route = router.findRoute(st.id, chosenPair.toId);
         if (!route.reachable) continue;
-
-        // Price elasticity against progressive fare (geodesic km)
-        const distKm = measureWorldSegmentKm(map, st.x, st.y, target.x, target.y);
-        const estFare = computeProgressiveFare(distKm, farePolicy);
-        const farePenalty = Math.max(0, (estFare - 3) * 0.08);
-        if (
-          (route.totalCost > 48 * difficulty.passengerTolerance || farePenalty > 0.35) &&
-          Math.random() < (0.28 + farePenalty) * difficulty.roadCompetition
-        ) {
-          continue;
-        }
 
         st.waiting.push({
           id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           originId: st.id,
-          destinationId: target.id,
+          destinationId: chosenPair.toId,
           nextHopStationId: route.firstHopStationId,
           spawnTime: gameMinutesOfDay,
           patience: 100,
+          paxWeight: agentPaxScale,
         });
       }
     }
@@ -1077,7 +1999,7 @@ export function stepSimulation(
   for (const st of liveStations) {
     const kept = [];
     for (const p of st.waiting) {
-      p.patience -= dtSimMinutes * (1.2 / difficulty.passengerTolerance);
+      p.patience -= dtSimMinutes * (1.15 / difficulty.passengerTolerance);
       if (p.patience > 0) {
         kept.push(p);
       } else {
@@ -1141,7 +2063,7 @@ export function stepSimulation(
           state: 'dwelling',
           dwellTimer: 0.4,
           passengers: [],
-          capacity: line.carCount * 45,
+          capacity: line.carCount * 42,
           x: startSt.x,
           y: startSt.y,
           angle: 0,
@@ -1183,13 +2105,23 @@ export function stepSimulation(
       const seg = segMap.get(`${aId}_${bId}`);
       const segLen = seg ? seg.length : Math.hypot(stB.x - stA.x, stB.y - stA.y);
 
+      // Longitudinal slope traction physics along vertical profile
+      const elevNow = evalSegmentElevationAt(map, stA, stB, seg, train.t);
+      train.elevationM = elevNow.absElevM;
+      const signedSlope = elevNow.slope * train.direction; // + uphill, - downhill
+      const gradeSpeedMult =
+        signedSlope > 0
+          ? Math.max(0.72, 1 - signedSlope * 5.2)
+          : Math.min(1.12, 1 - signedSlope * 2.4);
+
       if (train.state === 'dwelling') {
         train.dwellTimer -= dtRealSeconds;
         if (train.dwellTimer <= 0) {
           train.state = 'moving';
         }
       } else {
-        const deltaT = ((train.speed * dtRealSeconds) / Math.max(40, segLen)) * train.direction;
+        const deltaT =
+          (((train.speed * gradeSpeedMult) * dtRealSeconds) / Math.max(40, segLen)) * train.direction;
         train.t += deltaT;
 
         if (train.t >= 1 || train.t <= 0) {
@@ -1212,15 +2144,16 @@ export function stepSimulation(
 
             const remainingPax = [];
             for (const pax of train.passengers) {
+              const paxCount = pax.paxWeight ?? agentPaxScale;
               if (pax.destinationId === arrivedStationId) {
-                arrivedStation.alightedTotal += AGENT_TO_CITY_PAX;
-                ridershipDelta += AGENT_TO_CITY_PAX;
-                line.dailyRidership += AGENT_TO_CITY_PAX;
-                const revWan = (AGENT_TO_CITY_PAX * pax.fareAmount) / 10000;
+                arrivedStation.alightedTotal += paxCount;
+                ridershipDelta += paxCount;
+                line.dailyRidership += paxCount;
+                const revWan = (paxCount * pax.fareAmount) / 10000;
                 revenueDeltaWan += revWan;
                 line.dailyRevenue += revWan;
-                fareSum += pax.fareAmount;
-                fareCount++;
+                fareSum += pax.fareAmount * paxCount;
+                fareCount += paxCount;
               } else {
                 const destIdx = activeLineStations.indexOf(pax.destinationId);
                 const reachableOnThisTrain =
@@ -1242,7 +2175,7 @@ export function stepSimulation(
                   remainingPax.push(pax);
                 } else {
                   const route = router.findRoute(arrivedStationId, pax.destinationId);
-                  if (route.reachable && arrivedStation.waiting.length < 300) {
+                  if (route.reachable && arrivedStation.waiting.length < 320) {
                     arrivedStation.waiting.push({
                       id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                       originId: arrivedStationId,
@@ -1250,6 +2183,7 @@ export function stepSimulation(
                       nextHopStationId: route.firstHopStationId,
                       spawnTime: gameMinutesOfDay,
                       patience: 90,
+                      paxWeight: paxCount,
                     });
                   }
                 }
@@ -1299,13 +2233,15 @@ export function stepSimulation(
                   ? measureWorldSegmentKm(map, arrivedStation.x, arrivedStation.y, destSt.x, destSt.y)
                   : 5;
                 const fareAmt = computeProgressiveFare(distKm * 1.15, farePolicy);
+                const paxCount = wp.paxWeight ?? agentPaxScale;
                 train.passengers.push({
                   originId: wp.originId,
                   destinationId: wp.destinationId,
                   boardedAt: gameMinutesOfDay,
                   fareAmount: fareAmt,
+                  paxWeight: paxCount,
                 });
-                arrivedStation.boardedTotal += AGENT_TO_CITY_PAX;
+                arrivedStation.boardedTotal += paxCount;
               } else {
                 stillWaiting.push(wp);
               }
@@ -1348,23 +2284,48 @@ export function stepSimulation(
     }
   }
 
-  // 4. Compute satisfaction & dynamic road congestion feedback
+  // 4. Compute satisfaction (incorporating crowding, wait patience, fare reasonableness & headway quality)
   const avgLoad =
     liveStations.length > 0
       ? liveStations.reduce((acc, s) => acc + s.congestionLoad, 0) / liveStations.length
       : 0;
+  const avgHeadway =
+    liveLines.length > 0
+      ? liveLines.reduce((acc, l) => acc + l.headwayMin, 0) / liveLines.length
+      : 8;
+  const headwayPenalty = Math.max(0, (avgHeadway - 7) * 1.4);
+  const fareStress = Math.max(0, (farePolicy.baseFare - 4) * 3.5);
   const rawSatisfaction = Math.max(
     15,
-    Math.min(100, 92 - avgLoad * 24 - waitPenaltySum * 1.5 - (waitingTotal > 400 ? 8 : 0))
+    Math.min(
+      100,
+      94 - avgLoad * 24 - waitPenaltySum * 1.4 - headwayPenalty - fareStress - (waitingTotal > 420 ? 7 : 0)
+    )
   );
 
+  // 5. Dynamic Surface Traffic Congestion & Road Saturation Feedback
   if (dtSimMinutes > 0) {
+    const modeReliefFactor = Math.min(0.72, 0.16 + odSummary.avgServedModeShare * 0.68);
+    const roadDiffMult = 0.85 + difficulty.roadCompetition * 0.25;
+    const weekendAutoMult = demandInfo.isWeekend ? 0.78 : 1.0;
+
     for (const cell of map.cells) {
       if (cell.terrain === 'water') continue;
-      const baseTraffic = Math.min(1, ((cell.population + cell.jobs) / 1050) * demandInfo.multiplier * 0.55);
-      const targetCongestion = cell.coveredByMetro ? baseTraffic * 0.42 : Math.min(1, baseTraffic * 1.15);
-      cell.roadCongestion += (targetCongestion - cell.roadCongestion) * Math.min(1, dtSimMinutes * 0.04);
+      const densityLoad = (cell.population + cell.jobs) / 1100;
+      const rawSurfaceTraffic = Math.min(
+        1,
+        densityLoad * Math.min(1.9, demandInfo.multiplier) * 0.56 * roadDiffMult * weekendAutoMult
+      );
+      const covFrac = cell.coverageRatio ?? (cell.coveredByMetro ? 0.5 : 0);
+      const metroDiversion = covFrac * modeReliefFactor;
+      // High-density blind spots (covFrac near 0) retain 100%–112% heavy road load; metro corridors relieve visibly
+      const targetCongestion = Math.min(
+        1,
+        Math.max(0.04, rawSurfaceTraffic * (covFrac > 0.05 ? 1 - metroDiversion : 1.08))
+      );
+      cell.roadCongestion += (targetCongestion - cell.roadCongestion) * Math.min(1, dtSimMinutes * 0.045);
     }
+
     for (const road of map.roads) {
       const mx = (road.x1 + road.x2) / 2;
       const my = (road.y1 + road.y2) / 2;
@@ -1372,7 +2333,15 @@ export function stepSimulation(
       const gy = Math.min(map.rows - 1, Math.max(0, Math.floor(my / map.cellSize)));
       const cell = map.cells[gy * map.cols + gx];
       if (cell) {
-        const target = Math.min(1.2, cell.roadCongestion * (road.isArterial ? 0.85 : 0.65) + 0.02);
+        const tierMult =
+          road.tier === 'highway'
+            ? 1.08
+            : road.isArterial
+            ? 0.94
+            : road.tier === 'secondary'
+            ? 0.78
+            : 0.62;
+        const target = Math.min(1.18, cell.roadCongestion * tierMult + 0.03);
         road.saturation += (target - road.saturation) * Math.min(1, dtSimMinutes * 0.05);
       }
     }
@@ -1382,26 +2351,290 @@ export function stepSimulation(
     ridershipDelta,
     revenueDelta: revenueDeltaWan,
     satisfaction: Math.round(rawSatisfaction),
-    avgFare: fareCount > 0 ? Number((fareSum / fareCount).toFixed(2)) : farePolicy.baseFare + 0.35,
+    avgFare: fareCount > 0 ? Number((fareSum / fareCount).toFixed(2)) : farePolicy.baseFare + 0.4,
+    odSummary,
   };
 }
 
-export function applyDailyUrbanEvolution(map: CityMap, day: number, _year: number) {
-  for (const cell of map.cells) {
-    if (cell.terrain !== 'land') continue;
-    if (cell.coveredByMetro) {
-      cell.landValue = Math.min(2.6, cell.landValue + 0.015);
-      if (cell.zone === 'residential' && cell.population < 950) {
-        cell.population = Math.min(950, Math.round(cell.population + 3 + (day % 3)));
-      } else if (cell.zone === 'commercial' && cell.jobs < 980) {
-        cell.jobs = Math.min(980, Math.round(cell.jobs + 4));
-      } else if (cell.zone === 'none' && Math.random() < 0.018) {
-        cell.zone = Math.random() < 0.65 ? 'residential' : 'commercial';
-        cell.population = cell.zone === 'residential' ? 140 : 40;
-        cell.jobs = cell.zone === 'commercial' ? 160 : 20;
-      }
-    } else if (cell.roadCongestion > 0.75 && cell.population > 120) {
-      cell.population = Math.max(80, cell.population - 1);
+export function applyDailyUrbanEvolution(
+  map: CityMap,
+  day: number,
+  year: number,
+  stations: Station[] = [],
+  lines: TransitLine[] = []
+): { evolved: boolean; events: UrbanEvolutionEvent[] } {
+  const liveStations = stations.filter((s) => !s.isDraft);
+  const liveLines = lines.filter((l) => !l.isDraft && l.stationIds.length >= 2);
+  const todBoostSpots: Array<{ x: number; y: number; level: number; kind: string }> = [];
+  for (const st of liveStations) {
+    if (st.todProperty) {
+      todBoostSpots.push({
+        x: st.x,
+        y: st.y,
+        level: st.todProperty.level,
+        kind: st.todProperty.kind,
+      });
     }
   }
+
+  for (const cell of map.cells) {
+    if (cell.terrain !== 'land') continue;
+    const covFrac = cell.coverageRatio ?? (cell.coveredByMetro ? 0.5 : 0);
+
+    if (covFrac >= 0.06 || cell.coveredByMetro) {
+      // TOD & Metro Accessibility: covered corridors rise in land value, density, and commercial activity
+      const growthStep = 0.5 + covFrac * 1.6;
+      cell.landValue = Math.min(2.8, cell.landValue + 0.012 * growthStep);
+      if (cell.zone === 'residential' && cell.population < 960) {
+        cell.population = Math.min(960, Math.round(cell.population + (2 + (day % 3)) * growthStep));
+        if (cell.densityPerSqKm !== undefined) {
+          cell.densityPerSqKm = Math.min(62000, Math.round(cell.densityPerSqKm + 55 * growthStep));
+        }
+      } else if ((cell.zone === 'commercial' || cell.zone === 'hub' || cell.zone === 'civic') && cell.jobs < 980) {
+        cell.jobs = Math.min(980, Math.round(cell.jobs + 3 * growthStep));
+      } else if (cell.zone === 'none' && Math.random() < 0.024 * growthStep) {
+        cell.zone = Math.random() < 0.62 ? 'residential' : 'commercial';
+        cell.population = cell.zone === 'residential' ? 160 : 45;
+        cell.jobs = cell.zone === 'commercial' ? 185 : 25;
+        if (cell.densityPerSqKm !== undefined) {
+          cell.densityPerSqKm = Math.max(cell.densityPerSqKm, 4500);
+        }
+      }
+    } else if (cell.roadCongestion > 0.72 && cell.population > 110) {
+      // Gridlocked, metro-starved corridors slowly lose residents to better-connected districts
+      cell.population = Math.max(80, cell.population - 1);
+      if (cell.densityPerSqKm !== undefined && cell.densityPerSqKm > 3000) {
+        cell.densityPerSqKm = Math.max(2500, cell.densityPerSqKm - 20);
+      }
+    }
+  }
+
+  // Extra localized TOD cluster growth right around stations with upper-deck TOD developments
+  if (todBoostSpots.length > 0 && day % 5 === 0) {
+    for (const spot of todBoostSpots) {
+      const gx = Math.floor(spot.x / map.cellSize);
+      const gy = Math.floor(spot.y / map.cellSize);
+      if (gx >= 0 && gx < map.cols && gy >= 0 && gy < map.rows) {
+        const cell = map.cells[gy * map.cols + gx];
+        if (cell && cell.terrain === 'land') {
+          if (spot.kind === 'apartment') {
+            cell.population = Math.min(990, cell.population + 4 * spot.level);
+          } else {
+            cell.jobs = Math.min(995, cell.jobs + 5 * spot.level);
+          }
+          cell.landValue = Math.min(3.0, cell.landValue + 0.02 * spot.level);
+        }
+      }
+    }
+  }
+
+  // Monthly physical city transformation: skyline growth, industrial redevelopment, emerging POIs, and station/naming evolution
+  const newEvents: UrbanEvolutionEvent[] = [];
+  let evolved = false;
+  if (day % 30 !== 0) {
+    return { evolved: false, events: [] };
+  }
+
+  if (!map.evolutionLog) map.evolutionLog = [];
+
+  // 1. Physical buildings rise around metro-connected stations (and stagnate in gridlocked blind spots)
+  if (liveStations.length > 0) {
+    for (const b of map.buildings) {
+      let nearStation = false;
+      let nearHub = false;
+      for (const st of liveStations) {
+        const d = Math.hypot(b.x - st.x, b.y - st.y);
+        if (d < 16) {
+          nearStation = true;
+          if (st.size === 'hub' || st.size === 'mall' || st.todProperty) nearHub = true;
+          break;
+        }
+      }
+      if (nearStation) {
+        const maxH = nearHub ? 92 : 68;
+        if (b.h < maxH) {
+          b.h = Number(Math.min(maxH, b.h + (nearHub ? 2.4 : 1.1)).toFixed(1));
+          evolved = true;
+        }
+        if (b.kind === 'res' && nearHub && b.h > 44 && Math.random() < 0.08) {
+          b.kind = 'cbd';
+        }
+        b.lit = Math.min(1, b.lit + 0.04);
+      }
+    }
+
+    // Spawn 1-2 new urban buildings around thriving stations
+    if (map.buildings.length < 9800) {
+      const sortedByActivity = [...liveStations].sort(
+        (a, b) =>
+          (b.todProperty?.level ?? 0) * 100 + b.boardedTotal - ((a.todProperty?.level ?? 0) * 100 + a.boardedTotal)
+      );
+      const candidates = sortedByActivity.slice(0, 3);
+      for (const st of candidates) {
+        const angle = ((day * 37 + st.x * 0.1) % 360) * (Math.PI / 180);
+        const r = 1.6 + ((day + st.y) % 4.5);
+        const bx = st.x + Math.cos(angle) * r;
+        const by = st.y + Math.sin(angle) * r;
+        if (!isWaterAt(map, bx, by).isWater) {
+          map.buildings.push({
+            id: `bld_evo_${year}_${day}_${Math.random().toString(36).slice(2, 5)}`,
+            x: Number(bx.toFixed(2)),
+            y: Number(by.toFixed(2)),
+            w: Number((1.2 + (day % 5) * 0.22).toFixed(2)),
+            d: Number((1.0 + ((day + 2) % 4) * 0.22).toFixed(2)),
+            h: st.todProperty || st.size === 'hub' || st.size === 'mall' ? 42 + (day % 34) : 22 + (day % 18),
+            angle: Number((angle * 0.35).toFixed(3)),
+            kind: st.todProperty?.kind === 'office' || st.size === 'hub' ? 'cbd' : 'res',
+            lit: 0.72,
+          });
+          evolved = true;
+        }
+      }
+    }
+  }
+
+  // 2. Old industrial cells near metro redevelop into commercial / civic districts
+  let convertedCount = 0;
+  for (const cell of map.cells) {
+    if (cell.terrain !== 'land' || cell.zone !== 'industrial') continue;
+    const covFrac = cell.coverageRatio ?? (cell.coveredByMetro ? 0.5 : 0);
+    if (covFrac >= 0.16 && cell.landValue > 1.32 && Math.random() < 0.18) {
+      cell.zone = Math.random() < 0.65 ? 'commercial' : 'civic';
+      cell.jobs = Math.min(980, cell.jobs + 45);
+      convertedCount++;
+      evolved = true;
+      if (convertedCount >= 2) break;
+    }
+  }
+  if (convertedCount > 0 && liveStations.length > 0) {
+    const focusSt = liveStations[day % liveStations.length];
+    const evt: UrbanEvolutionEvent = {
+      id: `evo_redev_${year}_${day}`,
+      year,
+      day,
+      title: `${year} 舊工業區商辦轉型`,
+      description: `軌道可達性提升帶動沿線舊廠房更新為商貿／公服街區，帶動全日客流結構轉型。`,
+      x: focusSt.x,
+      y: focusSt.y,
+      stationId: focusSt.id,
+    };
+    map.evolutionLog.push(evt);
+    newEvents.push(evt);
+  }
+
+  // 3. Emerging Urban POIs & Facilities around developing stations (every ~2 months or high TOD growth)
+  if (liveStations.length > 0 && (day % 60 === 0 || todBoostSpots.length > 0)) {
+    const existingPoiNames = new Set(map.pois.map((p) => p.name));
+    const servingCountMap = new Map<string, number>();
+    for (const l of liveLines) {
+      for (const sid of l.stationIds) {
+        servingCountMap.set(sid, (servingCountMap.get(sid) ?? 0) + 1);
+      }
+    }
+
+    const growthSt =
+      liveStations.find((st) => {
+        const gx = Math.min(map.cols - 1, Math.max(0, Math.floor(st.x / map.cellSize)));
+        const gy = Math.min(map.rows - 1, Math.max(0, Math.floor(st.y / map.cellSize)));
+        const cell = map.cells[gy * map.cols + gx];
+        const lv = cell?.landValue ?? 1;
+        const hasNearbyEvoPoi = map.pois.some(
+          (p) => p.id.startsWith('poi_evo_') && Math.hypot(p.x - st.x, p.y - st.y) < 18
+        );
+        return !hasNearbyEvoPoi && (lv >= 1.38 || Boolean(st.todProperty) || (servingCountMap.get(st.id) ?? 0) >= 2);
+      }) ?? liveStations[(Math.floor(day / 30) + year) % liveStations.length];
+
+    if (growthSt && Math.random() < 0.72) {
+      let hostDistName = '';
+      for (const d of map.districts) {
+        if (pointInDistrict(d, growthSt.x, growthSt.y)) {
+          hostDistName = d.name.replace(/(區|区|縣|县|市)$/u, '');
+          break;
+        }
+      }
+      const prefix = hostDistName.slice(0, 2) || growthSt.name.slice(0, 2);
+      const facilityTemplates: Array<{ suffix: string; kind: CityPoi['kind']; label: string }> = [
+        { suffix: '科創中心', kind: 'university', label: '科技研發園區' },
+        { suffix: '文化廣場', kind: 'park', label: '公共文化公園' },
+        { suffix: '中心醫院', kind: 'hospital', label: '大型醫療中心' },
+        { suffix: '體育公園', kind: 'park', label: '大型城市公園' },
+        { suffix: '大學城', kind: 'university', label: '高等學府校區' },
+      ];
+      const tpl = facilityTemplates[(year + Math.floor(day / 30)) % facilityTemplates.length];
+      const candName = `${prefix}${tpl.suffix}`;
+      if (!existingPoiNames.has(candName)) {
+        const angle = ((year * 53 + day) % 360) * (Math.PI / 180);
+        const px = growthSt.x + Math.cos(angle) * 4.5;
+        const py = growthSt.y + Math.sin(angle) * 4.5;
+        if (!isWaterAt(map, px, py).isWater) {
+          map.pois.push({
+            id: `poi_evo_${year}_${day}`,
+            name: candName,
+            kind: tpl.kind,
+            x: px,
+            y: py,
+          });
+          growthSt.nearbyChangeNote = `${year}年周邊新落成「${candName}」（${tpl.label}）`;
+          evolved = true;
+          const evt: UrbanEvolutionEvent = {
+            id: `evo_poi_${year}_${day}`,
+            year,
+            day,
+            title: `${year} 新地標落成：${candName}`,
+            description: `隨地鐵「${growthSt.name}」站域開發成熟，周邊新建「${candName}」，帶動區域客流與站名定位演變。`,
+            x: growthSt.x,
+            y: growthSt.y,
+            stationId: growthSt.id,
+          };
+          map.evolutionLog.push(evt);
+          newEvents.push(evt);
+        }
+      }
+    }
+  }
+
+  // 4. Re-evaluate stations against evolving neighborhood context & surface candidate rename proposals
+  const servingCountById = new Map<string, number>();
+  for (const l of liveLines) {
+    for (const sid of l.stationIds) {
+      servingCountById.set(sid, (servingCountById.get(sid) ?? 0) + 1);
+    }
+  }
+
+  for (const st of liveStations) {
+    const servingCount = servingCountById.get(st.id) ?? 0;
+    if (servingCount >= 2 && !st.nearbyChangeNote) {
+      st.nearbyChangeNote = `已成為 ${servingCount} 線換乘站，吸引周邊商辦聚集`;
+    }
+
+    // Check if an emerging landmark or transformed zone yields a compelling new candidate name
+    const gx = Math.min(map.cols - 1, Math.max(0, Math.floor(st.x / map.cellSize)));
+    const gy = Math.min(map.rows - 1, Math.max(0, Math.floor(st.y / map.cellSize)));
+    const cell = map.cells[gy * map.cols + gx];
+    const hasRecentNearbyPoi = map.pois.some(
+      (p) => p.id.startsWith('poi_evo_') && Math.hypot(p.x - st.x, p.y - st.y) <= 8
+    );
+
+    if (hasRecentNearbyPoi || (cell && cell.landValue > 1.75 && st.lastEvolutionYear !== year)) {
+      const otherStations = liveStations.filter((o) => o.id !== st.id);
+      const proposals = suggestStationNameCandidates(map, st.x, st.y, otherStations);
+      const topLandmark = proposals.find(
+        (c) => c.sourceType === 'landmark' && c.name !== st.name
+      );
+      if (topLandmark && topLandmark.name !== st.suggestedRename) {
+        st.suggestedRename = topLandmark.name;
+        st.renameReason = hasRecentNearbyPoi
+          ? `周邊新落成地標，可檢視是否更名為「${topLandmark.name}」`
+          : `站域都市機能升級，候選更名「${topLandmark.name}」`;
+        st.lastEvolutionYear = year;
+        evolved = true;
+      }
+    }
+  }
+
+  if (map.evolutionLog.length > 30) {
+    map.evolutionLog = map.evolutionLog.slice(-30);
+  }
+
+  return { evolved, events: newEvents };
 }

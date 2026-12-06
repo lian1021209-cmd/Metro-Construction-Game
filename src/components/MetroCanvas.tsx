@@ -20,13 +20,16 @@ import {
 } from '../types/game';
 import {
   analyzeTrackCrossing,
+  computeSegmentElevationProfile,
   evalQuadraticBezier,
+  evalSegmentElevationAt,
   findLockedDistrictAt,
   findNearestTrackSegment,
   getCityUnlockCost,
   getCityUnlockPrereq,
   getDistrictUnlockCost,
   getDistrictUnlockPrereq,
+  getGroundElevationMeters,
   getProvinceUnlockCost,
   getStationBuildCost,
   isWaterAt,
@@ -34,6 +37,7 @@ import {
   validateProposedTrackSegment,
 } from '../engine/simulation';
 import {
+  buildBuildingsGeoJson,
   buildCityRiversGeoJson,
   buildCityRoadsGeoJson,
   buildPopulationHeatmapCanvas,
@@ -528,6 +532,7 @@ function upsertGeoJsonSource(
 const uploadedHeatmapUrlByMap = new WeakMap<maplibregl.Map, string>();
 const pureLandDistCountByMap = new WeakMap<maplibregl.Map, number>();
 const uploadedRoadCountByMap = new WeakMap<maplibregl.Map, number>();
+const uploadedBuildingsSigByMap = new WeakMap<maplibregl.Map, string>();
 
 function syncMapLibreRoadsOnly(
   mlMap: maplibregl.Map,
@@ -670,12 +675,35 @@ function syncMapLibreVectorLayers(
     selectedProvinceId?: string;
     selectedCityId?: string;
     selectedDistrictId?: string;
-  }
+  },
+  is25D = false
 ) {
   if (!cityMap.geoBounds || !mlMap.getStyle()) return;
 
   const isDark = styleId === 'esri_dark_gray';
   const useVectorBase = isFallback || styleId === 'canvas_vector';
+
+  try {
+    mlMap.setLight({
+      anchor: 'viewport',
+      color: isDark ? '#C7DDF8' : '#FFF7ED',
+      intensity: isDark ? 0.52 : 0.58,
+      position: [1.35, 218, 40],
+    });
+    const mapWithSky = mlMap as unknown as { setSky?: (sky: Record<string, unknown>) => void };
+    if (typeof mapWithSky.setSky === 'function') {
+      mapWithSky.setSky({
+        'sky-color': isDark ? '#0B1526' : '#DCE7F3',
+        'sky-horizon-blend': 0.55,
+        'horizon-color': isDark ? '#132238' : '#EBF2F8',
+        'horizon-fog-blend': 0.72,
+        'fog-color': isDark ? '#0D182B' : '#E3ECF5',
+        'fog-ground-blend': 0.42,
+      });
+    }
+  } catch {
+    // ignore style transition timing
+  }
 
   if (useVectorBase) {
     const needsLandUpload =
@@ -765,7 +793,7 @@ function syncMapLibreVectorLayers(
             visibility: showPopHeatmap ? 'visible' : 'none',
           },
           paint: {
-            'raster-opacity': isDark ? 0.68 : 0.7,
+            'raster-opacity': isDark ? 0.36 : 0.38,
             'raster-resampling': 'linear',
             'raster-fade-duration': 0,
           },
@@ -773,7 +801,7 @@ function syncMapLibreVectorLayers(
         beforeHeatmapTarget
       );
     } else {
-      mlMap.setPaintProperty('population-heatmap-layer', 'raster-opacity', isDark ? 0.68 : 0.7);
+      mlMap.setPaintProperty('population-heatmap-layer', 'raster-opacity', isDark ? 0.36 : 0.38);
       mlMap.setLayoutProperty(
         'population-heatmap-layer',
         'visibility',
@@ -809,7 +837,7 @@ function syncMapLibreVectorLayers(
           visibility: showPopHeatmap ? 'visible' : 'none',
         },
         paint: {
-          'raster-opacity': isDark ? 0.65 : 0.68,
+          'raster-opacity': isDark ? 0.32 : 0.35,
           'raster-resampling': 'linear',
           'raster-fade-duration': 0,
         },
@@ -817,7 +845,7 @@ function syncMapLibreVectorLayers(
       chinaBefore
     );
   } else {
-    mlMap.setPaintProperty('population-china-heatmap-layer', 'raster-opacity', isDark ? 0.65 : 0.68);
+    mlMap.setPaintProperty('population-china-heatmap-layer', 'raster-opacity', isDark ? 0.32 : 0.35);
     mlMap.setLayoutProperty(
       'population-china-heatmap-layer',
       'visibility',
@@ -850,7 +878,7 @@ function syncMapLibreVectorLayers(
             visibility: showPopHeatmap ? 'visible' : 'none',
           },
           paint: {
-            'raster-opacity': isDark ? 0.65 : 0.68,
+            'raster-opacity': isDark ? 0.32 : 0.35,
             'raster-resampling': 'linear',
             'raster-fade-duration': 0,
           },
@@ -858,7 +886,7 @@ function syncMapLibreVectorLayers(
         chinaBefore
       );
     } else {
-      mlMap.setPaintProperty('population-tw-heatmap-layer', 'raster-opacity', isDark ? 0.65 : 0.68);
+      mlMap.setPaintProperty('population-tw-heatmap-layer', 'raster-opacity', isDark ? 0.32 : 0.35);
       mlMap.setLayoutProperty(
         'population-tw-heatmap-layer',
         'visibility',
@@ -1113,6 +1141,128 @@ function syncMapLibreVectorLayers(
       },
     });
   }
+
+  // Architectural 2.5D Multi-Tier Buildings (WebGL fill-extrusion with stepped podiums, setbacks & crowns)
+  const bldSig = `${cityMap.buildings.length}_${cityMap.roads.length}`;
+  if (!mlMap.getSource('city-buildings-geojson') || uploadedBuildingsSigByMap.get(mlMap) !== bldSig) {
+    const bldData = buildBuildingsGeoJson(cityMap);
+    upsertGeoJsonSource(mlMap, 'city-buildings-geojson', bldData, {
+      tolerance: 0.15,
+      buffer: 64,
+      maxzoom: 19,
+    });
+    uploadedBuildingsSigByMap.set(mlMap, bldSig);
+  }
+
+  const buildingBeforeLayer = mlMap.getLayer('city-regions-fill') ? 'city-regions-fill' : undefined;
+  const bldVis = is25D ? 'visible' : 'none';
+
+  const extrusionColorExpr = isDark
+    ? [
+        'case',
+        ['==', ['get', 'tier'], 'podium'],
+        ['case', ['<', ['get', 'tone'], 0.5], '#1D2736', '#242F40'],
+        ['==', ['get', 'kind'], 'ind'],
+        '#1A212B',
+        ['==', ['get', 'kind'], 'landmark'],
+        ['case', ['==', ['get', 'tier'], 'crown'], '#415D82', '#314866'],
+        ['==', ['get', 'kind'], 'cbd'],
+        ['case', ['<', ['get', 'tone'], 0.45], '#28384F', '#324661'],
+        ['case', ['<', ['get', 'tone'], 0.35], '#212B3B', ['<', ['get', 'tone'], 0.7], '#273244', '#2D3748'],
+      ]
+    : [
+        'case',
+        ['==', ['get', 'tier'], 'podium'],
+        ['case', ['<', ['get', 'tone'], 0.5], '#D4D9E2', '#DDD8CE'],
+        ['==', ['get', 'kind'], 'ind'],
+        '#C5CDD6',
+        ['==', ['get', 'kind'], 'landmark'],
+        ['case', ['==', ['get', 'tier'], 'crown'], '#DFD4BE', '#C7D6E8'],
+        ['==', ['get', 'kind'], 'cbd'],
+        ['case', ['<', ['get', 'tone'], 0.45], '#B5C7DC', '#C7D5E4'],
+        ['case', ['<', ['get', 'tone'], 0.35], '#E5E0D8', ['<', ['get', 'tone'], 0.7], '#DCE3EC', '#D2DBE6'],
+      ];
+
+  const crownAccentColorExpr = isDark
+    ? ['case', ['<', ['get', 'tone'], 0.55], '#D49A4E', '#67B7E1']
+    : ['case', ['<', ['get', 'tone'], 0.5], '#F3EAD5', '#EEF5FC'];
+
+  if (!mlMap.getLayer('city-buildings-extrusion')) {
+    mlMap.addLayer(
+      {
+        id: 'city-buildings-extrusion',
+        type: 'fill-extrusion',
+        source: 'city-buildings-geojson',
+        minzoom: 9.8,
+        filter: ['!=', ['get', 'tier'], 'roof_accent'],
+        layout: {
+          visibility: bldVis,
+        },
+        paint: {
+          'fill-extrusion-color': extrusionColorExpr as maplibregl.ExpressionSpecification,
+          'fill-extrusion-height': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            9.8,
+            0,
+            10.6,
+            ['get', 'height'],
+          ],
+          'fill-extrusion-base': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            9.8,
+            0,
+            10.6,
+            ['get', 'baseHeight'],
+          ],
+          'fill-extrusion-vertical-gradient': true,
+          'fill-extrusion-opacity': 0.94,
+        },
+      },
+      buildingBeforeLayer
+    );
+  } else {
+    mlMap.setLayoutProperty('city-buildings-extrusion', 'visibility', bldVis);
+    mlMap.setPaintProperty(
+      'city-buildings-extrusion',
+      'fill-extrusion-color',
+      extrusionColorExpr as maplibregl.ExpressionSpecification
+    );
+  }
+
+  if (!mlMap.getLayer('city-buildings-crown-glow')) {
+    mlMap.addLayer(
+      {
+        id: 'city-buildings-crown-glow',
+        type: 'fill-extrusion',
+        source: 'city-buildings-geojson',
+        minzoom: 10.4,
+        filter: ['==', ['get', 'tier'], 'roof_accent'],
+        layout: {
+          visibility: bldVis,
+        },
+        paint: {
+          'fill-extrusion-color': crownAccentColorExpr as maplibregl.ExpressionSpecification,
+          'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-base': ['get', 'baseHeight'],
+          'fill-extrusion-vertical-gradient': false,
+          'fill-extrusion-opacity': isDark ? 0.85 : 0.94,
+        },
+      },
+      buildingBeforeLayer
+    );
+  } else {
+    mlMap.setLayoutProperty('city-buildings-crown-glow', 'visibility', bldVis);
+    mlMap.setPaintProperty(
+      'city-buildings-crown-glow',
+      'fill-extrusion-color',
+      crownAccentColorExpr as maplibregl.ExpressionSpecification
+    );
+    mlMap.setPaintProperty('city-buildings-crown-glow', 'fill-extrusion-opacity', isDark ? 0.85 : 0.94);
+  }
 }
 
 export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>(
@@ -1256,8 +1406,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         bounds: getGeoFitBounds(geo, simDataRef.current.map),
         fitBoundsOptions: {
           padding: 28,
-          pitch: uiRef.current.is25D ? 44 : 0,
-          bearing: uiRef.current.is25D ? -10 : 0,
+          pitch: uiRef.current.is25D ? 48 : 0,
+          bearing: uiRef.current.is25D ? -14 : 0,
         },
         minZoom: 3.2,
         maxZoom: 19.5,
@@ -1310,7 +1460,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           uiRef.current.layers.populationHeatmap,
           hm?.dataUrl ?? null,
           Boolean(uiRef.current.includeTaiwan),
-          getSpawnOpts()
+          getSpawnOpts(),
+          uiRef.current.is25D
         );
       });
 
@@ -1319,6 +1470,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         uploadedHeatmapUrlByMap.delete(mlMap);
         pureLandDistCountByMap.delete(mlMap);
         uploadedRoadCountByMap.delete(mlMap);
+        uploadedBuildingsSigByMap.delete(mlMap);
         const hm = ensurePopHeatmap();
         syncMapLibreVectorLayers(
           mlMap,
@@ -1328,7 +1480,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           uiRef.current.layers.populationHeatmap,
           hm?.dataUrl ?? null,
           Boolean(uiRef.current.includeTaiwan),
-          getSpawnOpts()
+          getSpawnOpts(),
+          uiRef.current.is25D
         );
       });
 
@@ -1440,7 +1593,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                     selectedCityId: uiRef.current.spawnPreview?.cityId,
                     selectedDistrictId: uiRef.current.spawnPreview?.districtId,
                   }
-                : undefined
+                : undefined,
+              uiRef.current.is25D
             );
           } catch {
             // style not loaded yet; style.load will pick up popHeatmapRef
@@ -1490,7 +1644,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             uiRef.current.layers.populationHeatmap,
             dataUrl,
             Boolean(includeTaiwan),
-            spawnOpts
+            spawnOpts,
+            uiRef.current.is25D
           );
           return;
         } catch {
@@ -1506,7 +1661,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           uiRef.current.layers.populationHeatmap,
           popHeatmapRef.current?.dataUrl ?? null,
           Boolean(includeTaiwan),
-          spawnOpts
+          spawnOpts,
+          uiRef.current.is25D
         );
       };
       mlMap.once('style.load', onStyleReady);
@@ -1539,14 +1695,20 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       }
     }, [layers.populationHeatmap]);
 
-    // Sync 2D / 2.5D pitch & bearing
+    // Sync 2D / 2.5D pitch, bearing & WebGL 3D architectural building visibility
     useEffect(() => {
       const mlMap = mlMapRef.current;
       if (!mlMap || !simDataRef.current.map.geoBounds) return;
+      const vis = is25D ? 'visible' : 'none';
+      for (const lid of ['city-buildings-extrusion', 'city-buildings-crown-glow']) {
+        if (mlMap.getLayer(lid)) {
+          mlMap.setLayoutProperty(lid, 'visibility', vis);
+        }
+      }
       mlMap.easeTo({
-        pitch: is25D ? 44 : 0,
-        bearing: is25D ? -10 : 0,
-        duration: 420,
+        pitch: is25D ? 48 : 0,
+        bearing: is25D ? -14 : 0,
+        duration: 460,
       });
     }, [is25D]);
 
@@ -1557,8 +1719,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         mlMap.resize();
         mlMap.fitBounds(getGeoFitBounds(geo, simDataRef.current.map), {
           padding: 28,
-          pitch: uiRef.current.is25D ? 44 : 0,
-          bearing: uiRef.current.is25D ? -10 : 0,
+          pitch: uiRef.current.is25D ? 48 : 0,
+          bearing: uiRef.current.is25D ? -14 : 0,
           duration: 420,
         });
         return;
@@ -1886,17 +2048,17 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
               ctx.translate(cam.x, cam.y);
               ctx.scale(cam.zoom, cam.zoom);
               ctx.imageSmoothingEnabled = true;
-              ctx.globalAlpha = isDarkMap ? 0.68 : 0.7;
+              ctx.globalAlpha = isDarkMap ? 0.38 : 0.40;
               ctx.drawImage(popHeatmapRef.current.canvas, 0, 0, st.map.width, st.map.height);
               ctx.restore();
             }
 
-            if (st.layers.zones || st.layers.metroCoverageOverlay) {
+            if (st.layers.zones || st.layers.metroCoverageOverlay || st.layers.congestionOverlay) {
               const cs = st.map.cellSize;
               const drawSoftGlow = (sx: number, sy: number, r: number, rgbaInner: string, rgbaOuter: string) => {
                 const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
                 grad.addColorStop(0, rgbaInner);
-                grad.addColorStop(0.55, rgbaInner);
+                grad.addColorStop(0.45, rgbaInner);
                 grad.addColorStop(1, rgbaOuter);
                 ctx.fillStyle = grad;
                 ctx.beginPath();
@@ -1920,25 +2082,61 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                       ? '245, 158, 11'
                       : cell.zone === 'industrial'
                       ? '139, 92, 246'
+                      : cell.zone === 'civic'
+                      ? '37, 99, 235'
+                      : cell.zone === 'hub'
+                      ? '236, 72, 153'
                       : '16, 185, 129';
-                  const zAlpha = cell.zone === 'commercial' ? 0.11 : 0.085;
+                  const zAlpha =
+                    cell.zone === 'commercial' || cell.zone === 'hub' ? 0.085 : 0.06;
                   drawSoftGlow(p.x, p.y, cs * 1.15 * pxScale, `rgba(${zRgb}, ${zAlpha})`, `rgba(${zRgb}, 0)`);
                 }
 
                 if (st.layers.metroCoverageOverlay) {
                   const demandWeight = cell.population + cell.jobs;
-                  if (cell.coveredByMetro) {
-                    drawSoftGlow(p.x, p.y, cs * 1.2 * pxScale, 'rgba(16, 185, 129, 0.17)', 'rgba(16, 185, 129, 0)');
-                  } else if (demandWeight > 460) {
-                    drawSoftGlow(p.x, p.y, cs * 1.2 * pxScale, 'rgba(244, 63, 94, 0.17)', 'rgba(244, 63, 94, 0)');
+                  const covRatio = cell.coverageRatio ?? (cell.coveredByMetro ? 1 : 0);
+                  if (covRatio < 0.35 && demandWeight > 280) {
+                    const blindStrength = Math.min(1, (demandWeight - 280) / 1400) * (1 - covRatio);
+                    const alpha = Math.max(0.05, Math.min(0.16, 0.05 + blindStrength * 0.11));
+                    drawSoftGlow(p.x, p.y, cs * 1.12 * pxScale, `rgba(244, 63, 94, ${alpha.toFixed(3)})`, 'rgba(244, 63, 94, 0)');
                   }
+                }
+
+                if (st.layers.congestionOverlay && cell.roadCongestion > 0.42) {
+                  const congRgb =
+                    cell.roadCongestion > 0.68
+                      ? '244, 63, 94'
+                      : '245, 158, 11';
+                  const cAlpha = Math.min(0.10, (cell.roadCongestion - 0.38) * 0.16);
+                  drawSoftGlow(p.x, p.y, cs * 1.05 * pxScale, `rgba(${congRgb}, ${cAlpha.toFixed(3)})`, `rgba(${congRgb}, 0)`);
+                }
+              }
+
+              // Crisp station-centered 500m / 800m green coverage discs
+              if (st.layers.metroCoverageOverlay) {
+                for (const station of st.stations) {
+                  if (station.isDraft) continue;
+                  const p = proj(station.x, station.y);
+                  if (!isSaneScreenPt(p)) continue;
+                  const outerR = Math.max(4, station.catchmentRadius * pxScale);
+                  const coreR = Math.max(2.5, (STATION_CONFIGS[station.size]?.coreCatchmentPx ?? 10.1) * pxScale);
+                  drawSoftGlow(p.x, p.y, outerR, 'rgba(16, 185, 129, 0.10)', 'rgba(16, 185, 129, 0)');
+                  drawSoftGlow(p.x, p.y, coreR, 'rgba(16, 185, 129, 0.20)', 'rgba(16, 185, 129, 0)');
                 }
               }
             }
 
-            // 3. Smooth Arterial Road Saturation Overlay (subtly tinted — never neon green lasers)
+            // 3. Smooth Surface Road Saturation Overlay (respects congestionOverlay toggle across highway/arterial/secondary)
             for (const road of st.map.roads) {
-              if (!road.isArterial) continue;
+              const isHovered = hoveredRoadRef.current?.id === road.id;
+              const isMajorRoad =
+                road.isArterial ||
+                road.tier === 'highway' ||
+                road.tier === 'arterial' ||
+                road.tier === 'secondary' ||
+                (st.layers.congestionOverlay && zoomRatio > 1.05);
+              if (!isHovered && (!st.layers.congestionOverlay || !isMajorRoad)) continue;
+
               const pts =
                 road.points && road.points.length >= 2
                   ? road.points
@@ -1959,10 +2157,6 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
               if (rMaxX < visMinX || rMinX > visMaxX || rMaxY < visMinY || rMinY > visMaxY) {
                 continue;
               }
-              const isHovered = hoveredRoadRef.current?.id === road.id;
-              const isCongested = road.saturation > 0.45;
-              const showFreeFlowHint = st.layers.congestionOverlay && isGeoActive;
-              if (!isHovered && !isCongested && !showFreeFlowHint) continue;
 
               const screenPts = pts.map((pt) => proj(pt.x, pt.y));
               if (screenPts.some((p) => !isSaneScreenPt(p))) continue;
@@ -1973,21 +2167,22 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 ctx.strokeStyle = '#38BDF8';
                 ctx.lineWidth = 3.8;
               } else if (road.saturation > 0.68) {
-                ctx.strokeStyle = 'rgba(244, 63, 94, 0.68)';
-                ctx.lineWidth = 2.6;
-              } else if (road.saturation > 0.45) {
-                ctx.strokeStyle = 'rgba(245, 158, 11, 0.5)';
-                ctx.lineWidth = 2.1;
+                ctx.strokeStyle = 'rgba(244, 63, 94, 0.72)';
+                ctx.lineWidth = road.isArterial ? 2.6 : 1.8;
+              } else if (road.saturation > 0.40) {
+                ctx.strokeStyle = 'rgba(245, 158, 11, 0.50)';
+                ctx.lineWidth = road.isArterial ? 2.0 : 1.5;
               } else {
-                ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
-                ctx.lineWidth = 1.6;
+                ctx.strokeStyle = 'rgba(16, 185, 129, 0.28)';
+                ctx.lineWidth = road.isArterial ? 1.5 : 1.1;
               }
               ctx.lineCap = 'round';
               ctx.lineJoin = 'round';
               ctx.stroke();
             }
 
-            // 4. Cartographic Building Footprints (2D matte district-aligned footprints) & Extrusions (2.5D)
+            // 4. Cartographic Building Footprints & Architectural 2.5D Massing
+            // Note: When MapLibre WebGL (isGeoActive) is mounted, real-perspective multi-tier GPU fill-extrusion renders buildings cleanly below HUD/metro overlays.
             if (!isGeoActive) {
               ctx.save();
               ctx.translate(cam.x, cam.y);
@@ -1995,8 +2190,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
 
               if (!st.is25D) {
                 if (zoomRatio > 0.45) {
-                  ctx.lineWidth = 0.5;
-                  ctx.strokeStyle = isDarkMap ? 'rgba(255, 255, 255, 0.055)' : 'rgba(15, 23, 42, 0.08)';
+                  ctx.lineWidth = 0.25;
+                  ctx.strokeStyle = isDarkMap ? 'rgba(255, 255, 255, 0.06)' : 'rgba(15, 23, 42, 0.08)';
                   for (const b of st.map.buildings) {
                     if (b.x + b.w < visMinX || b.x > visMaxX || b.y + b.d < visMinY || b.y > visMaxY) {
                       continue;
@@ -2006,85 +2201,230 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                     if (b.angle) ctx.rotate(b.angle);
                     ctx.fillStyle = isDarkMap
                       ? b.kind === 'landmark'
-                        ? 'rgba(72, 78, 88, 0.72)'
+                        ? 'rgba(72, 85, 108, 0.78)'
                         : b.kind === 'cbd'
-                        ? 'rgba(62, 67, 76, 0.66)'
-                        : 'rgba(54, 58, 66, 0.58)'
+                        ? 'rgba(56, 68, 86, 0.72)'
+                        : 'rgba(46, 54, 68, 0.62)'
                       : b.kind === 'landmark'
-                      ? 'rgba(203, 213, 225, 0.72)'
+                      ? 'rgba(196, 210, 226, 0.78)'
                       : b.kind === 'cbd'
-                      ? 'rgba(214, 222, 232, 0.7)'
-                      : 'rgba(226, 232, 240, 0.68)';
+                      ? 'rgba(208, 219, 231, 0.74)'
+                      : 'rgba(224, 230, 238, 0.70)';
                     ctx.fillRect(-b.w * 0.5, -b.d * 0.5, b.w, b.d);
                     ctx.strokeRect(-b.w * 0.5, -b.d * 0.5, b.w, b.d);
                     ctx.restore();
                   }
                 }
               } else {
-                const extrudeScale = 0.82;
-                const skewX = 0.28;
-                for (const b of st.map.buildings) {
-                  if (b.x + b.w + 40 < visMinX || b.x - 40 > visMaxX || b.y + b.d + 40 < visMinY || b.y - 60 > visMaxY) {
-                    continue;
+                const drawRotatedPrism = (
+                  cx: number,
+                  cy: number,
+                  wB: number,
+                  dB: number,
+                  angle: number,
+                  baseYShift: number,
+                  topYShift: number,
+                  oxBase: number,
+                  oxTop: number,
+                  frontFill: string,
+                  sideFill: string,
+                  roofFill: string,
+                  rimStroke: string,
+                  drawShadow: boolean
+                ) => {
+                  const hw = wB * 0.5;
+                  const hd = dB * 0.5;
+                  const cos = Math.cos(angle);
+                  const sin = Math.sin(angle);
+                  const rot = (lx: number, ly: number) => ({
+                    x: cx + lx * cos - ly * sin,
+                    y: cy + lx * sin + ly * cos,
+                  });
+                  const c0 = rot(-hw, -hd);
+                  const c1 = rot(hw, -hd);
+                  const c2 = rot(hw, hd);
+                  const c3 = rot(-hw, hd);
+
+                  if (drawShadow) {
+                    const shX = (topYShift - baseYShift) * -0.26 + 0.35;
+                    const shY = (topYShift - baseYShift) * -0.18 + 0.35;
+                    ctx.fillStyle = isDarkMap ? 'rgba(2, 6, 23, 0.42)' : 'rgba(15, 23, 42, 0.12)';
+                    ctx.beginPath();
+                    ctx.moveTo(c0.x + shX, c0.y + shY);
+                    ctx.lineTo(c1.x + shX, c1.y + shY);
+                    ctx.lineTo(c2.x + shX, c2.y + shY);
+                    ctx.lineTo(c3.x + shX, c3.y + shY);
+                    ctx.closePath();
+                    ctx.fill();
                   }
-                  const bh = b.h * extrudeScale;
-                  const ox = bh * skewX;
-                  const oy = -bh;
 
-                  ctx.fillStyle = isDarkMap ? 'rgba(0, 0, 0, 0.36)' : 'rgba(15, 23, 42, 0.1)';
-                  ctx.fillRect(b.x + 3, b.y + 3, b.w, b.d);
+                  const base = [c0, c1, c2, c3].map((p) => ({ x: p.x + oxBase, y: p.y + baseYShift }));
+                  const top = [c0, c1, c2, c3].map((p) => ({ x: p.x + oxTop, y: p.y + topYShift }));
 
-                  ctx.fillStyle = isDarkMap
-                    ? b.kind === 'landmark'
-                      ? '#3A4352'
-                      : b.kind === 'cbd'
-                      ? '#333A46'
-                      : b.kind === 'ind'
-                      ? '#2D323B'
-                      : '#2B3038'
-                    : b.kind === 'landmark'
-                    ? '#CBD5E1'
-                    : b.kind === 'cbd'
-                    ? '#D4DCE6'
-                    : '#DCE3EC';
+                  // Visible vertical faces (back-face culled roughly by downward-facing edges)
+                  for (let e = 0; e < 4; e++) {
+                    const n = (e + 1) % 4;
+                    const ex = base[n].x - base[e].x;
+                    const ey = base[n].y - base[e].y;
+                    // Outward normal for clockwise corners
+                    const nx = -ey;
+                    const ny = ex;
+                    if (ny > 0 || nx > 0.15) {
+                      ctx.fillStyle = ny >= Math.abs(nx) * 0.5 ? frontFill : sideFill;
+                      ctx.beginPath();
+                      ctx.moveTo(base[e].x, base[e].y);
+                      ctx.lineTo(base[n].x, base[n].y);
+                      ctx.lineTo(top[n].x, top[n].y);
+                      ctx.lineTo(top[e].x, top[e].y);
+                      ctx.closePath();
+                      ctx.fill();
+                    }
+                  }
+
+                  // Roof slab + crisp architectural parapet outline
+                  ctx.fillStyle = roofFill;
                   ctx.beginPath();
-                  ctx.moveTo(b.x, b.y + b.d);
-                  ctx.lineTo(b.x + b.w, b.y + b.d);
-                  ctx.lineTo(b.x + b.w + ox, b.y + b.d + oy);
-                  ctx.lineTo(b.x + ox, b.y + b.d + oy);
+                  ctx.moveTo(top[0].x, top[0].y);
+                  ctx.lineTo(top[1].x, top[1].y);
+                  ctx.lineTo(top[2].x, top[2].y);
+                  ctx.lineTo(top[3].x, top[3].y);
                   ctx.closePath();
                   ctx.fill();
+                  ctx.strokeStyle = rimStroke;
+                  ctx.lineWidth = 0.18;
+                  ctx.stroke();
+                };
 
-                  ctx.fillStyle = isDarkMap
-                    ? b.kind === 'landmark' ? '#4C5667' : b.kind === 'cbd' ? '#414856' : '#373D47'
-                    : b.kind === 'landmark' ? '#E2E8F0' : b.kind === 'cbd' ? '#EEF2F6' : '#F8FAFC';
-                  ctx.fillRect(b.x + ox, b.y + oy, b.w, b.d);
-                  ctx.strokeStyle = isDarkMap ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.12)';
-                  ctx.lineWidth = 0.6;
-                  ctx.strokeRect(b.x + ox, b.y + oy, b.w, b.d);
+                const extrudeScale = 0.085;
+                const skewX = 0.24;
+                for (const b of st.map.buildings) {
+                  if (b.x + b.w + 15 < visMinX || b.x - 15 > visMaxX || b.y + b.d + 15 < visMinY || b.y - 25 > visMaxY) {
+                    continue;
+                  }
+                  const cx = b.x + b.w * 0.5;
+                  const cy = b.y + b.d * 0.5;
+                  const bh = b.h * extrudeScale;
+                  const angle = b.angle ?? 0;
+
+                  const frontCol = isDarkMap
+                    ? b.kind === 'landmark'
+                      ? '#354E6E'
+                      : b.kind === 'cbd'
+                      ? '#2C405A'
+                      : b.kind === 'ind'
+                      ? '#212936'
+                      : '#273243'
+                    : b.kind === 'landmark'
+                    ? '#BCCCE0'
+                    : b.kind === 'cbd'
+                    ? '#B5C5D8'
+                    : b.kind === 'ind'
+                    ? '#BCC4CE'
+                    : '#D4DCE5';
+                  const sideCol = isDarkMap
+                    ? b.kind === 'landmark'
+                      ? '#24364E'
+                      : b.kind === 'cbd'
+                      ? '#1D2B3E'
+                      : b.kind === 'ind'
+                      ? '#181E27'
+                      : '#1C2432'
+                    : b.kind === 'landmark'
+                    ? '#93A8C1'
+                    : b.kind === 'cbd'
+                    ? '#8FA4BC'
+                    : b.kind === 'ind'
+                    ? '#9AA3AF'
+                    : '#B0BAC7';
+                  const roofCol = isDarkMap
+                    ? b.kind === 'landmark'
+                      ? '#49678E'
+                      : b.kind === 'cbd'
+                      ? '#3B526E'
+                      : '#313C4E'
+                    : b.kind === 'landmark'
+                    ? '#EDF3FA'
+                    : b.kind === 'cbd'
+                    ? '#E2EAF3'
+                    : '#F2F4F7';
+                  const rimCol = isDarkMap
+                    ? b.lit > 0.65 && (b.kind === 'landmark' || b.kind === 'cbd')
+                      ? 'rgba(212, 154, 78, 0.55)'
+                      : 'rgba(148, 163, 184, 0.20)'
+                    : 'rgba(15, 23, 42, 0.16)';
+
+                  if ((b.kind === 'cbd' || b.kind === 'landmark') && b.h >= 38) {
+                    const podH = bh * 0.25;
+                    drawRotatedPrism(
+                      cx,
+                      cy,
+                      b.w * 1.15,
+                      b.d * 1.15,
+                      angle,
+                      0,
+                      -podH,
+                      0,
+                      podH * skewX,
+                      isDarkMap ? '#202A3A' : '#CBD3DD',
+                      isDarkMap ? '#151D29' : '#A6B0BD',
+                      isDarkMap ? '#2C384B' : '#DFE5ED',
+                      rimCol,
+                      true
+                    );
+                    drawRotatedPrism(
+                      cx,
+                      cy,
+                      b.w * 0.86,
+                      b.d * 0.86,
+                      angle,
+                      -podH,
+                      -bh,
+                      podH * skewX,
+                      bh * skewX,
+                      frontCol,
+                      sideCol,
+                      roofCol,
+                      rimCol,
+                      false
+                    );
+                  } else {
+                    drawRotatedPrism(
+                      cx,
+                      cy,
+                      b.w,
+                      b.d,
+                      angle,
+                      0,
+                      -bh,
+                      0,
+                      bh * skewX,
+                      frontCol,
+                      sideCol,
+                      roofCol,
+                      rimCol,
+                      true
+                    );
+                  }
                 }
               }
               ctx.restore();
-            } else if (st.is25D && zoomRatio > 0.7) {
-              ctx.save();
-              ctx.globalAlpha = isDarkMap ? 0.72 : 0.78;
-              for (const b of st.map.buildings) {
-                if (b.x < visMinX || b.x > visMaxX || b.y < visMinY || b.y > visMaxY) continue;
-                const sp = proj(b.x, b.y);
-                if (sp.x < -30 || sp.x > w + 30 || sp.y < -30 || sp.y > h + 30) continue;
-                const bw = Math.max(3, b.w * pxScale);
-                const bd = Math.max(3, b.d * pxScale);
-                const bh = b.h * 0.48 * pxScale;
-                ctx.fillStyle = isDarkMap
-                  ? b.kind === 'cbd' ? '#333A46' : '#2B3038'
-                  : b.kind === 'cbd' ? '#CBD5E1' : '#DCE3EC';
-                ctx.fillRect(sp.x, sp.y - bh, bw, bd + bh);
-                ctx.fillStyle = isDarkMap
-                  ? b.kind === 'cbd' ? '#414856' : '#373D47'
-                  : b.kind === 'cbd' ? '#F1F5F9' : '#FFFFFF';
-                ctx.fillRect(sp.x, sp.y - bh, bw, bd);
+            }
+
+            // Atmospheric top-horizon depth scrim in 2.5D pitched perspective
+            if (st.is25D) {
+              const hazeH = Math.round(h * 0.22);
+              const hazeGrad = ctx.createLinearGradient(0, 0, 0, hazeH);
+              if (isDarkMap) {
+                hazeGrad.addColorStop(0, 'rgba(8, 15, 28, 0.52)');
+                hazeGrad.addColorStop(0.55, 'rgba(11, 21, 38, 0.20)');
+                hazeGrad.addColorStop(1, 'rgba(11, 21, 38, 0)');
+              } else {
+                hazeGrad.addColorStop(0, 'rgba(225, 236, 246, 0.48)');
+                hazeGrad.addColorStop(0.55, 'rgba(225, 236, 246, 0.18)');
+                hazeGrad.addColorStop(1, 'rgba(225, 236, 246, 0)');
               }
-              ctx.restore();
+              ctx.fillStyle = hazeGrad;
+              ctx.fillRect(0, 0, w, hazeH);
             }
 
             // 5. True 3-Tier Administrative Region Masking (Locked Province -> Locked City -> City Districts)
@@ -2547,24 +2887,41 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
               }
             }
 
-            // 6. Station Catchment Rings
+            // 6. Station Catchment Rings (Inner 500m core + Outer 800m decay perimeter)
             if (st.layers.catchmentRings) {
               for (const station of st.stations) {
                 const p = proj(station.x, station.y);
                 if (!isSaneScreenPt(p)) continue;
-                const rPx = station.catchmentRadius * pxScale;
+                const outerPx = station.catchmentRadius * pxScale;
+                if (outerPx < 2.5) continue;
+                const corePx = (STATION_CONFIGS[station.size]?.coreCatchmentPx ?? 10.1) * pxScale;
+                const isSel = station.id === st.selectedStationId;
+
+                // Outer 800m walking boundary
                 ctx.beginPath();
-                ctx.arc(p.x, p.y, rPx, 0, Math.PI * 2);
-                ctx.fillStyle = 'rgba(56, 189, 248, 0.03)';
+                ctx.arc(p.x, p.y, outerPx, 0, Math.PI * 2);
+                ctx.fillStyle = isSel ? 'rgba(56, 189, 248, 0.055)' : 'rgba(56, 189, 248, 0.02)';
                 ctx.fill();
-                ctx.setLineDash([4, 5]);
-                ctx.strokeStyle =
-                  station.id === st.selectedStationId
-                    ? 'rgba(56, 189, 248, 0.75)'
-                    : 'rgba(56, 189, 248, 0.2)';
-                ctx.lineWidth = 1.1;
+                ctx.setLineDash([4, 4]);
+                ctx.strokeStyle = isSel
+                  ? 'rgba(56, 189, 248, 0.78)'
+                  : 'rgba(56, 189, 248, 0.28)';
+                ctx.lineWidth = isSel ? 1.3 : 1.0;
                 ctx.stroke();
                 ctx.setLineDash([]);
+
+                // Inner 500m core high-capture boundary
+                if (corePx >= 2) {
+                  ctx.beginPath();
+                  ctx.arc(p.x, p.y, corePx, 0, Math.PI * 2);
+                  ctx.fillStyle = isSel ? 'rgba(16, 185, 129, 0.09)' : 'rgba(16, 185, 129, 0.035)';
+                  ctx.fill();
+                  ctx.strokeStyle = isSel
+                    ? 'rgba(16, 185, 129, 0.85)'
+                    : 'rgba(16, 185, 129, 0.42)';
+                  ctx.lineWidth = isSel ? 1.4 : 1.0;
+                  ctx.stroke();
+                }
               }
             }
 
@@ -2576,14 +2933,10 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
               segMap.set(`${seg.toStationId}_${seg.fromStationId}`, seg);
             }
 
-            const getDepthShiftScreenY = (depth: TrackDepth) => {
+            const getElevScreenShiftY = (absElevM: number) => {
               if (!st.is25D) return 0;
-              if (depth === 'EL') return -10;
-              if (depth === 'B1') return 3;
-              if (depth === 'B2') return 7;
-              if (depth === 'B3') return 11;
-              if (depth === 'B4') return 15;
-              return 19;
+              const zScale = Math.min(1.25, Math.max(0.65, zoomRatio * 0.85));
+              return -(absElevM - 2) * 0.68 * zScale;
             };
 
             const segmentLineCount = new Map<string, number>();
@@ -2613,14 +2966,23 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 const len = Math.max(1, Math.hypot(dx, dy));
                 const nx = (-dy / len) * offsetWorld;
                 const ny = (dx / len) * offsetWorld;
-                const zOff = getDepthShiftScreenY(segDepth);
 
                 const cx = (seg ? seg.controlX : (stA.x + stB.x) / 2) + nx;
                 const cy = (seg ? seg.controlY : (stA.y + stB.y) / 2) + ny;
 
+                const isReversed = seg ? seg.fromStationId === bId && seg.toStationId === aId : false;
+                const evalSt0 = isReversed ? stB : stA;
+                const evalSt1 = isReversed ? stA : stB;
+
                 const curveSamples = 36;
                 const screenPts: { x: number; y: number }[] = [];
+                const groundPts: { x: number; y: number }[] = [];
+                const clearances: number[] = [];
+                let maxClearanceM = -Infinity;
+                let minClearanceM = Infinity;
+
                 for (let s = 0; s <= curveSamples; s++) {
+                  const frac = s / curveSamples;
                   const ptW = evalQuadraticBezier(
                     stA.x + nx,
                     stA.y + ny,
@@ -2628,15 +2990,115 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                     cy,
                     stB.x + nx,
                     stB.y + ny,
-                    s / curveSamples
+                    frac
                   );
                   const sp = proj(ptW.x, ptW.y);
-                  screenPts.push({ x: sp.x, y: sp.y + zOff });
+                  const ev = evalSegmentElevationAt(
+                    st.map,
+                    evalSt0,
+                    evalSt1,
+                    seg,
+                    isReversed ? 1 - frac : frac
+                  );
+                  if (ev.clearanceM > maxClearanceM) maxClearanceM = ev.clearanceM;
+                  if (ev.clearanceM < minClearanceM) minClearanceM = ev.clearanceM;
+                  clearances.push(ev.clearanceM);
+                  screenPts.push({ x: sp.x, y: sp.y + getElevScreenShiftY(ev.absElevM) });
+                  groundPts.push({ x: sp.x, y: sp.y + getElevScreenShiftY(ev.groundElevM) });
                 }
                 if (screenPts.some((p) => !isSaneScreenPt(p))) continue;
 
+                const coreWidth =
+                  (line.id === st.activeLineId ? 5.0 : 3.8) *
+                  Math.min(1.35, Math.max(0.8, zoomRatio * 0.9));
+
                 ctx.save();
                 ctx.globalAlpha = dimmed ? 0.14 : seg?.isDraft ? 0.78 : 1;
+
+                // In 2.5D mode, draw viaduct ground shadow + concrete T-piers + box-girder deck for elevated spans, portal ramps & tunnel casing
+                if (st.is25D && !dimmed && maxClearanceM > 2.5) {
+                  // Soft ground shadow ribbon beneath viaduct
+                  ctx.beginPath();
+                  groundPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x + 2, p.y + 3) : ctx.lineTo(p.x + 2, p.y + 3)));
+                  ctx.strokeStyle = isDarkMap ? 'rgba(2, 6, 23, 0.52)' : 'rgba(15, 23, 42, 0.16)';
+                  ctx.lineWidth = coreWidth + 4.5;
+                  ctx.lineCap = 'round';
+                  ctx.lineJoin = 'round';
+                  ctx.stroke();
+
+                  // Architectural concrete T-piers with pier-cap beams
+                  for (let s = 3; s < curveSamples; s += 4) {
+                    if (clearances[s] > 2.5) {
+                      const topPt = screenPts[s];
+                      const botPt = groundPts[s];
+                      ctx.strokeStyle = isDarkMap ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.48)';
+                      ctx.lineWidth = 2.4;
+                      ctx.beginPath();
+                      ctx.moveTo(topPt.x, topPt.y + 1.5);
+                      ctx.lineTo(botPt.x, botPt.y);
+                      ctx.stroke();
+
+                      // Pier cap crossbeam
+                      const prevPt = screenPts[Math.max(0, s - 1)];
+                      const nextPt = screenPts[Math.min(curveSamples, s + 1)];
+                      const tx = nextPt.x - prevPt.x;
+                      const ty = nextPt.y - prevPt.y;
+                      const tLen = Math.max(0.01, Math.hypot(tx, ty));
+                      const px = (-ty / tLen) * (coreWidth * 0.72);
+                      const py = (tx / tLen) * (coreWidth * 0.72);
+                      ctx.strokeStyle = isDarkMap ? 'rgba(203, 213, 225, 0.55)' : 'rgba(100, 116, 139, 0.65)';
+                      ctx.lineWidth = 2.2;
+                      ctx.beginPath();
+                      ctx.moveTo(topPt.x - px, topPt.y + 1.5 - py * 0.45);
+                      ctx.lineTo(topPt.x + px, topPt.y + 1.5 + py * 0.45);
+                      ctx.stroke();
+                    }
+                  }
+
+                  // Elevated concrete box-girder viaduct deck
+                  ctx.beginPath();
+                  screenPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y + 1.8) : ctx.lineTo(p.x, p.y + 1.8)));
+                  ctx.strokeStyle = isDarkMap ? '#1E293B' : '#94A3B8';
+                  ctx.lineWidth = coreWidth + 4.4;
+                  ctx.lineCap = 'round';
+                  ctx.lineJoin = 'round';
+                  ctx.stroke();
+
+                  ctx.beginPath();
+                  screenPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+                  ctx.strokeStyle = isDarkMap ? '#334155' : '#CBD5E1';
+                  ctx.lineWidth = coreWidth + 3.0;
+                  ctx.stroke();
+                } else if (st.is25D && !dimmed && minClearanceM < -22) {
+                  ctx.beginPath();
+                  screenPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+                  ctx.strokeStyle = isDarkMap ? 'rgba(56, 189, 248, 0.22)' : 'rgba(14, 116, 144, 0.20)';
+                  ctx.lineWidth = coreWidth + 4.5;
+                  ctx.lineCap = 'round';
+                  ctx.stroke();
+                }
+
+                // Tunnel portal collars where alignment transitions between underground and surface/viaduct
+                if (st.is25D && !dimmed) {
+                  for (let s = 1; s < curveSamples; s++) {
+                    if ((clearances[s - 1] < -1.5 && clearances[s] >= -1.5) || (clearances[s - 1] >= -1.5 && clearances[s] < -1.5)) {
+                      const pt = screenPts[s];
+                      const prevPt = screenPts[s - 1];
+                      const tx = pt.x - prevPt.x;
+                      const ty = pt.y - prevPt.y;
+                      const tLen = Math.max(0.01, Math.hypot(tx, ty));
+                      const nxP = (-ty / tLen) * (coreWidth * 0.95);
+                      const nyP = (tx / tLen) * (coreWidth * 0.95);
+                      ctx.strokeStyle = isDarkMap ? '#64748B' : '#334155';
+                      ctx.lineWidth = 3.2;
+                      ctx.beginPath();
+                      ctx.moveTo(pt.x - nxP, pt.y - nyP);
+                      ctx.lineTo(pt.x + nxP, pt.y + nyP);
+                      ctx.stroke();
+                    }
+                  }
+                }
+
                 if (isDarkMap) {
                   ctx.shadowColor = line.color;
                   ctx.shadowBlur = line.id === st.activeLineId ? 10 : 6;
@@ -2644,10 +3106,6 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                   ctx.shadowBlur = 0;
                 }
                 if (seg?.isDraft) ctx.setLineDash([8, 6]);
-
-                const coreWidth =
-                  (line.id === st.activeLineId ? 5.0 : 3.8) *
-                  Math.min(1.35, Math.max(0.8, zoomRatio * 0.9));
 
                 ctx.beginPath();
                 screenPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
@@ -2683,18 +3141,26 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
 
                 if ((zoomRatio > 0.85 || st.layers.depthFilter !== 'ALL') && seg && !dimmed) {
                   const mid = screenPts[Math.floor(screenPts.length / 2)];
+                  const elevTag =
+                    seg.midElevM !== undefined
+                      ? ` ${seg.midElevM >= 0 ? '+' : ''}${Math.round(seg.midElevM)}m`
+                      : '';
+                  const gradeTag =
+                    (seg.maxGradePercent ?? 0) >= 2.0 ? ` · ${seg.maxGradePercent}%` : '';
+                  const pillLabel = `${seg.depth}${elevTag}${gradeTag}`;
+                  ctx.font = '600 8.5px "IBM Plex Mono", monospace';
+                  const pillW = Math.max(24, ctx.measureText(pillLabel).width + 8);
                   ctx.fillStyle = isDarkMap ? 'rgba(9, 15, 28, 0.92)' : 'rgba(255, 255, 255, 0.96)';
                   ctx.beginPath();
-                  ctx.roundRect(mid.x - 12, mid.y - 8, 24, 15, 3);
+                  ctx.roundRect(mid.x - pillW / 2, mid.y - 8, pillW, 15, 3);
                   ctx.fill();
                   ctx.strokeStyle = line.color;
                   ctx.lineWidth = 1.1;
                   ctx.stroke();
                   ctx.fillStyle = isDarkMap ? '#E2E8F0' : '#0F172A';
-                  ctx.font = '600 9px "IBM Plex Mono", monospace';
                   ctx.textAlign = 'center';
                   ctx.textBaseline = 'middle';
-                  ctx.fillText(seg.depth, mid.x, mid.y);
+                  ctx.fillText(pillLabel, mid.x, mid.y);
                 }
 
                 ctx.restore();
@@ -2730,10 +3196,32 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                   ctrlX,
                   ctrlY
                 );
+                const previewProfile = computeSegmentElevationProfile(
+                  st.map,
+                  startSt.x,
+                  startSt.y,
+                  ctrlX,
+                  ctrlY,
+                  endX,
+                  endY,
+                  st.activeDepth,
+                  startSt.elevationMeters,
+                  targetHover?.elevationMeters,
+                  st.segments,
+                  st.stations
+                );
                 const previewPts: { x: number; y: number }[] = [];
                 for (let s = 0; s <= 36; s++) {
-                  const pW = evalQuadraticBezier(startSt.x, startSt.y, ctrlX, ctrlY, endX, endY, s / 36);
-                  previewPts.push(proj(pW.x, pW.y));
+                  const frac = s / 36;
+                  const pW = evalQuadraticBezier(startSt.x, startSt.y, ctrlX, ctrlY, endX, endY, frac);
+                  const sp = proj(pW.x, pW.y);
+                  const pIdx = frac * (previewProfile.elevationPoints.length - 1);
+                  const i0 = Math.min(previewProfile.elevationPoints.length - 2, Math.floor(pIdx));
+                  const f = pIdx - i0;
+                  const absM =
+                    previewProfile.elevationPoints[i0] * (1 - f) +
+                    previewProfile.elevationPoints[i0 + 1] * f;
+                  previewPts.push({ x: sp.x, y: sp.y + getElevScreenShiftY(absM) });
                 }
                 if (!previewPts.some((p) => !isSaneScreenPt(p))) {
                   ctx.save();
@@ -2769,21 +3257,50 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             // 9. Trains
             for (const line of st.lines) {
               for (const train of line.trains) {
-                const sp = proj(train.x, train.y);
+                const spBase = proj(train.x, train.y);
+                const trainShiftY =
+                  train.elevationM !== undefined ? getElevScreenShiftY(train.elevationM) : 0;
+                const sp = { x: spBase.x, y: spBase.y + trainShiftY };
                 if (sp.x < -40 || sp.x > w + 40 || sp.y < -40 || sp.y > h + 40) continue;
                 const ahead = proj(
                   train.x + Math.cos(train.angle) * 6,
                   train.y + Math.sin(train.angle) * 6
                 );
-                const screenAngle = Math.atan2(ahead.y - sp.y, ahead.x - sp.x);
+                const screenAngle = Math.atan2(ahead.y - spBase.y, ahead.x - spBase.x);
 
                 const role = train.serviceRole ?? 'local';
                 const trainLen = Math.min(26, 11 + line.carCount * 1.4);
                 const trainW = role === 'short_turn' ? 6.2 : 7.0;
 
+                if (st.is25D && train.elevationM !== undefined && train.elevationM > 4) {
+                  ctx.save();
+                  ctx.translate(spBase.x, spBase.y + 1);
+                  ctx.rotate(screenAngle);
+                  ctx.fillStyle = 'rgba(15, 23, 42, 0.25)';
+                  ctx.beginPath();
+                  ctx.roundRect(-trainLen / 2, -trainW / 2, trainLen, trainW, 3);
+                  ctx.fill();
+                  ctx.restore();
+                }
+
                 ctx.save();
                 ctx.translate(sp.x, sp.y);
                 ctx.rotate(screenAngle);
+
+                // Warm-white directional headlight cone ahead of moving train nose
+                if (train.speed > 0.01) {
+                  const beamGrad = ctx.createLinearGradient(trainLen * 0.45, 0, trainLen * 0.5 + 14, 0);
+                  beamGrad.addColorStop(0, isDarkMap ? 'rgba(254, 249, 195, 0.55)' : 'rgba(254, 240, 138, 0.35)');
+                  beamGrad.addColorStop(1, 'rgba(254, 249, 195, 0)');
+                  ctx.fillStyle = beamGrad;
+                  ctx.beginPath();
+                  ctx.moveTo(trainLen * 0.45, -trainW * 0.28);
+                  ctx.lineTo(trainLen * 0.5 + 14, -trainW * 0.95);
+                  ctx.lineTo(trainLen * 0.5 + 14, trainW * 0.95);
+                  ctx.lineTo(trainLen * 0.45, trainW * 0.28);
+                  ctx.closePath();
+                  ctx.fill();
+                }
 
                 if (isDarkMap) {
                   ctx.shadowColor = line.color;
@@ -2791,7 +3308,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 } else {
                   ctx.shadowBlur = 0;
                 }
-                ctx.fillStyle = role === 'express' ? '#FEF3C7' : role === 'short_turn' ? '#E0F2FE' : '#FFFFFF';
+                ctx.fillStyle = role === 'express' ? '#FEF3C7' : role === 'short_turn' ? '#E0F2FE' : '#F8FAFC';
                 ctx.beginPath();
                 ctx.roundRect(-trainLen / 2, -trainW / 2, trainLen, trainW, 3);
                 ctx.fill();
@@ -2803,8 +3320,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                     : role === 'short_turn'
                     ? '#0284C7'
                     : isDarkMap
-                    ? 'rgba(255,255,255,0.4)'
-                    : 'rgba(15, 23, 42, 0.45)';
+                    ? 'rgba(255,255,255,0.45)'
+                    : 'rgba(15, 23, 42, 0.48)';
                 ctx.lineWidth = role === 'local' ? 0.9 : 1.3;
                 ctx.stroke();
 
@@ -2819,6 +3336,14 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                   2
                 );
                 ctx.fill();
+
+                // Crisp metallic roof highlight + cab windshield + crimson taillight
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+                ctx.fillRect(-trainLen * 0.35, -trainW * 0.22, trainLen * 0.65, trainW * 0.24);
+                ctx.fillStyle = '#0F172A';
+                ctx.fillRect(trainLen / 2 - 2.6, -trainW * 0.32, 1.5, trainW * 0.64);
+                ctx.fillStyle = 'rgba(244, 63, 94, 0.85)';
+                ctx.fillRect(-trainLen / 2 + 0.6, -trainW * 0.2, 1.0, trainW * 0.4);
                 ctx.restore();
 
                 if (zoomRatio > 0.85 && (role === 'express' || role === 'short_turn')) {
@@ -2837,13 +3362,62 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             for (const station of st.stations) {
               const p = proj(station.x, station.y);
               if (p.x < -60 || p.x > w + 60 || p.y < -60 || p.y > h + 60) continue;
-              const zOff = getDepthShiftScreenY(station.depth) * 0.6;
+              const groundM = getGroundElevationMeters(st.map, station.x, station.y);
+              const absElevM = groundM + station.elevationMeters;
+              const groundShiftY = getElevScreenShiftY(groundM);
+              const zOff = getElevScreenShiftY(absElevM);
               const sx = p.x;
               const sy = p.y + zOff;
 
               const cfg = STATION_CONFIGS[station.size];
               const rScale = Math.min(1.25, Math.max(0.75, zoomRatio * 0.92));
               const rad = cfg.radiusPx * rScale;
+
+              if (st.is25D) {
+                const gy = p.y + groundShiftY;
+                if (station.elevationMeters > 2) {
+                  // Elevated viaduct station concourse shadow + twin concrete support columns
+                  ctx.save();
+                  ctx.fillStyle = isDarkMap ? 'rgba(2, 6, 23, 0.45)' : 'rgba(15, 23, 42, 0.16)';
+                  ctx.beginPath();
+                  ctx.ellipse(p.x + 2, gy + 2, rad * 1.15, rad * 0.65, 0, 0, Math.PI * 2);
+                  ctx.fill();
+
+                  ctx.strokeStyle = isDarkMap ? 'rgba(148, 163, 184, 0.55)' : 'rgba(71, 85, 105, 0.62)';
+                  ctx.lineWidth = 2.6;
+                  ctx.beginPath();
+                  ctx.moveTo(sx - rad * 0.45, sy + 2);
+                  ctx.lineTo(p.x - rad * 0.45, gy);
+                  ctx.moveTo(sx + rad * 0.45, sy + 2);
+                  ctx.lineTo(p.x + rad * 0.45, gy);
+                  ctx.stroke();
+
+                  // Station concourse shell under platform ring
+                  ctx.fillStyle = isDarkMap ? '#1E293B' : '#CBD5E1';
+                  ctx.beginPath();
+                  ctx.roundRect(sx - rad * 0.95, sy - 1, rad * 1.9, Math.max(3, rad * 0.65), 3);
+                  ctx.fill();
+                  ctx.restore();
+                } else if (station.elevationMeters < -2) {
+                  // Underground station recessed skylight plaza ring & vertical shaft cue
+                  ctx.save();
+                  ctx.strokeStyle = isDarkMap ? 'rgba(56, 189, 248, 0.35)' : 'rgba(14, 116, 144, 0.35)';
+                  ctx.lineWidth = 1.4;
+                  ctx.beginPath();
+                  ctx.ellipse(p.x, gy, rad * 1.05, rad * 0.62, 0, 0, Math.PI * 2);
+                  ctx.stroke();
+
+                  ctx.setLineDash([2, 2]);
+                  ctx.strokeStyle = 'rgba(56, 189, 248, 0.50)';
+                  ctx.lineWidth = 1.5;
+                  ctx.beginPath();
+                  ctx.moveTo(p.x, gy);
+                  ctx.lineTo(sx, sy);
+                  ctx.stroke();
+                  ctx.setLineDash([]);
+                  ctx.restore();
+                }
+              }
 
               const isSelected = station.id === st.selectedStationId;
               const isHovered = station.id === hoveredStationRef.current;
@@ -3095,7 +3669,11 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                     st.activeDepth,
                     st.difficulty,
                     true,
-                    speedKmh
+                    speedKmh,
+                    startSt.elevationMeters,
+                    targetHover?.elevationMeters,
+                    st.segments,
+                    st.stations
                   );
                   const km = pixelsToKm(info.length, st.map).toFixed(2);
                   const radiusTag = Number.isFinite(curveCheck.minRadiusM)
@@ -3107,14 +3685,11 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                       curveCheck.speedKmh
                     } km/h 最低需求 ${curveCheck.requiredMinRadiusM} m`;
                   } else {
-                    const crossingTag = info.isUnderwater
-                      ? ' · 潛盾過江'
-                      : info.isBridge
-                      ? ' · 跨河橋'
-                      : '';
+                    const crossingTag = info.crossingLabel ? ` · ${info.crossingLabel}` : '';
+                    const gradeTag = ` · 坡 ${info.maxGradePercent}%`;
                     badgeText = `${st.activeDepth} (${km} km · ${radiusTag} ≥ ${
                       curveCheck.requiredMinRadiusM
-                    }m)${crossingTag} · ${formatCurrencyWan(info.cost, st.lang)}`;
+                    }m${gradeTag})${crossingTag} · ${formatCurrencyWan(info.cost, st.lang)}`;
                   }
                 }
               }

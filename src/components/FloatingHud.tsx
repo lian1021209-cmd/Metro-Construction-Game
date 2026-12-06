@@ -63,6 +63,7 @@ import { OpenMapStyleId } from '../engine/geo';
 import { analyzeStationNameIssue, suggestStationNameCandidates } from '../engine/noise';
 import { formatCurrencyWan, formatPop, t } from '../i18n/translations';
 import { ActiveKpiPopover, KpiPopovers } from './KpiPopovers';
+import { LineElevationProfile } from './LineElevationProfile';
 
 interface FloatingHudProps {
   lang: Language;
@@ -230,7 +231,7 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
   const hours = Math.floor(gameMinutesOfDay / 60) % 24;
   const mins = Math.floor(gameMinutesOfDay % 60);
   const timeStr = `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
-  const demand = getTimeOfDayDemand(gameMinutesOfDay);
+  const demand = getTimeOfDayDemand(gameMinutesOfDay, day);
   const month = Math.min(12, Math.floor((day - 1) / 30) + 1);
   const dayOfMonth = ((day - 1) % 30) + 1;
 
@@ -330,7 +331,7 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
               {timeStr}
             </span>
             <span className="text-[11px] text-slate-400 hidden xl:inline">
-              {demand.periodLabel}
+              {demand.isWeekend ? (lang === 'en' ? 'Weekend' : '週末') : (lang === 'en' ? 'Weekday' : '平日')} · {demand.periodLabel}
             </span>
           </div>
 
@@ -622,6 +623,56 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
                 <div className="text-[10px] text-slate-400">
                   WorldPop 2020 · 七普空間網格
                 </div>
+              </div>
+            )}
+            {layers.metroCoverageOverlay && (
+              <div className="pt-1 pb-0.5 flex items-center justify-between text-[10px] text-slate-500">
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
+                  500–800m 步行覆蓋
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-rose-500 inline-block" />
+                  高密度地鐵盲區
+                </span>
+              </div>
+            )}
+            {layers.congestionOverlay && (
+              <div className="pt-1 pb-0.5 flex items-center justify-between text-[10px] text-slate-500">
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-1 rounded-full bg-emerald-500 inline-block" />
+                  暢通
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-1 rounded-full bg-amber-500 inline-block" />
+                  緩行
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-1 rounded-full bg-rose-500 inline-block" />
+                  擁堵飽和
+                </span>
+              </div>
+            )}
+            {layers.zones && (
+              <div className="pt-1 pb-0.5 grid grid-cols-3 gap-1 text-[10px] text-slate-500">
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-sky-400 inline-block" />住宅
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" />商業
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-violet-500 inline-block" />產業
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-blue-600 inline-block" />公服醫療
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-pink-500 inline-block" />交通樞紐
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />公園綠地
+                </span>
               </div>
             )}
           </div>
@@ -1284,7 +1335,7 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
               >
                 {isPlanning
                   ? `規劃施工中 · ${selectedStation.engineeringCode ?? '暫編'}（通車定案）`
-                  : '正式營運站名'}
+                  : `正式營運站名${selectedStation.builtYear ? ` · ${selectedStation.builtYear}年` : ''}`}
               </span>
               {selectedStation.previousName && (
                 <span className="text-slate-400 truncate max-w-[140px]" title={`原站名：${selectedStation.previousName}`}>
@@ -1315,6 +1366,49 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {selectedStation.nearbyChangeNote && (
+              <div className="rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 text-[10px] leading-snug text-sky-900">
+                街區變遷：{selectedStation.nearbyChangeNote}
+              </div>
+            )}
+
+            {selectedStation.suggestedRename &&
+              selectedStation.suggestedRename !== selectedStation.name && (
+                <div className="rounded-lg bg-violet-50 border border-violet-200 p-2 text-[10px] space-y-1.5 text-violet-950">
+                  <div className="font-semibold">
+                    時代演變更名建議：「{selectedStation.suggestedRename}」
+                  </div>
+                  {selectedStation.renameReason && (
+                    <div className="text-violet-800/85 leading-snug">
+                      {selectedStation.renameReason}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        onUpdateStation(selectedStation.id, {
+                          name: selectedStation.suggestedRename!,
+                        })
+                      }
+                      className="px-2 py-1 rounded bg-violet-700 hover:bg-violet-800 text-white font-medium cursor-pointer"
+                    >
+                      更名為「{selectedStation.suggestedRename}」
+                    </button>
+                    <button
+                      onClick={() =>
+                        onUpdateStation(selectedStation.id, {
+                          suggestedRename: undefined,
+                          renameReason: undefined,
+                        })
+                      }
+                      className="px-2 py-1 rounded bg-white border border-violet-200 text-violet-800 hover:bg-violet-100 cursor-pointer"
+                    >
+                      維持原名
+                    </button>
+                  </div>
+                </div>
+              )}
 
             {(nameIssue.hasDuplicate || nameIssue.isGenericCode || nameIssue.spatialWarning) && (
               <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800 space-y-0.5">
@@ -1627,6 +1721,25 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
               />
             </label>
           </div>
+
+          {(() => {
+            const servingLine = lines.find(
+              (l) => !l.isDraft && l.stationIds.includes(selectedStation.id) && l.stationIds.length >= 2
+            );
+            if (!servingLine) return null;
+            return (
+              <div className="pt-1">
+                <LineElevationProfile
+                  map={map}
+                  line={servingLine}
+                  stations={stations}
+                  segments={segments}
+                  compact
+                  highlightStationId={selectedStation.id}
+                />
+              </div>
+            );
+          })()}
         </div>
         );
       })()}
