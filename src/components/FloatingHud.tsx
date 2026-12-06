@@ -60,6 +60,7 @@ import {
   getTimeOfDayDemand,
 } from '../engine/simulation';
 import { OpenMapStyleId } from '../engine/geo';
+import { analyzeStationNameIssue, suggestStationNameCandidates } from '../engine/noise';
 import { formatCurrencyWan, formatPop, t } from '../i18n/translations';
 import { ActiveKpiPopover, KpiPopovers } from './KpiPopovers';
 
@@ -1257,35 +1258,104 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
       </div>
 
       {/* FLOATING STATION INSPECTOR */}
-      {selectedStation && (
+      {selectedStation && (() => {
+        const otherStations = stations.filter((s) => s.id !== selectedStation.id);
+        const nameIssue = analyzeStationNameIssue(map, selectedStation, selectedStation.name, otherStations);
+        const nameProposals = suggestStationNameCandidates(
+          map,
+          selectedStation.x,
+          selectedStation.y,
+          otherStations
+        );
+        const isPlanning = Boolean(selectedStation.isDraft || selectedStation.namingPhase === 'planning');
+
+        return (
         <div
           className={`fixed top-14 right-4 z-30 w-88 ${popoverSurface} p-4 space-y-3.5 max-h-[75vh] overflow-y-auto`}
         >
-          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200">
-            <input
-              type="text"
-              value={selectedStation.name}
-              onChange={(e) => onUpdateStation(selectedStation.id, { name: e.target.value })}
-              className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-slate-950 focus:outline-none focus:border-blue-600"
-            />
-            {selectedStation.isDraft && (
-              <span className="text-[11px] font-medium text-blue-700 shrink-0">
-                {t(lang, 'draftItems')}
+          <div className="space-y-2 pb-2.5 border-b border-slate-200">
+            <div className="flex items-center justify-between text-[10px]">
+              <span
+                className={`px-1.5 py-0.5 rounded font-semibold ${
+                  isPlanning
+                    ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                }`}
+              >
+                {isPlanning
+                  ? `規劃施工中 · ${selectedStation.engineeringCode ?? '暫編'}（通車定案）`
+                  : '正式營運站名'}
               </span>
+              {selectedStation.previousName && (
+                <span className="text-slate-400 truncate max-w-[140px]" title={`原站名：${selectedStation.previousName}`}>
+                  原：{selectedStation.previousName}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <input
+                type="text"
+                value={selectedStation.name}
+                onChange={(e) => onUpdateStation(selectedStation.id, { name: e.target.value })}
+                placeholder="輸入在地地名、路名或地標..."
+                className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-slate-950 focus:outline-none focus:border-blue-600"
+              />
+              <button
+                onClick={() => onDeleteStation(selectedStation.id)}
+                title="拆除車站"
+                className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+              <button
+                onClick={onClearSelectedStation}
+                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(nameIssue.hasDuplicate || nameIssue.isGenericCode || nameIssue.spatialWarning) && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800 space-y-0.5">
+                {nameIssue.hasDuplicate && (
+                  <div>與既有車站「{nameIssue.duplicateStationName}」重名或易混淆</div>
+                )}
+                {nameIssue.isGenericCode && (
+                  <div>請避免使用純編號作為正式站名，建議選用下方在地提案</div>
+                )}
+                {nameIssue.spatialWarning && <div>{nameIssue.spatialWarning}</div>}
+              </div>
             )}
-            <button
-              onClick={() => onDeleteStation(selectedStation.id)}
-              title="拆除車站"
-              className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-slate-100 cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-            <button
-              onClick={onClearSelectedStation}
-              className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+
+            {nameProposals.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] text-slate-500 font-medium">
+                  候選站名提案（0–600 公尺分層空間檢索 · 多角度提案）
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {nameProposals.map((cand, idx) => {
+                    const active = selectedStation.name.trim() === cand.name;
+                    return (
+                      <button
+                        key={`${cand.sourceType}_${cand.name}`}
+                        onClick={() => onUpdateStation(selectedStation.id, { name: cand.name })}
+                        className={`px-2 py-1 rounded-md border text-[10px] flex items-center gap-1 transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-slate-900 border-slate-900 text-white'
+                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
+                        }`}
+                      >
+                        <span className={active ? 'text-slate-300' : 'text-slate-400'}>
+                          {idx + 1}·{cand.label}
+                        </span>
+                        <span className="font-medium">{cand.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-3 divide-x divide-slate-200 py-1 text-center text-xs">
@@ -1558,7 +1628,8 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
             </label>
           </div>
         </div>
-      )}
+        );
+      })()}
     </>
   );
 };

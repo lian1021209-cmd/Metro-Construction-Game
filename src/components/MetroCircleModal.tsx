@@ -20,6 +20,7 @@ import {
   TransitLine,
 } from '../types/game';
 import { t } from '../i18n/translations';
+import { analyzeStationNameIssue } from '../engine/noise';
 
 interface MetroCircleModalProps {
   open: boolean;
@@ -151,6 +152,106 @@ export const MetroCircleModal: React.FC<MetroCircleModalProps> = ({
         likes: 312,
         views: '9.2千',
         targetXY: { x: busyStation.x, y: busyStation.y },
+      });
+    }
+
+    // Station naming citizen feedback: spatial mismatch, rename debates, planning progress, heritage appreciation
+    for (const st of liveStations) {
+      const issue = analyzeStationNameIssue(
+        map,
+        st,
+        st.name,
+        liveStations.filter((o) => o.id !== st.id)
+      );
+      if (issue.spatialWarning || issue.hasDuplicate || issue.isGenericCode) {
+        list.push({
+          id: `post_name_issue_${st.id}`,
+          author: lang === 'en' ? 'Local Commuter' : `${st.name}站乘客`,
+          handle: '@wayfinding_watch · 3h',
+          badgeColor: '#DC2626',
+          badgeChar: '名',
+          category: 'complaint',
+          tag: lang === 'en' ? '#StationNaming' : '#站名爭議',
+          body:
+            issue.spatialWarning ??
+            (issue.hasDuplicate
+              ? `網內已經有「${issue.duplicateStationName}」了，這裡又叫「${st.name}」，搭車報站真的很容易坐錯方向！`
+              : `新站直接叫「${st.name}」太像冷冰冰的工程編號了，希望能改用附近的傳統地名或路名。`),
+          replies: 54,
+          reposts: 89,
+          likes: 412,
+          views: '1.1萬',
+          targetXY: { x: st.x, y: st.y },
+        });
+        break;
+      }
+    }
+
+    const renamedStation = liveStations.find((s) => s.previousName && s.previousName !== s.name);
+    if (renamedStation) {
+      list.push({
+        id: `post_rename_${renamedStation.id}`,
+        author: lang === 'en' ? 'Neighborhood Elder' : '老街坊代表',
+        handle: '@old_district · 1d',
+        badgeColor: '#7C3AED',
+        badgeChar: '議',
+        category: 'suggestion',
+        tag: lang === 'en' ? '#RenameDebate' : '#站名更迭',
+        body:
+          lang === 'en'
+            ? `People have called "${renamedStation.previousName}" home for years—switching to "${renamedStation.name}" takes getting used to. Maybe keep a sub-name?`
+            : `大家習慣叫「${renamedStation.previousName}」這麼久了，突然更名為「${renamedStation.name}」，老居民一時還真轉不過彎，建議適度保留記憶！`,
+        replies: 63,
+        reposts: 47,
+        likes: 358,
+        views: '9.8千',
+        targetXY: { x: renamedStation.x, y: renamedStation.y },
+      });
+    }
+
+    const draftSt = stations.find((s) => s.isDraft);
+    if (draftSt) {
+      list.push({
+        id: `post_draft_naming_${draftSt.id}`,
+        author: lang === 'en' ? 'Transit Observer' : '軌道建設觀察',
+        handle: '@metro_watch · 5h',
+        badgeColor: '#0284C7',
+        badgeChar: '工',
+        category: 'suggestion',
+        tag: lang === 'en' ? '#Construction' : '#工程進度',
+        body:
+          lang === 'en'
+            ? `Engineering site ${draftSt.engineeringCode ?? ''} (provisional "${draftSt.name}") is in planning—excited to see the final official station name when it opens!`
+            : `規劃工程編號 ${draftSt.engineeringCode ?? '新站'}（暫定：${draftSt.name}）正在籌備中，期待通車前廣納民意正式定名！`,
+        replies: 31,
+        reposts: 38,
+        likes: 215,
+        views: '6.4千',
+        targetXY: { x: draftSt.x, y: draftSt.y },
+      });
+    }
+
+    const heritageSt = liveStations.find(
+      (s) => s.name.length >= 2 && s.name.length <= 5 && !/\d/.test(s.name)
+    );
+    if (heritageSt) {
+      list.push({
+        id: `post_heritage_${heritageSt.id}`,
+        author: lang === 'en' ? 'City Chronicler' : '城市地方誌',
+        handle: '@city_memory · 2d',
+        badgeColor: '#0D9488',
+        badgeChar: '地',
+        category: 'praise',
+        tag: lang === 'en' ? '#LocalHeritage' : '#在地人味',
+        body:
+          lang === 'en'
+            ? `Naming the stop "${heritageSt.name}" keeps local place identity alive—clear, memorable, and full of neighborhood character.`
+            : `「${heritageSt.name}」這站名取自在地生活記憶，簡潔好記又有地方人情味，外地旅客一看就知道在哪一帶！`,
+        replies: 24,
+        reposts: 52,
+        likes: 418,
+        views: '8.9千',
+        targetXY: { x: heritageSt.x, y: heritageSt.y },
       });
     }
 

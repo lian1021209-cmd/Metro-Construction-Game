@@ -53,6 +53,7 @@ import {
   normYToLat,
   OpenMapStyleId,
   prefetchReverseGeocodePlace,
+  prefetchSpatialContext500m,
   preloadWorldPopHiRes,
   WORLDPOP_CHINA_MAIN_BOUNDS,
   WORLDPOP_TW_BOUNDS,
@@ -1334,7 +1335,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       let movePrefetchTimer: number | null = null;
       let lastMoveRoadKey = '';
       mlMap.on('moveend', () => {
-        if (uiRef.current.selectingSpawn || mlMap.getZoom() < 12.2) return;
+        if (uiRef.current.selectingSpawn || mlMap.getZoom() < 10.8) return;
         const center = mlMap.getCenter();
         const sim = simDataRef.current;
         if (!sim.map.geoBounds) return;
@@ -2947,7 +2948,9 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'top';
                 const labelY = sy + rad + 4;
-                const displayName = station.isDraft ? `${station.name} *` : station.name;
+                const displayName = station.isDraft
+                  ? `${station.engineeringCode ? `${station.engineeringCode} · ` : ''}暫:${station.name}`
+                  : station.name;
                 const metrics = ctx.measureText(displayName);
                 const labelW = metrics.width + 10;
                 ctx.fillStyle = isDarkMap
@@ -3396,7 +3399,9 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       const geo = simDataRef.current.map.geoBounds;
       if (tool === 'station' && geo && !hitLockedBadge) {
         const ll = worldToLatLon(wx, wy, geo, mapWidth, mapHeight);
-        const qKey = `${ll.lat.toFixed(3)}_${ll.lon.toFixed(3)}`;
+        const qLatStep = Math.round(ll.lat / 0.0004);
+        const qLonStep = Math.round(ll.lon / 0.0004);
+        const qKey = `${qLatStep}_${qLonStep}`;
         if (qKey !== lastPrefetchKeyRef.current) {
           lastPrefetchKeyRef.current = qKey;
           if (hoverPrefetchTimerRef.current) {
@@ -3406,6 +3411,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             const sim = simDataRef.current;
             if (isWaterAt(sim.map, wx, wy).isWater || findLockedDistrictAt(sim.map, wx, wy)) return;
             prefetchReverseGeocodePlace(ll.lat, ll.lon);
+            prefetchSpatialContext500m(ll.lat, ll.lon, geo, mapWidth, mapHeight);
             fetchLocalOverpassStreets(ll.lat, ll.lon, geo, mapWidth, mapHeight).then((extraRoads) => {
               if (!extraRoads || extraRoads.length === 0 || simDataRef.current.map !== sim.map) return;
               const existingIds = new Set(sim.map.roads.map((r) => r.id));
@@ -3422,7 +3428,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 }
               }
             });
-          }, 180);
+          }, 120);
         }
       }
     };

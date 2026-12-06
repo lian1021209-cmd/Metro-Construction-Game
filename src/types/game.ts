@@ -248,6 +248,12 @@ export interface Station {
   congestionLoad: number; // 0..1+
   todProperty?: TodProperty;
   isDraft?: boolean;
+  engineeringCode?: string;
+  provisionalName?: string;
+  namingPhase?: 'planning' | 'operating';
+  customNamed?: boolean;
+  previousName?: string;
+  renamedYear?: number;
 }
 
 export interface TrackSegment {

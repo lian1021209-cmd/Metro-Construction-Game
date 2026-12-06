@@ -688,10 +688,19 @@ export async function fetchOverpassCityGeometry(
   way["highway"~"motorway|trunk|primary|secondary"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
   way["highway"="tertiary"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
   way["building"](${cLat - dLatBld},${cLon - dLonBld},${cLat + dLatBld},${cLon + dLonBld});
-  node["amenity"~"university|hospital"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
-  node["aeroway"="terminal"]["name"](${cLat - 0.35},${cLon - 0.45},${cLat + 0.35},${cLon + 0.45});
+  nwr["amenity"~"university|college|hospital|library|theatre|arts_centre|townhall|place_of_worship|bus_station"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["tourism"~"museum|attraction|gallery|theme_park|zoo"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["historic"~"monument|memorial|palace|temple|city_gate|ruins"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["railway"~"station|halt"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["aeroway"="terminal"]["name"](${cLat - 0.35},${cLon - 0.45},${cLat + 0.35},${cLon + 0.45});
+  nwr["place"~"neighbourhood|quarter|suburb|town|village"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["leisure"~"park|stadium|sports_centre"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["shop"~"mall|department_store"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  nwr["building"~"public|civic|stadium|train_station|hospital|university"]["name"](${cLat - dLatRoad},${cLon - dLonRoad},${cLat + dLatRoad},${cLon + dLonRoad});
+  way["landuse"="residential"]["name"](${cLat - dLatBld * 2},${cLon - dLonBld * 2},${cLat + dLatBld * 2},${cLon + dLonBld * 2});
+  node["highway"="bus_stop"]["name"](${cLat - dLatBld * 2},${cLon - dLonBld * 2},${cLat + dLatBld * 2},${cLon + dLonBld * 2});
 );
-out body 4500;
+out body center 4800;
 >;
 out skel qt;
 `.trim();
@@ -703,10 +712,11 @@ out skel qt;
 
   interface OverpassJsonPayload {
     elements: Array<{
-      type: 'node' | 'way';
+      type: 'node' | 'way' | 'relation';
       id: number;
       lat?: number;
       lon?: number;
+      center?: { lat: number; lon: number };
       nodes?: number[];
       tags?: Record<string, string>;
     }>;
@@ -752,21 +762,48 @@ out skel qt;
     const seenPoiNames = new Set<string>();
 
     for (const el of json.elements) {
-      if (el.type === 'node' && el.tags?.name && el.lat !== undefined && el.lon !== undefined) {
-        const name = el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
-        if (!seenPoiNames.has(name) && pois.length < 28) {
-          seenPoiNames.add(name);
-          const pt = latLonToWorld(el.lat, el.lon, bounds, mapWidth, mapHeight);
-          const kind: CityPoi['kind'] =
-            el.tags.aeroway === 'terminal'
-              ? 'airport'
-              : el.tags.amenity === 'hospital'
-              ? 'hospital'
-              : 'university';
-          pois.push({ id: `osm_poi_${el.id}`, name, kind, x: Math.round(pt.x), y: Math.round(pt.y) });
+      const elLat = el.lat ?? el.center?.lat;
+      const elLon = el.lon ?? el.center?.lon;
+      if (elLat !== undefined && elLon !== undefined && el.tags?.name && !el.tags.highway) {
+        const rawPlace =
+          el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
+        const tName = rawPlace ? toTraditionalPlaceName(rawPlace) : '';
+        if (tName && tName.length >= 2 && tName.length <= 18) {
+          registerLocalOsmPlace(tName, elLat, elLon, classifyOsmPlaceKind(el.tags));
         }
-        continue;
+      } else if (el.type === 'node' && elLat !== undefined && elLon !== undefined && el.tags?.highway === 'bus_stop' && el.tags?.name) {
+        const rawBus =
+          el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
+        const bName = rawBus ? toTraditionalPlaceName(rawBus) : '';
+        if (bName && bName.length >= 2 && bName.length <= 16) {
+          registerLocalOsmPlace(bName, elLat, elLon, 'transit');
+        }
       }
+
+      if (elLat !== undefined && elLon !== undefined && el.tags?.name) {
+        const isMajorPoi =
+          el.tags.aeroway === 'terminal' ||
+          el.tags.amenity === 'university' ||
+          el.tags.amenity === 'hospital';
+        if (isMajorPoi) {
+          const name = toTraditionalPlaceName(
+            el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name
+          );
+          if (!seenPoiNames.has(name) && pois.length < 32) {
+            seenPoiNames.add(name);
+            const pt = latLonToWorld(elLat, elLon, bounds, mapWidth, mapHeight);
+            const kind: CityPoi['kind'] =
+              el.tags.aeroway === 'terminal'
+                ? 'airport'
+                : el.tags.amenity === 'hospital'
+                ? 'hospital'
+                : 'university';
+            pois.push({ id: `osm_poi_${el.id}`, name, kind, x: Math.round(pt.x), y: Math.round(pt.y) });
+          }
+        }
+      }
+
+      if (el.type === 'node') continue;
 
       if (el.type !== 'way' || !el.nodes || el.nodes.length < 2) continue;
 
@@ -898,6 +935,22 @@ const S2T_MAP = (() => {
     ['扬', '揚'], ['淮', '淮'], ['盐', '鹽'], ['连', '連'], ['宿', '宿'], ['迁', '遷'],
     ['徐', '徐'], ['宁', '寧'], ['绍', '紹'], ['温', '溫'], ['丽', '麗'], ['义', '義'],
     ['乌', '烏'], ['兰', '蘭'], ['溪', '溪'], ['诸', '諸'], ['桐', '桐'], ['庐', '廬'],
+    ['锦', '錦'], ['坛', '壇'], ['苍', '蒼'], ['沟', '溝'], ['岭', '嶺'], ['峡', '峽'],
+    ['润', '潤'], ['澜', '瀾'], ['焕', '煥'], ['独', '獨'], ['矿', '礦'], ['纬', '緯'],
+    ['纯', '純'], ['纳', '納'], ['维', '維'], ['艺', '藝'], ['视', '視'], ['觉', '覺'],
+    ['议', '議'], ['诚', '誠'], ['调', '調'], ['轨', '軌'], ['转', '轉'], ['轮', '輪'],
+    ['轻', '輕'], ['载', '載'], ['邻', '鄰'], ['间', '間'], ['闻', '聞'], ['阅', '閱'],
+    ['隐', '隱'], ['韵', '韻'], ['领', '領'], ['驾', '駕'], ['骏', '駿'], ['鸿', '鴻'],
+    ['鹏', '鵬'], ['历', '曆'], ['协', '協'], ['处', '處'], ['实', '實'], ['导', '導'],
+    ['尔', '爾'], ['归', '歸'], ['当', '當'], ['户', '戶'], ['扬', '揚'], ['据', '據'],
+    ['标', '標'], ['条', '條'], ['来', '來'], ['产', '產'], ['业', '業'], ['书', '書'],
+    ['剧', '劇'], ['画', '畫'], ['竞', '競'], ['节', '節'], ['约', '約'], ['稳', '穩'],
+    ['积', '積'], ['优', '優'], ['传', '傳'], ['军', '軍'], ['劳', '勞'], ['变', '變'],
+    ['叙', '敘'], ['叶', '葉'], ['圣', '聖'], ['壮', '壯'], ['声', '聲'], ['奥', '奧'],
+    ['对', '對'], ['将', '將'], ['应', '應'], ['态', '態'], ['战', '戰'], ['风', '風'],
+    ['鸟', '鳥'], ['鱼', '魚'], ['鸡', '雞'], ['鸭', '鴨'], ['鹅', '鵝'], ['鹤', '鶴'],
+    ['鹰', '鷹'], ['县', '縣'], ['气', '氣'], ['热', '熱'], ['畅', '暢'], ['礼', '禮'],
+    ['统', '統'], ['细', '細'], ['连', '連'], ['乡', '鄉'], ['铝', '鋁'], ['针', '針'],
   ];
   for (const [s, t] of extras) m.set(s, t);
   return m;
@@ -909,23 +962,157 @@ export function toTraditionalPlaceName(text: string): string {
     .join('');
 }
 
+export interface LocalOsmPlace {
+  name: string;
+  lat: number;
+  lon: number;
+  kind: 'facility' | 'landmark' | 'neighborhood' | 'transit';
+}
+
+function classifyOsmPlaceKind(tags: Record<string, string>): LocalOsmPlace['kind'] {
+  if (tags.highway === 'bus_stop' || tags.amenity === 'bus_station' || tags.amenity === 'ferry_terminal' || tags.railway === 'tram_stop') {
+    return 'transit';
+  }
+  if (
+    tags.amenity === 'place_of_worship' ||
+    tags.historic ||
+    tags.tourism === 'attraction' ||
+    tags.tourism === 'viewpoint' ||
+    tags.aeroway === 'terminal' ||
+    tags.place === 'square' ||
+    tags.man_made === 'bridge' ||
+    tags.man_made === 'pier' ||
+    Boolean(tags.bridge)
+  ) {
+    return 'landmark';
+  }
+  if (
+    tags.amenity === 'hospital' ||
+    tags.amenity === 'clinic' ||
+    tags.amenity === 'doctors' ||
+    tags.amenity === 'pharmacy' ||
+    tags.amenity === 'university' ||
+    tags.amenity === 'college' ||
+    tags.amenity === 'school' ||
+    tags.amenity === 'kindergarten' ||
+    tags.amenity === 'library' ||
+    tags.amenity === 'museum' ||
+    tags.amenity === 'theatre' ||
+    tags.amenity === 'arts_centre' ||
+    tags.amenity === 'marketplace' ||
+    tags.amenity === 'townhall' ||
+    tags.amenity === 'community_centre' ||
+    tags.amenity === 'social_facility' ||
+    tags.amenity === 'post_office' ||
+    tags.amenity === 'police' ||
+    tags.leisure === 'park' ||
+    tags.leisure === 'garden' ||
+    tags.leisure === 'playground' ||
+    tags.leisure === 'pitch' ||
+    tags.leisure === 'stadium' ||
+    tags.leisure === 'sports_centre' ||
+    tags.shop === 'mall' ||
+    tags.shop === 'department_store' ||
+    tags.shop === 'supermarket' ||
+    tags.railway === 'station' ||
+    tags.railway === 'halt' ||
+    tags.tourism === 'museum' ||
+    tags.building === 'hospital' ||
+    tags.building === 'university' ||
+    tags.building === 'school' ||
+    tags.building === 'stadium' ||
+    tags.building === 'train_station'
+  ) {
+    return 'facility';
+  }
+  return 'neighborhood';
+}
+
+const localOsmPlacesByGeoCell = new Map<string, LocalOsmPlace[]>();
+const localOsmPlaceDedupe = new Set<string>();
+
+function osmCellKey(lat: number, lon: number): string {
+  return `${Math.round(lat / 0.02)}_${Math.round(lon / 0.02)}`;
+}
+
+export function registerLocalOsmPlace(
+  name: string,
+  lat: number,
+  lon: number,
+  kind: LocalOsmPlace['kind']
+): void {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length < 2) return;
+  const dedupeKey = `${trimmed}_${lat.toFixed(4)}_${lon.toFixed(4)}`;
+  if (localOsmPlaceDedupe.has(dedupeKey)) return;
+  localOsmPlaceDedupe.add(dedupeKey);
+  const ck = osmCellKey(lat, lon);
+  let arr = localOsmPlacesByGeoCell.get(ck);
+  if (!arr) {
+    arr = [];
+    localOsmPlacesByGeoCell.set(ck, arr);
+  }
+  arr.push({ name: trimmed, lat, lon, kind });
+}
+
+export function getNearbyLocalOsmPlaces(
+  map: CityMap,
+  wx: number,
+  wy: number,
+  maxDistPx: number
+): Array<{ name: string; dist: number; kind: LocalOsmPlace['kind'] }> {
+  if (!map.geoBounds || localOsmPlacesByGeoCell.size === 0) return [];
+  const centerLL = worldToLatLon(wx, wy, map.geoBounds, map.width, map.height);
+  const baseLatIdx = Math.round(centerLL.lat / 0.02);
+  const baseLonIdx = Math.round(centerLL.lon / 0.02);
+  const bestByName = new Map<string, { name: string; dist: number; kind: LocalOsmPlace['kind'] }>();
+
+  for (let dLat = -1; dLat <= 1; dLat++) {
+    for (let dLon = -1; dLon <= 1; dLon++) {
+      const bucket = localOsmPlacesByGeoCell.get(`${baseLatIdx + dLat}_${baseLonIdx + dLon}`);
+      if (!bucket) continue;
+      for (const p of bucket) {
+        const pt = latLonToWorld(p.lat, p.lon, map.geoBounds, map.width, map.height);
+        const dist = Math.hypot(wx - pt.x, wy - pt.y);
+        if (dist <= maxDistPx) {
+          const prev = bestByName.get(p.name);
+          if (!prev || dist < prev.dist) {
+            bestByName.set(p.name, { name: p.name, dist, kind: p.kind });
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(bestByName.values()).sort((a, b) => a.dist - b.dist);
+}
+
 export interface ReverseGeocodePlace {
   road?: string;
   neighborhood?: string;
   subdistrict?: string;
   landmark?: string;
+  buildingName?: string;
+  bridge?: string;
+  waterway?: string;
 }
 
 const reverseGeocodeCache = new Map<string, ReverseGeocodePlace | null>();
 const reverseGeocodeCellCache = new Map<string, ReverseGeocodePlace | null>();
 const reverseGeocodeInFlight = new Map<string, Promise<ReverseGeocodePlace | null>>();
 
+function tightGeoCellKey(lat: number, lon: number): string {
+  const qLat = Math.round(lat / 0.0003) * 0.0003;
+  const qLon = Math.round(lon / 0.0003) * 0.0003;
+  return `${qLat.toFixed(4)}_${qLon.toFixed(4)}`;
+}
+
 export function getCachedReverseGeocodePlace(lat: number, lon: number): ReverseGeocodePlace | null {
   const exactKey = `${lat.toFixed(4)}_${lon.toFixed(4)}`;
   if (reverseGeocodeCache.has(exactKey)) {
     return reverseGeocodeCache.get(exactKey) ?? null;
   }
-  const cellKey = `${lat.toFixed(3)}_${lon.toFixed(3)}`;
+  const cellKey = tightGeoCellKey(lat, lon);
   if (reverseGeocodeCellCache.has(cellKey)) {
     return reverseGeocodeCellCache.get(cellKey) ?? null;
   }
@@ -935,7 +1122,7 @@ export function getCachedReverseGeocodePlace(lat: number, lon: number): ReverseG
 async function queryNominatimReverse(lat: number, lon: number): Promise<ReverseGeocodePlace | null> {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3200);
+    const timer = setTimeout(() => controller.abort(), 4500);
     const res = await fetch(
       `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lon.toFixed(6)}&zoom=18&addressdetails=1&accept-language=zh-TW`,
       {
@@ -954,35 +1141,107 @@ async function queryNominatimReverse(lat: number, lon: number): Promise<ReverseG
     };
 
     const addr = data.address ?? {};
-    const road = addr.road || addr.pedestrian || addr.footway;
+    const road =
+      addr.road ||
+      addr.pedestrian ||
+      addr.footway ||
+      addr.street ||
+      (data.category === 'highway' && data.type !== 'bus_stop' && data.name ? data.name : undefined);
     const neighborhood =
-      addr.quarter || addr.neighbourhood || addr.residential || addr.village || addr.hamlet;
-    const subdistrict = addr.town || addr.suburb || addr.city_district;
+      addr.quarter ||
+      addr.neighbourhood ||
+      addr.residential ||
+      addr.village ||
+      addr.hamlet ||
+      addr.city_block ||
+      addr.suburb;
+    const subdistrict = addr.town || addr.suburb || addr.city_district || addr.county;
+
+    const bridge =
+      data.name &&
+      ((data.category === 'man_made' && (data.type === 'bridge' || data.type === 'pier')) ||
+        /(?:橋|大橋|立交橋|陸橋|碼頭)$/.test(data.name))
+        ? data.name
+        : undefined;
+
+    const waterway =
+      data.name &&
+      (data.category === 'waterway' ||
+        (data.category === 'natural' && data.type === 'water'))
+        ? data.name
+        : undefined;
 
     let landmark: string | undefined;
     const isMajorPoiCategory =
-      data.category === 'tourism' ||
-      data.category === 'leisure' ||
+      (data.category === 'tourism' &&
+        (data.type === 'museum' ||
+          data.type === 'attraction' ||
+          data.type === 'gallery' ||
+          data.type === 'theme_park' ||
+          data.type === 'zoo' ||
+          data.type === 'viewpoint')) ||
+      (data.category === 'leisure' &&
+        (data.type === 'park' ||
+          data.type === 'garden' ||
+          data.type === 'playground' ||
+          data.type === 'pitch' ||
+          data.type === 'stadium' ||
+          data.type === 'sports_centre')) ||
       data.category === 'historic' ||
       data.category === 'railway' ||
       data.category === 'aeroway' ||
+      (data.category === 'place' && data.type === 'square') ||
+      (data.category === 'shop' &&
+        (data.type === 'mall' || data.type === 'department_store' || data.type === 'supermarket')) ||
       (data.category === 'amenity' &&
         (data.type === 'university' ||
           data.type === 'college' ||
+          data.type === 'school' ||
+          data.type === 'kindergarten' ||
           data.type === 'hospital' ||
+          data.type === 'clinic' ||
+          data.type === 'doctors' ||
+          data.type === 'pharmacy' ||
           data.type === 'library' ||
+          data.type === 'museum' ||
           data.type === 'theatre' ||
-          data.type === 'marketplace'));
+          data.type === 'arts_centre' ||
+          data.type === 'marketplace' ||
+          data.type === 'townhall' ||
+          data.type === 'community_centre' ||
+          data.type === 'post_office' ||
+          data.type === 'police' ||
+          data.type === 'place_of_worship' ||
+          data.type === 'bus_station' ||
+          data.type === 'ferry_terminal'));
 
-    if (data.name && isMajorPoiCategory && data.name !== road) {
+    if (data.name && isMajorPoiCategory && data.name !== road && data.name !== bridge) {
       landmark = data.name;
     }
+
+    const buildingName =
+      data.name &&
+      !landmark &&
+      !bridge &&
+      !waterway &&
+      data.name !== road &&
+      (data.category === 'building' ||
+        data.category === 'office' ||
+        data.category === 'shop' ||
+        data.category === 'barrier' ||
+        data.category === 'entrance' ||
+        (data.category === 'highway' && data.type === 'bus_stop'))
+        ? data.name
+        : undefined;
 
     return {
       road: road ? toTraditionalPlaceName(road) : undefined,
       neighborhood: neighborhood ? toTraditionalPlaceName(neighborhood) : undefined,
       subdistrict: subdistrict ? toTraditionalPlaceName(subdistrict) : undefined,
       landmark: landmark ? toTraditionalPlaceName(landmark) : undefined,
+      buildingName: buildingName ? toTraditionalPlaceName(buildingName) : undefined,
+      bridge: bridge ? toTraditionalPlaceName(bridge) : undefined,
+      waterway: waterway ? toTraditionalPlaceName(waterway) : undefined,
     };
   } catch {
     return null;
@@ -1017,25 +1276,66 @@ async function queryPhotonReverse(lat: number, lon: number): Promise<ReverseGeoc
       }>;
     };
 
-    const props = json.features?.[0]?.properties;
-    if (!props) return null;
+    const features = json.features ?? [];
+    if (features.length === 0) return null;
 
-    const road = props.street || (props.osm_key === 'highway' ? props.name : undefined);
-    const neighborhood = props.locality || props.district;
-    const subdistrict = props.suburb;
-    const isPoi =
-      props.osm_key === 'tourism' ||
-      props.osm_key === 'leisure' ||
-      props.osm_key === 'railway' ||
-      props.osm_key === 'aeroway' ||
-      props.osm_key === 'amenity';
-    const landmark = isPoi && props.name && props.name !== road ? props.name : undefined;
+    let road: string | undefined;
+    let neighborhood: string | undefined;
+    let subdistrict: string | undefined;
+    let landmark: string | undefined;
+    let buildingName: string | undefined;
+    let bridge: string | undefined;
+    let waterway: string | undefined;
+
+    for (const feat of features) {
+      const props = feat.properties;
+      if (!props) continue;
+      if (!road) {
+        road = props.street || (props.osm_key === 'highway' && props.osm_value !== 'bus_stop' ? props.name : undefined);
+      }
+      if (!neighborhood) {
+        neighborhood = props.locality || props.district;
+      }
+      if (!subdistrict) {
+        subdistrict = props.suburb;
+      }
+      if (!bridge && props.name && ((props.osm_key === 'man_made' && (props.osm_value === 'bridge' || props.osm_value === 'pier')) || /(?:橋|大橋|碼頭)$/.test(props.name))) {
+        bridge = props.name;
+      }
+      if (!waterway && props.name && (props.osm_key === 'waterway' || (props.osm_key === 'natural' && props.osm_value === 'water'))) {
+        waterway = props.name;
+      }
+      const isPoi =
+        props.osm_key === 'tourism' ||
+        props.osm_key === 'leisure' ||
+        props.osm_key === 'historic' ||
+        props.osm_key === 'railway' ||
+        props.osm_key === 'aeroway' ||
+        props.osm_key === 'amenity' ||
+        props.osm_key === 'shop';
+      if (!landmark && isPoi && props.name && props.name !== road && props.name !== bridge) {
+        landmark = props.name;
+      } else if (
+        !buildingName &&
+        props.name &&
+        props.name !== road &&
+        props.name !== bridge &&
+        (props.osm_key === 'building' ||
+          props.osm_key === 'office' ||
+          (props.osm_key === 'highway' && props.osm_value === 'bus_stop'))
+      ) {
+        buildingName = props.name;
+      }
+    }
 
     return {
       road: road ? toTraditionalPlaceName(road) : undefined,
       neighborhood: neighborhood ? toTraditionalPlaceName(neighborhood) : undefined,
       subdistrict: subdistrict ? toTraditionalPlaceName(subdistrict) : undefined,
       landmark: landmark ? toTraditionalPlaceName(landmark) : undefined,
+      buildingName: buildingName ? toTraditionalPlaceName(buildingName) : undefined,
+      bridge: bridge ? toTraditionalPlaceName(bridge) : undefined,
+      waterway: waterway ? toTraditionalPlaceName(waterway) : undefined,
     };
   } catch {
     return null;
@@ -1047,7 +1347,7 @@ export async function reverseGeocodeStationPlace(
   lon: number
 ): Promise<ReverseGeocodePlace | null> {
   const exactKey = `${lat.toFixed(4)}_${lon.toFixed(4)}`;
-  const cellKey = `${lat.toFixed(3)}_${lon.toFixed(3)}`;
+  const cellKey = tightGeoCellKey(lat, lon);
   if (reverseGeocodeCache.has(exactKey)) {
     return reverseGeocodeCache.get(exactKey) ?? null;
   }
@@ -1058,7 +1358,7 @@ export async function reverseGeocodeStationPlace(
     const nom = await queryNominatimReverse(lat, lon);
     let merged: ReverseGeocodePlace | null = nom ? { ...nom } : null;
 
-    if (!merged || (!merged.road && !merged.neighborhood && !merged.landmark)) {
+    if (!merged || (!merged.road && !merged.neighborhood && !merged.landmark && !merged.buildingName && !merged.bridge)) {
       const photon = await queryPhotonReverse(lat, lon);
       if (photon) {
         merged = {
@@ -1066,11 +1366,23 @@ export async function reverseGeocodeStationPlace(
           neighborhood: merged?.neighborhood || photon.neighborhood,
           subdistrict: merged?.subdistrict || photon.subdistrict,
           landmark: merged?.landmark || photon.landmark,
+          buildingName: merged?.buildingName || photon.buildingName,
+          bridge: merged?.bridge || photon.bridge,
+          waterway: merged?.waterway || photon.waterway,
         };
       }
     }
 
-    if (merged && !merged.road && !merged.neighborhood && !merged.subdistrict && !merged.landmark) {
+    if (
+      merged &&
+      !merged.road &&
+      !merged.neighborhood &&
+      !merged.subdistrict &&
+      !merged.landmark &&
+      !merged.buildingName &&
+      !merged.bridge &&
+      !merged.waterway
+    ) {
       merged = null;
     }
 
@@ -1098,12 +1410,279 @@ export function prefetchReverseGeocodePlace(
   });
 }
 
+export interface SpatialRoadSeg {
+  name: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  tier: 'highway' | 'arterial' | 'secondary' | 'local';
+  isBridge?: boolean;
+}
+
+export interface SpatialPlaceItem {
+  name: string;
+  x: number;
+  y: number;
+  distM: number;
+  category: 'building' | 'facility' | 'landmark' | 'bridge' | 'waterway' | 'neighborhood' | 'transit';
+}
+
+export interface SpatialContext500m {
+  lat: number;
+  lon: number;
+  roads: SpatialRoadSeg[];
+  places: SpatialPlaceItem[];
+}
+
+const spatialContext500Cache = new Map<string, SpatialContext500m | null>();
+const spatialContext500InFlight = new Map<string, Promise<SpatialContext500m | null>>();
+
+function spatial500CellKey(lat: number, lon: number): string {
+  // ~75m micro-grid cell so shifting a short block along any street yields distinct local context
+  const qLat = Math.round(lat / 0.0007) * 0.0007;
+  const qLon = Math.round(lon / 0.0007) * 0.0007;
+  return `${qLat.toFixed(4)}_${qLon.toFixed(4)}`;
+}
+
+export function getCachedSpatialContext500m(lat: number, lon: number): SpatialContext500m | null {
+  const exact = spatialContext500Cache.get(spatial500CellKey(lat, lon));
+  if (exact) return exact;
+
+  // Tight 120m neighbor reuse while preserving high spatial variation density
+  const baseLat = Math.round(lat / 0.0007);
+  const baseLon = Math.round(lon / 0.0007);
+  for (let dLat = -1; dLat <= 1; dLat++) {
+    for (let dLon = -1; dLon <= 1; dLon++) {
+      if (dLat === 0 && dLon === 0) continue;
+      const k = `${((baseLat + dLat) * 0.0007).toFixed(4)}_${((baseLon + dLon) * 0.0007).toFixed(4)}`;
+      const entry = spatialContext500Cache.get(k);
+      if (entry && haversineKm(lat, lon, entry.lat, entry.lon) <= 0.12) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * High-resolution 0-150m / 150-350m / 350-600m Overpass micro-spatial query.
+ * Fetches close buildings, gates/entrances, bus stops, alleys, clinics, schools, parks,
+ * markets, temples, bridges/culverts, waterways, and cross streets around the exact click point.
+ */
+export async function fetchSpatialContext500m(
+  lat: number,
+  lon: number,
+  bounds: GeoBounds,
+  mapWidth: number,
+  mapHeight: number
+): Promise<SpatialContext500m | null> {
+  const key = spatial500CellKey(lat, lon);
+  if (spatialContext500Cache.has(key)) {
+    return spatialContext500Cache.get(key) ?? null;
+  }
+  const inflight = spatialContext500InFlight.get(key);
+  if (inflight) return inflight;
+
+  const qLat = Math.round(lat / 0.0007) * 0.0007;
+  const qLon = Math.round(lon / 0.0007) * 0.0007;
+  const query = `
+[out:json][timeout:6];
+(
+  way(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["highway"]["name"];
+  nwr(around:240,${qLat.toFixed(5)},${qLon.toFixed(5)})["building"]["name"];
+  node(around:240,${qLat.toFixed(5)},${qLon.toFixed(5)})["barrier"="gate"]["name"];
+  node(around:240,${qLat.toFixed(5)},${qLon.toFixed(5)})["entrance"]["name"];
+  node(around:320,${qLat.toFixed(5)},${qLon.toFixed(5)})["highway"="bus_stop"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["amenity"~"hospital|clinic|doctors|pharmacy|university|college|school|kindergarten|library|museum|theatre|arts_centre|marketplace|townhall|community_centre|social_facility|post_office|police|place_of_worship|bus_station|ferry_terminal"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["leisure"~"park|garden|playground|pitch|stadium|sports_centre"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["tourism"~"museum|attraction|gallery|theme_park|zoo|viewpoint"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["historic"]["name"];
+  nwr(around:450,${qLat.toFixed(5)},${qLon.toFixed(5)})["shop"~"mall|department_store|supermarket"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["man_made"~"bridge|pier"]["name"];
+  way(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["bridge"]["name"];
+  way(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["tunnel"="culvert"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["railway"~"station|halt|tram_stop"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["aeroway"="terminal"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["waterway"~"river|canal|stream|ditch|drain"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["natural"="water"]["name"];
+  nwr(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["place"~"neighbourhood|quarter|suburb|village|hamlet|town|square|locality|city_block"]["name"];
+  way(around:600,${qLat.toFixed(5)},${qLon.toFixed(5)})["landuse"~"residential|commercial|retail"]["name"];
+);
+out body center 1100;
+>;
+out skel qt;
+`.trim();
+
+  const task = (async (): Promise<SpatialContext500m | null> => {
+    const endpoints = [
+      'https://overpass-api.de/api/interpreter',
+      'https://lz4.overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+    ];
+    for (const url of endpoints) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5500);
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (!res.ok) continue;
+
+        const json = (await res.json()) as {
+          elements: Array<{
+            type: 'node' | 'way' | 'relation';
+            id: number;
+            lat?: number;
+            lon?: number;
+            center?: { lat: number; lon: number };
+            nodes?: number[];
+            tags?: Record<string, string>;
+          }>;
+        };
+
+        const nodeMap = new Map<number, { x: number; y: number }>();
+        for (const el of json.elements) {
+          if (el.type === 'node' && el.lat !== undefined && el.lon !== undefined) {
+            nodeMap.set(el.id, latLonToWorld(el.lat, el.lon, bounds, mapWidth, mapHeight));
+          }
+        }
+
+        const roads: SpatialRoadSeg[] = [];
+        const places: SpatialPlaceItem[] = [];
+        const seenPlace = new Set<string>();
+
+        for (const el of json.elements) {
+          const tags = el.tags;
+          if (!tags) continue;
+          const elLat = el.lat ?? el.center?.lat;
+          const elLon = el.lon ?? el.center?.lon;
+
+          if (tags.highway && tags.highway !== 'bus_stop' && tags.name && el.type === 'way' && el.nodes && el.nodes.length >= 2) {
+            const rawName = tags['name:zh-Hant'] || tags['name:zh-TW'] || tags['name:zh'] || tags.name;
+            const rName = rawName ? toTraditionalPlaceName(rawName) : '';
+            const bridgeTag = tags['bridge:name'] || (tags.bridge ? rName : '');
+            const isPrimary = tags.highway === 'motorway' || tags.highway === 'trunk' || tags.highway === 'primary';
+            const tier: SpatialRoadSeg['tier'] =
+              tags.highway === 'motorway' || tags.highway === 'trunk'
+                ? 'highway'
+                : isPrimary
+                ? 'arterial'
+                : tags.highway === 'secondary'
+                ? 'secondary'
+                : 'local';
+
+            for (let i = 0; i < el.nodes.length - 1; i++) {
+              const p1 = nodeMap.get(el.nodes[i]);
+              const p2 = nodeMap.get(el.nodes[i + 1]);
+              if (!p1 || !p2) continue;
+              roads.push({
+                name: rName,
+                x1: p1.x,
+                y1: p1.y,
+                x2: p2.x,
+                y2: p2.y,
+                tier,
+                isBridge: Boolean(tags.bridge),
+              });
+            }
+
+            if (bridgeTag && elLat !== undefined && elLon !== undefined) {
+              const bName = toTraditionalPlaceName(bridgeTag);
+              if (/(?:橋|大橋|立交橋|陸橋|渡|涵洞)$/.test(bName) && !seenPlace.has(`bridge_${bName}`)) {
+                seenPlace.add(`bridge_${bName}`);
+                const pt = latLonToWorld(elLat, elLon, bounds, mapWidth, mapHeight);
+                places.push({
+                  name: bName,
+                  x: pt.x,
+                  y: pt.y,
+                  distM: haversineKm(lat, lon, elLat, elLon) * 1000,
+                  category: 'bridge',
+                });
+              }
+            }
+            continue;
+          }
+
+          if (elLat !== undefined && elLon !== undefined && tags.name) {
+            const rawName = tags['name:zh-Hant'] || tags['name:zh-TW'] || tags['name:zh'] || tags.name;
+            const tName = rawName ? toTraditionalPlaceName(rawName).trim() : '';
+            if (!tName || tName.length < 2 || tName.length > 18) continue;
+
+            let category: SpatialPlaceItem['category'] = 'neighborhood';
+            if (tags.highway === 'bus_stop' || tags.amenity === 'bus_station' || tags.railway === 'tram_stop') {
+              category = 'transit';
+              registerLocalOsmPlace(tName, elLat, elLon, 'transit');
+            } else if (tags.man_made === 'bridge' || tags.man_made === 'pier' || tags.bridge || tags.tunnel === 'culvert' || /(?:橋|大橋|碼頭|渡口)$/.test(tName)) {
+              category = 'bridge';
+            } else if (tags.waterway || tags.natural === 'water') {
+              category = 'waterway';
+            } else if (tags.barrier === 'gate' || tags.entrance || (tags.building && !tags.amenity && !tags.leisure && !tags.tourism && !tags.historic)) {
+              category = 'building';
+              registerLocalOsmPlace(tName, elLat, elLon, 'facility');
+            } else {
+              const kind = classifyOsmPlaceKind(tags);
+              category = kind;
+              registerLocalOsmPlace(tName, elLat, elLon, kind);
+            }
+
+            const dedupe = `${category}_${tName}`;
+            if (!seenPlace.has(dedupe)) {
+              seenPlace.add(dedupe);
+              const pt = latLonToWorld(elLat, elLon, bounds, mapWidth, mapHeight);
+              places.push({
+                name: tName,
+                x: pt.x,
+                y: pt.y,
+                distM: haversineKm(lat, lon, elLat, elLon) * 1000,
+                category,
+              });
+            }
+          }
+        }
+
+        places.sort((a, b) => a.distM - b.distM);
+        const ctx: SpatialContext500m = { lat: qLat, lon: qLon, roads, places };
+        spatialContext500Cache.set(key, ctx);
+        spatialContext500InFlight.delete(key);
+        return ctx;
+      } catch {
+        // try next mirror
+      }
+    }
+    spatialContext500InFlight.delete(key);
+    return null;
+  })();
+
+  spatialContext500InFlight.set(key, task);
+  return task;
+}
+
+export function prefetchSpatialContext500m(
+  lat: number,
+  lon: number,
+  bounds: GeoBounds,
+  mapWidth: number,
+  mapHeight: number
+): void {
+  const key = spatial500CellKey(lat, lon);
+  if (spatialContext500Cache.has(key) || spatialContext500InFlight.has(key)) return;
+  void fetchSpatialContext500m(lat, lon, bounds, mapWidth, mapHeight);
+}
+
 const localStreetsCache = new Map<string, RoadSegment[]>();
 const localStreetsInFlight = new Map<string, Promise<RoadSegment[]>>();
 
 /**
- * Loads dense local OSM roads for a quantized 0.06° (~6.6km) tile anywhere in Shanghai/Jiangsu/Zhejiang
- * so dense urban and county streets are immediately available for station auto-naming.
+ * Loads dense local OSM roads & local POIs/neighborhoods/bus-stops for a quantized 0.06° (~6.6km)
+ * tile anywhere in China so every region has dense (~100m) meaningful station names like Shanghai.
  */
 export async function fetchLocalOverpassStreets(
   lat: number,
@@ -1126,9 +1705,19 @@ export async function fetchLocalOverpassStreets(
 [out:json][timeout:10];
 (
   way["highway"~"motorway|trunk|primary|secondary|tertiary"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
-  way["highway"="residential"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  way["highway"~"residential|unclassified"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["place"~"neighbourhood|quarter|suburb|town|village|hamlet"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["amenity"~"university|college|hospital|library|theatre|arts_centre|townhall|place_of_worship|bus_station"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["tourism"~"museum|attraction|gallery|theme_park|zoo"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["historic"~"monument|memorial|palace|temple|city_gate|ruins"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["railway"~"station|halt"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["leisure"~"park|stadium|sports_centre"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["shop"~"mall|department_store"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  nwr["building"~"public|civic|stadium|train_station|hospital|university"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  way["landuse"="residential"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
+  node["highway"="bus_stop"]["name"](${qLat - dLat},${qLon - dLon},${qLat + dLat},${qLon + dLon});
 );
-out body 2600;
+out body center 3200;
 >;
 out skel qt;
 `.trim();
@@ -1137,6 +1726,7 @@ out skel qt;
     const endpoints = [
       'https://overpass-api.de/api/interpreter',
       'https://lz4.overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
     ];
     for (const url of endpoints) {
       try {
@@ -1156,10 +1746,11 @@ out skel qt;
 
         const json = (await res.json()) as {
           elements: Array<{
-            type: 'node' | 'way';
+            type: 'node' | 'way' | 'relation';
             id: number;
             lat?: number;
             lon?: number;
+            center?: { lat: number; lon: number };
             nodes?: number[];
             tags?: Record<string, string>;
           }>;
@@ -1174,6 +1765,30 @@ out skel qt;
 
         const roads: RoadSegment[] = [];
         for (const el of json.elements) {
+          const elLat = el.lat ?? el.center?.lat;
+          const elLon = el.lon ?? el.center?.lon;
+          if (elLat !== undefined && elLon !== undefined && el.tags?.name && !el.tags.highway) {
+            const rawPlace =
+              el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
+            const tName = rawPlace ? toTraditionalPlaceName(rawPlace) : '';
+            if (tName && tName.length >= 2 && tName.length <= 18) {
+              registerLocalOsmPlace(tName, elLat, elLon, classifyOsmPlaceKind(el.tags));
+            }
+          } else if (
+            el.type === 'node' &&
+            elLat !== undefined &&
+            elLon !== undefined &&
+            el.tags?.highway === 'bus_stop' &&
+            el.tags?.name
+          ) {
+            const rawBus =
+              el.tags['name:zh-Hant'] || el.tags['name:zh-TW'] || el.tags['name:zh'] || el.tags.name;
+            const bName = rawBus ? toTraditionalPlaceName(rawBus) : '';
+            if (bName && bName.length >= 2 && bName.length <= 16) {
+              registerLocalOsmPlace(bName, elLat, elLon, 'transit');
+            }
+          }
+
           if (el.type !== 'way' || !el.nodes || el.nodes.length < 2 || !el.tags?.highway) continue;
           const rawName =
             el.tags['name:zh-Hant'] ||

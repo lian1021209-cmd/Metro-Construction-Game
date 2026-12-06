@@ -34,7 +34,7 @@ import {
   TrackSegment,
   TransitLine,
 } from './types/game';
-import { applySpawnToMap, generateCityMap, resolveNominatimStationName, suggestStationName } from './engine/noise';
+import { applySpawnToMap, generateCityMap, generateEngineeringCode, resolveNominatimStationName, suggestStationName } from './engine/noise';
 import { recomputeMapCoverage, TransitRouter } from './engine/pathfinding';
 import {
   analyzeTrackCrossing,
@@ -60,6 +60,9 @@ import { soundEngine } from './engine/audio';
 import {
   fetchLocalOverpassStreets,
   fetchOverpassCityGeometry,
+  fetchSpatialContext500m,
+  getCachedReverseGeocodePlace,
+  getCachedSpatialContext500m,
   latLonToWorld,
   OpenMapStyleId,
   reverseGeocodeStationPlace,
@@ -409,6 +412,34 @@ export default function App() {
     congestionOverlay: true,
     depthFilter: 'ALL',
   });
+
+  useEffect(() => {
+    if (!selectedStationId) return;
+    const sim = simDataRef.current;
+    if (!sim.map.geoBounds) return;
+    const st = sim.stations.find((s) => s.id === selectedStationId);
+    if (!st) return;
+    const bounds = sim.map.geoBounds;
+    const targetMap = sim.map;
+    const ll = worldToLatLon(st.x, st.y, bounds, targetMap.width, targetMap.height);
+    const needSpatial = !getCachedSpatialContext500m(ll.lat, ll.lon);
+    const needReverse = !getCachedReverseGeocodePlace(ll.lat, ll.lon);
+    if (!needSpatial && !needReverse) return;
+
+    let cancelled = false;
+    void Promise.all([
+      needSpatial
+        ? fetchSpatialContext500m(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height)
+        : Promise.resolve(null),
+      needReverse ? reverseGeocodeStationPlace(ll.lat, ll.lon) : Promise.resolve(null),
+    ]).then(() => {
+      if (cancelled || simDataRef.current.map !== targetMap) return;
+      setMapVersion((v) => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedStationId]);
 
   const computeStatsObj = useCallback(
     (sim: {
@@ -905,7 +936,10 @@ export default function App() {
     timeRef.current.money -= actualCost;
     setMonthlyCapexWan((c) => c + draftSummary.costWan);
 
-    for (const s of sim.stations) s.isDraft = false;
+    for (const s of sim.stations) {
+      s.isDraft = false;
+      s.namingPhase = 'operating';
+    }
     for (const seg of sim.segments) seg.isDraft = false;
     for (const l of sim.lines) l.isDraft = false;
 
@@ -914,7 +948,7 @@ export default function App() {
     routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
     soundEngine.playTrackConnected();
     syncUiSnapshots();
-    showToast(`已正式竣工 ${draftSummary.count} 項工程`);
+    showToast(`已正式竣工並完成 ${draftSummary.count} 項工程定名通車`);
   }, [difficulty, draftSummary, lang, showToast, syncUiSnapshots]);
 
   const handleAdvanceMonth = () => {
@@ -1075,6 +1109,7 @@ export default function App() {
       const targetX = wx;
       const targetY = wy;
       const initialName = suggestStationName(sim.map, targetX, targetY, sim.stations);
+      const engCode = generateEngineeringCode(sim.stations);
       const newStation: Station = {
         id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         name: initialName,
@@ -1094,6 +1129,9 @@ export default function App() {
         alightedTotal: 0,
         congestionLoad: 0,
         isDraft: draftMode,
+        engineeringCode: engCode,
+        provisionalName: initialName,
+        namingPhase: draftMode ? 'planning' : 'operating',
       };
 
       if (!draftMode) {
@@ -1106,39 +1144,57 @@ export default function App() {
       soundEngine.playStationPlaced();
       setSelectedStationId(newStation.id);
       syncUiSnapshots();
-      showToast(`${draftMode ? '[草案] ' : ''}已放置「${newStation.name}」`);
+      showToast(
+        draftMode
+          ? `[規劃 ${engCode}] 暫定站名「${newStation.name}」`
+          : `已建成通車「${newStation.name}」`
+      );
 
       if (sim.map.geoBounds) {
         const bounds = sim.map.geoBounds;
         const targetMap = sim.map;
         const ll = worldToLatLon(newStation.x, newStation.y, bounds, sim.map.width, sim.map.height);
-        fetchLocalOverpassStreets(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then(
-          (extraRoads) => {
-            if (!extraRoads || extraRoads.length === 0 || simDataRef.current.map !== targetMap) return;
-            const existingIds = new Set(targetMap.roads.map((r) => r.id));
-            const newOnes = extraRoads.filter((r) => !existingIds.has(r.id));
-            if (newOnes.length > 0) {
-              targetMap.roads = [...targetMap.roads, ...newOnes];
-              setMapVersion((v) => v + 1);
+
+        const refreshStationSpatialName = () => {
+          if (simDataRef.current.map !== targetMap) return;
+          const live = simDataRef.current.stations.find((s) => s.id === newStation.id);
+          if (!live) return;
+          const otherStations = simDataRef.current.stations.filter((s) => s.id !== live.id);
+          if (!live.customNamed) {
+            const place = getCachedReverseGeocodePlace(ll.lat, ll.lon);
+            const upgraded = place
+              ? resolveNominatimStationName(place, targetMap, live.x, live.y, otherStations)
+              : suggestStationName(targetMap, live.x, live.y, otherStations);
+            if (upgraded && upgraded !== live.name) {
+              live.name = upgraded;
+              live.provisionalName = upgraded;
+              syncUiSnapshots();
+              showToast(`已依周邊 500 公尺實地路名／地標定名：「${upgraded}」`);
             }
           }
-        );
-        reverseGeocodeStationPlace(ll.lat, ll.lon).then((place) => {
-          if (!place) return;
-          const live = simDataRef.current.stations.find((s) => s.id === newStation.id);
-          if (!live || live.name !== initialName) return;
-          const refined = resolveNominatimStationName(
-            place,
-            simDataRef.current.map,
-            live.x,
-            live.y,
-            simDataRef.current.stations.filter((s) => s.id !== live.id)
-          );
-          if (refined && refined !== live.name) {
-            live.name = refined;
-            syncUiSnapshots();
-            showToast(`已依實地路名／地標更新站名：「${refined}」`);
+          setMapVersion((v) => v + 1);
+        };
+
+        fetchSpatialContext500m(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then((ctx) => {
+          if (ctx) refreshStationSpatialName();
+        });
+
+        fetchLocalOverpassStreets(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then(
+          (extraRoads) => {
+            if (simDataRef.current.map !== targetMap) return;
+            if (extraRoads && extraRoads.length > 0) {
+              const existingIds = new Set(targetMap.roads.map((r) => r.id));
+              const newOnes = extraRoads.filter((r) => !existingIds.has(r.id));
+              if (newOnes.length > 0) {
+                targetMap.roads = [...targetMap.roads, ...newOnes];
+              }
+            }
+            refreshStationSpatialName();
           }
+        );
+
+        reverseGeocodeStationPlace(ll.lat, ll.lon).then((place) => {
+          if (place) refreshStationSpatialName();
         });
       }
     },
@@ -1197,6 +1253,7 @@ export default function App() {
       const targetX = split.mx;
       const targetY = split.my;
       const initialName = suggestStationName(sim.map, targetX, targetY, sim.stations);
+      const engCode = generateEngineeringCode(sim.stations);
       const newStation: Station = {
         id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         name: initialName,
@@ -1216,39 +1273,56 @@ export default function App() {
         alightedTotal: 0,
         congestionLoad: 0,
         isDraft: draftMode,
+        engineeringCode: engCode,
+        provisionalName: initialName,
+        namingPhase: draftMode ? 'planning' : 'operating',
       };
 
       if (sim.map.geoBounds) {
         const bounds = sim.map.geoBounds;
         const targetMap = sim.map;
         const ll = worldToLatLon(newStation.x, newStation.y, bounds, sim.map.width, sim.map.height);
-        fetchLocalOverpassStreets(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then(
-          (extraRoads) => {
-            if (!extraRoads || extraRoads.length === 0 || simDataRef.current.map !== targetMap) return;
-            const existingIds = new Set(targetMap.roads.map((r) => r.id));
-            const newOnes = extraRoads.filter((r) => !existingIds.has(r.id));
-            if (newOnes.length > 0) {
-              targetMap.roads = [...targetMap.roads, ...newOnes];
-              setMapVersion((v) => v + 1);
+
+        const refreshStationSpatialName = () => {
+          if (simDataRef.current.map !== targetMap) return;
+          const live = simDataRef.current.stations.find((s) => s.id === newStation.id);
+          if (!live) return;
+          const otherStations = simDataRef.current.stations.filter((s) => s.id !== live.id);
+          if (!live.customNamed) {
+            const place = getCachedReverseGeocodePlace(ll.lat, ll.lon);
+            const upgraded = place
+              ? resolveNominatimStationName(place, targetMap, live.x, live.y, otherStations)
+              : suggestStationName(targetMap, live.x, live.y, otherStations);
+            if (upgraded && upgraded !== live.name) {
+              live.name = upgraded;
+              live.provisionalName = upgraded;
+              syncUiSnapshots();
+              showToast(`已依周邊 500 公尺實地路名／地標定名：「${upgraded}」`);
             }
           }
-        );
-        reverseGeocodeStationPlace(ll.lat, ll.lon).then((place) => {
-          if (!place) return;
-          const live = simDataRef.current.stations.find((s) => s.id === newStation.id);
-          if (!live || live.name !== initialName) return;
-          const refined = resolveNominatimStationName(
-            place,
-            simDataRef.current.map,
-            live.x,
-            live.y,
-            simDataRef.current.stations.filter((s) => s.id !== live.id)
-          );
-          if (refined && refined !== live.name) {
-            live.name = refined;
-            syncUiSnapshots();
-            showToast(`已依實地路名／地標更新站名：「${refined}」`);
+          setMapVersion((v) => v + 1);
+        };
+
+        fetchSpatialContext500m(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then((ctx) => {
+          if (ctx) refreshStationSpatialName();
+        });
+
+        fetchLocalOverpassStreets(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then(
+          (extraRoads) => {
+            if (simDataRef.current.map !== targetMap) return;
+            if (extraRoads && extraRoads.length > 0) {
+              const existingIds = new Set(targetMap.roads.map((r) => r.id));
+              const newOnes = extraRoads.filter((r) => !existingIds.has(r.id));
+              if (newOnes.length > 0) {
+                targetMap.roads = [...targetMap.roads, ...newOnes];
+              }
+            }
+            refreshStationSpatialName();
           }
+        );
+
+        reverseGeocodeStationPlace(ll.lat, ll.lon).then((place) => {
+          if (place) refreshStationSpatialName();
         });
       }
 
@@ -1557,6 +1631,19 @@ export default function App() {
     const sim = simDataRef.current;
     const st = sim.stations.find((s) => s.id === id);
     if (!st) return;
+    if (patch.name !== undefined) {
+      const nextTrimmed = patch.name.trim();
+      if (
+        !st.isDraft &&
+        st.namingPhase !== 'planning' &&
+        nextTrimmed.length >= 2 &&
+        nextTrimmed !== st.name.trim()
+      ) {
+        if (!st.previousName) st.previousName = st.name;
+        st.renamedYear = timeRef.current.year;
+      }
+      patch = { ...patch, customNamed: true };
+    }
     Object.assign(st, patch);
     routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
     syncUiSnapshots();
