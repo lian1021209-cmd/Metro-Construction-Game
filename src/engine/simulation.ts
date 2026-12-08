@@ -460,6 +460,89 @@ export function evalQuadraticBezier(
   return { x, y, angle };
 }
 
+export function evalCatmullRomPath(
+  pts: { x: number; y: number }[],
+  t: number
+): { x: number; y: number; angle: number } {
+  const n = pts.length;
+  if (n === 0) return { x: 0, y: 0, angle: 0 };
+  if (n === 1) return { x: pts[0].x, y: pts[0].y, angle: 0 };
+  if (n === 2) {
+    const clamped = Math.max(0, Math.min(1, t));
+    const dx = pts[1].x - pts[0].x;
+    const dy = pts[1].y - pts[0].y;
+    return {
+      x: pts[0].x + dx * clamped,
+      y: pts[0].y + dy * clamped,
+      angle: Math.atan2(dy, dx),
+    };
+  }
+  const clamped = Math.max(0, Math.min(1, t));
+  const numSpans = n - 1;
+  const u = clamped * numSpans;
+  const k = Math.min(numSpans - 1, Math.floor(u));
+  const s = u - k;
+  const s2 = s * s;
+  const s3 = s2 * s;
+
+  const p1 = pts[k];
+  const p2 = pts[k + 1];
+  const p0 = k > 0 ? pts[k - 1] : { x: 2 * pts[0].x - pts[1].x, y: 2 * pts[0].y - pts[1].y };
+  const p3 =
+    k + 2 < n ? pts[k + 2] : { x: 2 * pts[n - 1].x - pts[n - 2].x, y: 2 * pts[n - 1].y - pts[n - 2].y };
+
+  const x =
+    0.5 *
+    (2 * p1.x +
+      (-p0.x + p2.x) * s +
+      (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * s2 +
+      (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * s3);
+  const y =
+    0.5 *
+    (2 * p1.y +
+      (-p0.y + p2.y) * s +
+      (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * s2 +
+      (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * s3);
+
+  const dx =
+    0.5 *
+    ((-p0.x + p2.x) +
+      2 * (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * s +
+      3 * (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * s2);
+  const dy =
+    0.5 *
+    ((-p0.y + p2.y) +
+      2 * (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * s +
+      3 * (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * s2);
+
+  return { x, y, angle: Math.atan2(dy, dx) };
+}
+
+export function evalSegmentPath(
+  x0: number,
+  y0: number,
+  seg: TrackSegment | undefined,
+  x1: number,
+  y1: number,
+  t: number,
+  reverseNodes = false,
+  offsetX = 0,
+  offsetY = 0
+): { x: number; y: number; angle: number } {
+  if (seg?.nodes && seg.nodes.length > 0) {
+    const ordered = reverseNodes ? [...seg.nodes].reverse() : seg.nodes;
+    const pts = [
+      { x: x0 + offsetX, y: y0 + offsetY },
+      ...ordered.map((n) => ({ x: n.x + offsetX, y: n.y + offsetY })),
+      { x: x1 + offsetX, y: y1 + offsetY },
+    ];
+    return evalCatmullRomPath(pts, t);
+  }
+  const cx = (seg ? seg.controlX : (x0 + x1) / 2) + offsetX;
+  const cy = (seg ? seg.controlY : (y0 + y1) / 2) + offsetY;
+  return evalQuadraticBezier(x0 + offsetX, y0 + offsetY, cx, cy, x1 + offsetX, y1 + offsetY, t);
+}
+
 export function splitQuadraticBezier(
   x0: number,
   y0: number,
@@ -494,37 +577,37 @@ export function findNearestTrackSegment(
   const stationMap = new Map(stations.map((s) => [s.id, s]));
   let best: { segment: TrackSegment; t: number; point: { x: number; y: number }; dist: number } | null = null;
 
-  const STEPS = 48;
   for (const seg of segments) {
     const a = stationMap.get(seg.fromStationId);
     const b = stationMap.get(seg.toStationId);
     if (!a || !b) continue;
+    const steps = seg.nodes && seg.nodes.length > 0 ? Math.max(48, (seg.nodes.length + 1) * 18) : 48;
     let segBestT = -1;
     let segBestD = Infinity;
-    for (let i = 1; i < STEPS; i++) {
-      const t = i / STEPS;
-      const p = evalQuadraticBezier(a.x, a.y, seg.controlX, seg.controlY, b.x, b.y, t);
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const p = evalSegmentPath(a.x, a.y, seg, b.x, b.y, t);
       const d = Math.hypot(px - p.x, py - p.y);
       if (d < segBestD) {
         segBestD = d;
         segBestT = t;
       }
     }
-    if (segBestT > 0 && segBestD < maxDist * 1.35) {
-      let lo = Math.max(0.01, segBestT - 1 / STEPS);
-      let hi = Math.min(0.99, segBestT + 1 / STEPS);
+    if (segBestT > 0 && segBestD < maxDist * 1.45) {
+      let lo = Math.max(0.01, segBestT - 1 / steps);
+      let hi = Math.min(0.99, segBestT + 1 / steps);
       for (let iter = 0; iter < 8; iter++) {
         const m1 = lo + (hi - lo) / 3;
         const m2 = hi - (hi - lo) / 3;
-        const p1 = evalQuadraticBezier(a.x, a.y, seg.controlX, seg.controlY, b.x, b.y, m1);
-        const p2 = evalQuadraticBezier(a.x, a.y, seg.controlX, seg.controlY, b.x, b.y, m2);
+        const p1 = evalSegmentPath(a.x, a.y, seg, b.x, b.y, m1);
+        const p2 = evalSegmentPath(a.x, a.y, seg, b.x, b.y, m2);
         const d1 = Math.hypot(px - p1.x, py - p1.y);
         const d2 = Math.hypot(px - p2.x, py - p2.y);
         if (d1 < d2) hi = m2;
         else lo = m1;
       }
       const refinedT = (lo + hi) * 0.5;
-      const rp = evalQuadraticBezier(a.x, a.y, seg.controlX, seg.controlY, b.x, b.y, refinedT);
+      const rp = evalSegmentPath(a.x, a.y, seg, b.x, b.y, refinedT);
       const rd = Math.hypot(px - rp.x, py - rp.y);
       if (rd < maxDist && (!best || rd < best.dist)) {
         best = { segment: seg, t: refinedT, point: { x: rp.x, y: rp.y }, dist: rd };
@@ -540,14 +623,18 @@ export function estimateQuadraticLength(
   cx: number,
   cy: number,
   x1: number,
-  y1: number
+  y1: number,
+  nodes?: { x: number; y: number }[]
 ): number {
   let len = 0;
   let px = x0;
   let py = y0;
-  const steps = 24;
+  const steps = nodes && nodes.length > 0 ? Math.max(24, (nodes.length + 1) * 14) : 24;
+  const pts = nodes && nodes.length > 0 ? [{ x: x0, y: y0 }, ...nodes, { x: x1, y: y1 }] : null;
   for (let i = 1; i <= steps; i++) {
-    const p = evalQuadraticBezier(x0, y0, cx, cy, x1, y1, i / steps);
+    const p = pts
+      ? evalCatmullRomPath(pts, i / steps)
+      : evalQuadraticBezier(x0, y0, cx, cy, x1, y1, i / steps);
     len += Math.hypot(p.x - px, p.y - py);
     px = p.x;
     py = p.y;
@@ -562,16 +649,20 @@ export function estimateQuadraticLengthKm(
   cx: number,
   cy: number,
   x1: number,
-  y1: number
+  y1: number,
+  nodes?: { x: number; y: number }[]
 ): number {
   if (!map?.geoBounds) {
-    return pixelsToKm(estimateQuadraticLength(x0, y0, cx, cy, x1, y1), map);
+    return pixelsToKm(estimateQuadraticLength(x0, y0, cx, cy, x1, y1, nodes), map);
   }
   let km = 0;
   let prevLL = worldToLatLon(x0, y0, map.geoBounds, map.width, map.height);
-  const steps = 24;
+  const steps = nodes && nodes.length > 0 ? Math.max(24, (nodes.length + 1) * 14) : 24;
+  const pts = nodes && nodes.length > 0 ? [{ x: x0, y: y0 }, ...nodes, { x: x1, y: y1 }] : null;
   for (let i = 1; i <= steps; i++) {
-    const p = evalQuadraticBezier(x0, y0, cx, cy, x1, y1, i / steps);
+    const p = pts
+      ? evalCatmullRomPath(pts, i / steps)
+      : evalQuadraticBezier(x0, y0, cx, cy, x1, y1, i / steps);
     const curLL = worldToLatLon(p.x, p.y, map.geoBounds, map.width, map.height);
     km += haversineKm(prevLL.lat, prevLL.lon, curLL.lat, curLL.lon);
     prevLL = curLL;
@@ -580,7 +671,7 @@ export function estimateQuadraticLengthKm(
 }
 
 /**
- * Exact minimum radius of curvature (in meters) along a quadratic Bezier segment.
+ * Exact minimum radius of curvature (in meters) along a quadratic Bezier or multi-node spline segment.
  * Uses local latitude Web Mercator scale so curvature checks stay accurate (<0.1%) nationwide.
  */
 export function computeBezierMinRadiusMeters(
@@ -590,8 +681,34 @@ export function computeBezierMinRadiusMeters(
   cx: number,
   cy: number,
   x1: number,
-  y1: number
+  y1: number,
+  nodes?: { x: number; y: number }[]
 ): number {
+  if (nodes && nodes.length > 0) {
+    const pts = [{ x: x0, y: y0 }, ...nodes, { x: x1, y: y1 }];
+    const steps = Math.max(28, (nodes.length + 1) * 12);
+    const samples: { x: number; y: number }[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const p = evalCatmullRomPath(pts, i / steps);
+      samples.push({ x: p.x, y: p.y });
+    }
+    let minR = Infinity;
+    for (let i = 1; i < samples.length - 1; i++) {
+      const a = samples[i - 1];
+      const b = samples[i];
+      const c = samples[i + 1];
+      const ab = Math.hypot(b.x - a.x, b.y - a.y);
+      const bc = Math.hypot(c.x - b.x, c.y - b.y);
+      const ac = Math.hypot(c.x - a.x, c.y - a.y);
+      const area2 = Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+      if (area2 < 1e-6 || ab < 1e-4 || bc < 1e-4 || ac < 1e-4) continue;
+      const rPx = (ab * bc * ac) / area2;
+      const mPerPx = pixelsToKmAt(1, map, b.y) * 1000;
+      const rM = rPx * mPerPx;
+      if (rM < minR) minR = rM;
+    }
+    return minR;
+  }
   const midY = (y0 + 2 * cy + y1) * 0.25;
   const mPerPx = pixelsToKmAt(1, map, midY) * 1000;
   const v0x = cx - x0;
@@ -710,7 +827,7 @@ export function getLineCurveAnalysis(
     const seg = segMap.get(`${a.id}_${b.id}`);
     const cx = seg ? seg.controlX : (a.x + b.x) / 2;
     const cy = seg ? seg.controlY : (a.y + b.y) / 2;
-    const segR = computeBezierMinRadiusMeters(map, a.x, a.y, cx, cy, b.x, b.y);
+    const segR = computeBezierMinRadiusMeters(map, a.x, a.y, cx, cy, b.x, b.y, seg?.nodes);
     if (segR < minRadiusM) {
       minRadiusM = segR;
       worstLocation = `${a.name} ↔ ${b.name}`;
@@ -880,7 +997,8 @@ export function computeSegmentElevationProfile(
   fromRelElevM?: number,
   toRelElevM?: number,
   existingSegments: TrackSegment[] = [],
-  existingStations: Station[] = []
+  existingStations: Station[] = [],
+  nodes?: { x: number; y: number }[]
 ): {
   fromElevM: number;
   toElevM: number;
@@ -900,10 +1018,13 @@ export function computeSegmentElevationProfile(
   const groundElevationPoints: number[] = [];
   const waterFlags: boolean[] = [];
   const samplePts: { x: number; y: number }[] = [];
+  const splinePts = nodes && nodes.length > 0 ? [{ x: x0, y: y0 }, ...nodes, { x: x1, y: y1 }] : null;
 
   for (let i = 0; i <= N; i++) {
     const t = i / N;
-    const pt = evalQuadraticBezier(x0, y0, cx, cy, x1, y1, t);
+    const pt = splinePts
+      ? evalCatmullRomPath(splinePts, t)
+      : evalQuadraticBezier(x0, y0, cx, cy, x1, y1, t);
     samplePts.push({ x: pt.x, y: pt.y });
     groundElevationPoints.push(getGroundElevationMeters(map, pt.x, pt.y));
     waterFlags.push(isWaterAt(map, pt.x, pt.y).isWater);
@@ -1004,7 +1125,7 @@ export function computeSegmentElevationProfile(
   elevationPoints[0] = Number(elevationPoints[0].toFixed(1));
   elevationPoints[N] = Number(elevationPoints[N].toFixed(1));
 
-  const spanMeters = Math.max(200, estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1) * 1000);
+  const spanMeters = Math.max(200, estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1, nodes) * 1000);
   const stepMeters = spanMeters / N;
   let maxGradePercent = 0;
   for (let i = 0; i < N; i++) {
@@ -1071,7 +1192,10 @@ export function evalSegmentElevationAt(
       stB.y,
       seg?.depth ?? stA.depth,
       stA.elevationMeters,
-      stB.elevationMeters
+      stB.elevationMeters,
+      [],
+      [],
+      seg?.nodes
     );
     pts = prof.elevationPoints;
     gPts = prof.groundElevationPoints;
@@ -1126,7 +1250,8 @@ export function analyzeTrackCrossing(
   fromRelElevM?: number,
   toRelElevM?: number,
   existingSegments: TrackSegment[] = [],
-  existingStations: Station[] = []
+  existingStations: Station[] = [],
+  nodes?: { x: number; y: number }[]
 ): {
   isUnderwater: boolean;
   isBridge: boolean;
@@ -1141,8 +1266,8 @@ export function analyzeTrackCrossing(
   groundElevationPoints: number[];
   crossingLabel?: string;
 } {
-  const length = estimateQuadraticLength(x0, y0, cx, cy, x1, y1);
-  const km = estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1);
+  const length = estimateQuadraticLength(x0, y0, cx, cy, x1, y1, nodes);
+  const km = estimateQuadraticLengthKm(map, x0, y0, cx, cy, x1, y1, nodes);
   const depthCfg = DEPTH_LEVELS.find((d) => d.id === depth) ?? DEPTH_LEVELS[1];
 
   const profile = computeSegmentElevationProfile(
@@ -1157,7 +1282,8 @@ export function analyzeTrackCrossing(
     fromRelElevM,
     toRelElevM,
     existingSegments,
-    existingStations
+    existingStations,
+    nodes
   );
 
   // ~6,500 萬元 / km base cost for underground B1 (~0.65億/km)
@@ -1173,7 +1299,7 @@ export function analyzeTrackCrossing(
   multiplier *= gradeSurcharge;
 
   const cost = Math.round(km * baseCostPerKmWan * multiplier * difficulty.costMultiplier);
-  const minRadiusM = computeBezierMinRadiusMeters(map, x0, y0, cx, cy, x1, y1);
+  const minRadiusM = computeBezierMinRadiusMeters(map, x0, y0, cx, cy, x1, y1, nodes);
 
   return {
     isUnderwater: profile.isUnderwater,
@@ -2273,9 +2399,8 @@ export function stepSimulation(
         const cb = stationMap.get(activeLineStations[curSegIdx + 1]);
         if (ca && cb) {
           const cseg = segMap.get(`${ca.id}_${cb.id}`);
-          const ctrlX = cseg ? cseg.controlX : (ca.x + cb.x) / 2;
-          const ctrlY = cseg ? cseg.controlY : (ca.y + cb.y) / 2;
-          const pos = evalQuadraticBezier(ca.x, ca.y, ctrlX, ctrlY, cb.x, cb.y, train.t);
+          const rev = Boolean(cseg && cseg.fromStationId === cb.id && cseg.toStationId === ca.id);
+          const pos = evalSegmentPath(ca.x, ca.y, cseg, cb.x, cb.y, train.t, rev);
           train.x = pos.x;
           train.y = pos.y;
           train.angle = train.direction === 1 ? pos.angle : pos.angle + Math.PI;

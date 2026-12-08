@@ -283,12 +283,19 @@ export interface Station {
   lastEvolutionYear?: number;
 }
 
+export interface TrackControlNode {
+  id: string;
+  x: number;
+  y: number;
+}
+
 export interface TrackSegment {
   id: string;
   fromStationId: string;
   toStationId: string;
   controlX: number; // quadratic bezier control point
   controlY: number;
+  nodes?: TrackControlNode[]; // editable intermediate spline nodes along the segment
   depth: TrackDepth;
   isUnderwater: boolean;
   isBridge: boolean;

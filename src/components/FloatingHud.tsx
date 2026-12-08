@@ -17,7 +17,6 @@ import {
   Spline,
   Trash2,
   X,
-  Zap,
   CalendarPlus,
   Search,
   Undo2,
@@ -28,7 +27,6 @@ import {
   Menu,
   ChevronUp,
   ChevronDown,
-  Building2,
 } from 'lucide-react';
 import {
   ActiveLoan,
@@ -46,7 +44,6 @@ import {
   Station,
   StationSize,
   STATION_CONFIGS,
-  TOD_CONFIGS,
   TodPropertyKind,
   ToolMode,
   TrackDepth,
@@ -60,10 +57,8 @@ import {
   getTimeOfDayDemand,
 } from '../engine/simulation';
 import { OpenMapStyleId } from '../engine/geo';
-import { analyzeStationNameIssue, suggestStationNameCandidates } from '../engine/noise';
 import { formatCurrencyWan, formatPop, t } from '../i18n/translations';
 import { ActiveKpiPopover, KpiPopovers } from './KpiPopovers';
-import { LineElevationProfile } from './LineElevationProfile';
 
 interface FloatingHudProps {
   lang: Language;
@@ -191,12 +186,12 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
   onSelectLine,
   onCreateLine,
   onUpdateLine,
-  selectedStation,
-  onClearSelectedStation,
-  onUpdateStation,
-  onUpgradeStation,
-  onDevelopTod,
-  onDeleteStation,
+  selectedStation: _selectedStation,
+  onClearSelectedStation: _onClearSelectedStation,
+  onUpdateStation: _onUpdateStation,
+  onUpgradeStation: _onUpgradeStation,
+  onDevelopTod: _onDevelopTod,
+  onDeleteStation: _onDeleteStation,
   layers,
   onToggleLayer,
   onChangeDepthFilter,
@@ -1307,442 +1302,6 @@ export const FloatingHud: React.FC<FloatingHudProps> = ({
           <span>2.5D</span>
         </button>
       </div>
-
-      {/* FLOATING STATION INSPECTOR */}
-      {selectedStation && (() => {
-        const otherStations = stations.filter((s) => s.id !== selectedStation.id);
-        const nameIssue = analyzeStationNameIssue(map, selectedStation, selectedStation.name, otherStations);
-        const nameProposals = suggestStationNameCandidates(
-          map,
-          selectedStation.x,
-          selectedStation.y,
-          otherStations
-        );
-        const isPlanning = Boolean(selectedStation.isDraft || selectedStation.namingPhase === 'planning');
-
-        return (
-        <div
-          className={`fixed top-14 right-4 z-30 w-88 ${popoverSurface} p-4 space-y-3.5 max-h-[75vh] overflow-y-auto`}
-        >
-          <div className="space-y-2 pb-2.5 border-b border-slate-200">
-            <div className="flex items-center justify-between text-[10px]">
-              <span
-                className={`px-1.5 py-0.5 rounded font-semibold ${
-                  isPlanning
-                    ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                }`}
-              >
-                {isPlanning
-                  ? `規劃施工中 · ${selectedStation.engineeringCode ?? '暫編'}（通車定案）`
-                  : `正式營運站名${selectedStation.builtYear ? ` · ${selectedStation.builtYear}年` : ''}`}
-              </span>
-              {selectedStation.previousName && (
-                <span className="text-slate-400 truncate max-w-[140px]" title={`原站名：${selectedStation.previousName}`}>
-                  原：{selectedStation.previousName}
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <input
-                type="text"
-                value={selectedStation.name}
-                onChange={(e) => onUpdateStation(selectedStation.id, { name: e.target.value })}
-                placeholder="輸入在地地名、路名或地標..."
-                className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-slate-950 focus:outline-none focus:border-blue-600"
-              />
-              <button
-                onClick={() => onDeleteStation(selectedStation.id)}
-                title="拆除車站"
-                className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-slate-100 cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-              <button
-                onClick={onClearSelectedStation}
-                className="p-1.5 text-slate-400 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {selectedStation.nearbyChangeNote && (
-              <div className="rounded-lg bg-sky-50 border border-sky-200 px-2.5 py-1.5 text-[10px] leading-snug text-sky-900">
-                街區變遷：{selectedStation.nearbyChangeNote}
-              </div>
-            )}
-
-            {selectedStation.suggestedRename &&
-              selectedStation.suggestedRename !== selectedStation.name && (
-                <div className="rounded-lg bg-violet-50 border border-violet-200 p-2 text-[10px] space-y-1.5 text-violet-950">
-                  <div className="font-semibold">
-                    時代演變更名建議：「{selectedStation.suggestedRename}」
-                  </div>
-                  {selectedStation.renameReason && (
-                    <div className="text-violet-800/85 leading-snug">
-                      {selectedStation.renameReason}
-                    </div>
-                  )}
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() =>
-                        onUpdateStation(selectedStation.id, {
-                          name: selectedStation.suggestedRename!,
-                        })
-                      }
-                      className="px-2 py-1 rounded bg-violet-700 hover:bg-violet-800 text-white font-medium cursor-pointer"
-                    >
-                      更名為「{selectedStation.suggestedRename}」
-                    </button>
-                    <button
-                      onClick={() =>
-                        onUpdateStation(selectedStation.id, {
-                          suggestedRename: undefined,
-                          renameReason: undefined,
-                        })
-                      }
-                      className="px-2 py-1 rounded bg-white border border-violet-200 text-violet-800 hover:bg-violet-100 cursor-pointer"
-                    >
-                      維持原名
-                    </button>
-                  </div>
-                </div>
-              )}
-
-            {(nameIssue.hasDuplicate || nameIssue.isGenericCode || nameIssue.spatialWarning) && (
-              <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800 space-y-0.5">
-                {nameIssue.hasDuplicate && (
-                  <div>與既有車站「{nameIssue.duplicateStationName}」重名或易混淆</div>
-                )}
-                {nameIssue.isGenericCode && (
-                  <div>請避免使用純編號作為正式站名，建議選用下方在地提案</div>
-                )}
-                {nameIssue.spatialWarning && <div>{nameIssue.spatialWarning}</div>}
-              </div>
-            )}
-
-            {nameProposals.length > 0 && (
-              <div className="space-y-1">
-                <div className="text-[10px] text-slate-500 font-medium">
-                  候選站名提案（0–600 公尺分層空間檢索 · 多角度提案）
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {nameProposals.map((cand, idx) => {
-                    const active = selectedStation.name.trim() === cand.name;
-                    return (
-                      <button
-                        key={`${cand.sourceType}_${cand.name}`}
-                        onClick={() => onUpdateStation(selectedStation.id, { name: cand.name })}
-                        className={`px-2 py-1 rounded-md border text-[10px] flex items-center gap-1 transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-slate-900 border-slate-900 text-white'
-                            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
-                        }`}
-                      >
-                        <span className={active ? 'text-slate-300' : 'text-slate-400'}>
-                          {idx + 1}·{cand.label}
-                        </span>
-                        <span className="font-medium">{cand.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-3 divide-x divide-slate-200 py-1 text-center text-xs">
-            <div>
-              <div className="text-[10px] text-slate-500">候車中</div>
-              <div className="font-mono-tabular font-bold text-blue-700 mt-0.5">
-                {selectedStation.waiting.length}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-slate-500">吞吐容量</div>
-              <div className="font-mono-tabular font-bold text-slate-900 mt-0.5">
-                {(STATION_CONFIGS[selectedStation.size].hourlyCapacity / 1000).toFixed(0)}k/時
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] text-slate-500">最大編組</div>
-              <div className="font-mono-tabular font-bold text-slate-900 mt-0.5">
-                {STATION_CONFIGS[selectedStation.size].maxCars} 節
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5 pt-2 border-t border-slate-200">
-            <span className="text-[11px] font-semibold text-slate-600">規模等級與造價</span>
-            <div className="grid grid-cols-2 gap-1.5">
-              {(Object.keys(STATION_CONFIGS) as StationSize[]).map((sz) => {
-                const cfg = STATION_CONFIGS[sz];
-                const active = selectedStation.size === sz;
-                return (
-                  <button
-                    key={sz}
-                    onClick={() => onUpgradeStation(selectedStation.id, sz)}
-                    className={`p-2.5 text-left rounded-lg border text-xs transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-50/70 border-blue-600 text-slate-950'
-                        : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between font-semibold">
-                      <span className="truncate">{cfg.label}</span>
-                      <span className="text-[10px] font-mono-tabular text-blue-700">
-                        {cfg.maxCars}節
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-500 font-mono-tabular mt-0.5">
-                      {(cfg.hourlyCapacity / 1000).toFixed(0)}k/h · 維護 {cfg.maintenance}萬/日
-                    </div>
-                    <div className="text-[10px] text-amber-700 font-medium font-mono-tabular">
-                      造價 {formatCurrencyWan(cfg.cost, lang)}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* TOD 上蓋物業開發 (Rail + Property) */}
-          <div className="space-y-2 pt-2.5 border-t border-slate-200">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-slate-700 flex items-center gap-1.5">
-                <Building2 className="w-3.5 h-3.5 text-amber-600" />
-                <span>TOD 上蓋物業開發</span>
-              </span>
-              {selectedStation.todProperty && (
-                <span className="text-[10px] font-mono-tabular font-semibold text-emerald-700">
-                  +{formatCurrencyWan(selectedStation.todProperty.monthlyRentWan, lang)}/月
-                </span>
-              )}
-            </div>
-
-            {selectedStation.todProperty ? (
-              (() => {
-                const tod = selectedStation.todProperty;
-                const cfg = TOD_CONFIGS[tod.kind];
-                const upgradeCost = Math.round(cfg.costWan * 0.7 * difficulty.costMultiplier);
-                return (
-                  <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">
-                        {cfg.label} · Lv.{tod.level}
-                      </span>
-                      <span className="font-mono-tabular text-emerald-700 font-semibold">
-                        月租 +{formatCurrencyWan(tod.monthlyRentWan, lang)}
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500">
-                      已併入銀行抵押授信，降低全線貸款利率並帶動周邊地價與客流。
-                    </p>
-                    {tod.level < 3 ? (
-                      <button
-                        onClick={() => onDevelopTod(selectedStation.id, tod.kind)}
-                        className="w-full py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-medium font-mono-tabular cursor-pointer"
-                      >
-                        擴建至 Lv.{tod.level + 1} (+65% 月租 · {formatCurrencyWan(upgradeCost, lang)})
-                      </button>
-                    ) : (
-                      <div className="text-[10px] font-medium text-amber-700 text-center py-0.5">
-                        已達最高規模 Lv.3
-                      </div>
-                    )}
-                  </div>
-                );
-              })()
-            ) : (
-              <div className="space-y-1.5">
-                {selectedStation.isDraft && (
-                  <div className="text-[10px] text-blue-700 bg-blue-50 border border-blue-200 rounded-md px-2 py-1">
-                    請先點擊底部「確認建設」竣工後即可開發上蓋物業
-                  </div>
-                )}
-                <div className="grid grid-cols-3 gap-1.5">
-                  {(['retail', 'office', 'apartment'] as TodPropertyKind[]).map((kind) => {
-                    const cfg = TOD_CONFIGS[kind];
-                    const devCost = Math.round(cfg.costWan * difficulty.costMultiplier);
-                    return (
-                      <button
-                        key={kind}
-                        disabled={selectedStation.isDraft}
-                        onClick={() => onDevelopTod(selectedStation.id, kind)}
-                        className="p-2 rounded-lg border border-slate-200 bg-white hover:border-amber-500 hover:bg-amber-50/40 disabled:opacity-45 text-left transition-colors cursor-pointer"
-                      >
-                        <div className="text-[11px] font-semibold text-slate-900 truncate">
-                          {kind === 'retail' ? '商業廣場' : kind === 'office' ? '寫字樓' : '住宅社區'}
-                        </div>
-                        <div className="text-[10px] font-mono-tabular text-amber-700 mt-0.5">
-                          {formatCurrencyWan(devCost, lang)}
-                        </div>
-                        <div className="text-[10px] font-mono-tabular text-emerald-700">
-                          +{formatCurrencyWan(cfg.baseMonthlyRentWan, lang)}/月
-                        </div>
-                        {cfg.presaleRebateWan > 0 && (
-                          <div className="text-[9px] font-mono-tabular text-blue-700">
-                            即返 {formatCurrencyWan(cfg.presaleRebateWan, lang)}
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-2.5 pt-2.5 border-t border-slate-200 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-700 font-medium">車站標高方式</span>
-              <div className="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-                {(
-                  [
-                    {
-                      id: 'underground' as const,
-                      label: t(lang, 'underground'),
-                      meters: -15,
-                      depth: 'B1' as TrackDepth,
-                    },
-                    {
-                      id: 'ground' as const,
-                      label: t(lang, 'ground'),
-                      meters: 0,
-                      depth: 'B1' as TrackDepth,
-                    },
-                    {
-                      id: 'elevated' as const,
-                      label: t(lang, 'elevated'),
-                      meters: 10,
-                      depth: 'EL' as TrackDepth,
-                    },
-                  ]
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    onClick={() =>
-                      onUpdateStation(selectedStation.id, {
-                        elevationMode: m.id,
-                        elevationMeters: m.meters,
-                        depth: m.depth,
-                      })
-                    }
-                    className={`px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer ${
-                      selectedStation.elevationMode === m.id
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:text-slate-950'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="flex justify-between mb-1">
-                <span className="text-slate-600">主站台軌面相對地面高度</span>
-                <span className="font-mono-tabular font-semibold text-blue-700">
-                  {selectedStation.elevationMeters > 0
-                    ? `+${selectedStation.elevationMeters}m`
-                    : `${selectedStation.elevationMeters}m`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={-40}
-                max={18}
-                step={1}
-                value={selectedStation.elevationMeters}
-                onChange={(e) => {
-                  const meters = Number(e.target.value);
-                  const mode: ElevationMode =
-                    meters > 2 ? 'elevated' : meters >= -2 ? 'ground' : 'underground';
-                  const depth: TrackDepth =
-                    meters > 2
-                      ? 'EL'
-                      : meters >= -16
-                      ? 'B1'
-                      : meters >= -24
-                      ? 'B2'
-                      : meters >= -30
-                      ? 'B3'
-                      : meters >= -36
-                      ? 'B4'
-                      : 'B5';
-                  onUpdateStation(selectedStation.id, {
-                    elevationMeters: meters,
-                    elevationMode: mode,
-                    depth,
-                  });
-                }}
-                className="w-full accent-blue-600"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between mb-1">
-                <span className="text-slate-600">月台擴建</span>
-                <span className="font-mono-tabular font-semibold text-blue-700">
-                  {selectedStation.platforms} 座
-                </span>
-              </div>
-              <input
-                type="range"
-                min={2}
-                max={8}
-                value={selectedStation.platforms}
-                onChange={(e) => {
-                  const platforms = Number(e.target.value);
-                  const baseTp = STATION_CONFIGS[selectedStation.size].throughput;
-                  onUpdateStation(selectedStation.id, {
-                    platforms,
-                    throughputCapacity: Math.round(baseTp * (0.7 + platforms * 0.18)),
-                  });
-                }}
-                className="w-full accent-blue-600"
-              />
-            </div>
-
-            <label className="flex items-center justify-between pt-1 cursor-pointer">
-              <span className="text-slate-700 flex items-center gap-1.5">
-                <Zap className="w-3.5 h-3.5 text-amber-600" />
-                <span>設為快車停靠站</span>
-              </span>
-              <input
-                type="checkbox"
-                checked={selectedStation.isExpressStop}
-                onChange={(e) =>
-                  onUpdateStation(selectedStation.id, { isExpressStop: e.target.checked })
-                }
-                className="w-4 h-4 accent-blue-600 rounded"
-              />
-            </label>
-          </div>
-
-          {(() => {
-            const servingLine = lines.find(
-              (l) => !l.isDraft && l.stationIds.includes(selectedStation.id) && l.stationIds.length >= 2
-            );
-            if (!servingLine) return null;
-            return (
-              <div className="pt-1">
-                <LineElevationProfile
-                  map={map}
-                  line={servingLine}
-                  stations={stations}
-                  segments={segments}
-                  compact
-                  highlightStationId={selectedStation.id}
-                />
-              </div>
-            );
-          })()}
-        </div>
-        );
-      })()}
     </>
   );
 };

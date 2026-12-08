@@ -42,6 +42,7 @@ import {
   computeNetworkMileageKm,
   computeNetworkOdMatrix,
   DEFAULT_FARE_POLICY,
+  evalSegmentPath,
   findLockedDistrictAt,
   findRegionAtWorld,
   getCityUnlockCost,
@@ -58,6 +59,13 @@ import {
   unlockRegionCascade,
   validateProposedTrackSegment,
 } from './engine/simulation';
+import {
+  insertBendNodeOnSegment,
+  recomputeSegmentGeometry,
+  removeBendNodeFromSegment,
+  removeSegmentFromNetwork,
+  removeStationNodeFromNetwork,
+} from './engine/lineEditing';
 import { soundEngine } from './engine/audio';
 import {
   fetchLocalOverpassStreets,
@@ -86,6 +94,7 @@ import { CityStatsModal } from './components/CityStatsModal';
 import { NetworkDiagramModal } from './components/NetworkDiagramModal';
 import { MetroCoreModal } from './components/MetroCoreModal';
 import { MetroCircleModal } from './components/MetroCircleModal';
+import { FloatingInspectors } from './components/FloatingInspectors';
 
 function createEmptyLine(index: number): TransitLine {
   return {
@@ -131,7 +140,10 @@ function cloneSnapshot(
       waiting: s.waiting.map((w) => ({ ...w })),
       todProperty: s.todProperty ? { ...s.todProperty } : undefined,
     })),
-    segments: segments.map((seg) => ({ ...seg })),
+    segments: segments.map((seg) => ({
+      ...seg,
+      nodes: seg.nodes ? seg.nodes.map((n) => ({ ...n })) : undefined,
+    })),
     lines: lines.map((l) => ({
       ...l,
       stationIds: [...l.stationIds],
@@ -448,6 +460,8 @@ export default function App() {
   const [segmentsSnapshot, setSegmentsSnapshot] = useState<TrackSegment[]>(starter.segments);
   const [activeLineId, setActiveLineId] = useState<string>(starter.lines[0].id);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [inspectorAnchor, setInspectorAnchor] = useState<{ sx: number; sy: number } | null>(null);
   const [trackStartStationId, setTrackStartStationId] = useState<string | null>(null);
   const [trackWaypoint, setTrackWaypoint] = useState<{ x: number; y: number } | null>(null);
 
@@ -936,6 +950,8 @@ export default function App() {
         setTrackStartStationId(null);
         setTrackWaypoint(null);
         setSelectedStationId(null);
+        setSelectedSegmentId(null);
+        setInspectorAnchor(null);
       } else if (e.code === 'Space') {
         e.preventDefault();
         setSpeed((prev) => (prev === 0 ? 1 : 0));
@@ -1268,7 +1284,10 @@ export default function App() {
       sim.stations.push(newStation);
       routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
       soundEngine.playStationPlaced();
+      setSelectedSegmentId(null);
       setSelectedStationId(newStation.id);
+      const sp = canvasHandleRef.current?.projectWorld(newStation.x, newStation.y);
+      if (sp) setInspectorAnchor({ sx: sp.x, sy: sp.y });
       syncUiSnapshots();
       showToast(
         draftMode
@@ -1337,15 +1356,32 @@ export default function App() {
       const stB = sim.stations.find((s) => s.id === seg.toStationId);
       if (!stA || !stB) return;
 
-      const split = splitQuadraticBezier(
-        stA.x,
-        stA.y,
-        seg.controlX,
-        seg.controlY,
-        stB.x,
-        stB.y,
-        tParam
-      );
+      const hasNodes = Boolean(seg.nodes && seg.nodes.length > 0);
+      const splitPoint = hasNodes
+        ? evalSegmentPath(stA.x, stA.y, seg, stB.x, stB.y, tParam)
+        : null;
+      const split = hasNodes
+        ? {
+            mx: splitPoint!.x,
+            my: splitPoint!.y,
+            leftCtrl: { x: (stA.x + splitPoint!.x) / 2, y: (stA.y + splitPoint!.y) / 2 },
+            rightCtrl: { x: (splitPoint!.x + stB.x) / 2, y: (splitPoint!.y + stB.y) / 2 },
+          }
+        : splitQuadraticBezier(
+            stA.x,
+            stA.y,
+            seg.controlX,
+            seg.controlY,
+            stB.x,
+            stB.y,
+            tParam
+          );
+      const splitNodeIdx = hasNodes
+        ? Math.min(seg.nodes!.length, Math.max(0, Math.floor(tParam * (seg.nodes!.length + 1))))
+        : 0;
+      const leftNodes = hasNodes && splitNodeIdx > 0 ? seg.nodes!.slice(0, splitNodeIdx) : undefined;
+      const rightNodes =
+        hasNodes && splitNodeIdx < seg.nodes!.length ? seg.nodes!.slice(splitNodeIdx) : undefined;
 
       const waterCheck = isWaterAt(sim.map, split.mx, split.my);
       if (waterCheck.isWater) {
@@ -1468,7 +1504,8 @@ export default function App() {
         stA.elevationMeters,
         newStation.elevationMeters,
         sim.segments,
-        sim.stations
+        sim.stations,
+        leftNodes
       );
       const infoR = analyzeTrackCrossing(
         sim.map,
@@ -1485,7 +1522,8 @@ export default function App() {
         newStation.elevationMeters,
         stB.elevationMeters,
         sim.segments,
-        sim.stations
+        sim.stations,
+        rightNodes
       );
 
       const leftSeg: TrackSegment = {
@@ -1494,6 +1532,7 @@ export default function App() {
         toStationId: newStation.id,
         controlX: split.leftCtrl.x,
         controlY: split.leftCtrl.y,
+        nodes: leftNodes,
         depth: seg.depth,
         isUnderwater: infoL.isUnderwater,
         isBridge: infoL.isBridge,
@@ -1514,6 +1553,7 @@ export default function App() {
         toStationId: stB.id,
         controlX: split.rightCtrl.x,
         controlY: split.rightCtrl.y,
+        nodes: rightNodes,
         depth: seg.depth,
         isUnderwater: infoR.isUnderwater,
         isBridge: infoR.isBridge,
@@ -1554,7 +1594,10 @@ export default function App() {
 
       routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
       soundEngine.playStationPlaced();
+      setSelectedSegmentId(null);
       setSelectedStationId(newStation.id);
+      const sp = canvasHandleRef.current?.projectWorld(newStation.x, newStation.y);
+      if (sp) setInspectorAnchor({ sx: sp.x, sy: sp.y });
       syncUiSnapshots();
       showToast(`已在軌道上插入「${newStation.name}」`);
     },
@@ -1696,25 +1739,516 @@ export default function App() {
     ]
   );
 
+  const handleSelectStationAnchor = useCallback(
+    (id: string | null, sx?: number, sy?: number) => {
+      if (!id) {
+        setSelectedStationId(null);
+        return;
+      }
+      setSelectedSegmentId(null);
+      setSelectedStationId(id);
+      if (sx !== undefined && sy !== undefined) {
+        setInspectorAnchor({ sx, sy });
+      } else {
+        const st = simDataRef.current.stations.find((s) => s.id === id);
+        const sp = st ? canvasHandleRef.current?.projectWorld(st.x, st.y) : null;
+        if (sp) setInspectorAnchor({ sx: sp.x, sy: sp.y });
+      }
+    },
+    []
+  );
+
+  const handleSelectSegmentAnchor = useCallback(
+    (id: string | null, sx?: number, sy?: number) => {
+      if (!id) {
+        setSelectedSegmentId(null);
+        return;
+      }
+      setSelectedStationId(null);
+      setSelectedSegmentId(id);
+      if (sx !== undefined && sy !== undefined) {
+        setInspectorAnchor({ sx, sy });
+      } else {
+        const seg = simDataRef.current.segments.find((s) => s.id === id);
+        if (seg) {
+          const sp = canvasHandleRef.current?.projectWorld(seg.controlX, seg.controlY);
+          if (sp) setInspectorAnchor({ sx: sp.x, sy: sp.y });
+        }
+      }
+    },
+    []
+  );
+
+  const handleClearInspectors = useCallback(() => {
+    setSelectedStationId(null);
+    setSelectedSegmentId(null);
+    setInspectorAnchor(null);
+  }, []);
+
   const handleDeleteStation = useCallback(
     (id: string) => {
       const sim = simDataRef.current;
-      const target = sim.stations.find((s) => s.id === id);
-      sim.stations = sim.stations.filter((s) => s.id !== id);
-      sim.segments = sim.segments.filter(
-        (seg) => seg.fromStationId !== id && seg.toStationId !== id
-      );
-      for (const line of sim.lines) {
-        line.stationIds = line.stationIds.filter((sid) => sid !== id);
-        if (line.stationIds.length < 2) line.trains = [];
+      if (draftMode) pushDraftUndo();
+      const { removed } = removeStationNodeFromNetwork(sim, id, difficulty);
+      if (selectedStationId === id) {
+        setSelectedStationId(null);
+        setInspectorAnchor(null);
       }
-      if (selectedStationId === id) setSelectedStationId(null);
+      if (trackStartStationId === id) {
+        setTrackStartStationId(null);
+        setTrackWaypoint(null);
+      }
+      if (selectedSegmentId && !sim.segments.some((s) => s.id === selectedSegmentId)) {
+        setSelectedSegmentId(null);
+      }
+      recomputeMapCoverage(sim.map, sim.stations);
       routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
       soundEngine.playUiClick();
       syncUiSnapshots();
-      if (target) showToast(`已拆除「${target.name}」`);
+      if (removed) showToast(`已拆除「${removed.name}」`);
     },
-    [selectedStationId, showToast, syncUiSnapshots]
+    [difficulty, draftMode, pushDraftUndo, selectedSegmentId, selectedStationId, showToast, syncUiSnapshots, trackStartStationId]
+  );
+
+  const handleMoveStation = useCallback(
+    (stationId: string, wx: number, wy: number, finalize: boolean) => {
+      const sim = simDataRef.current;
+      const st = sim.stations.find((s) => s.id === stationId);
+      if (!st) return;
+
+      const waterCheck = isWaterAt(sim.map, wx, wy);
+      const lockedDist = findLockedDistrictAt(sim.map, wx, wy);
+      if (waterCheck.isWater || lockedDist) {
+        if (finalize) {
+          soundEngine.playError();
+          showToast(waterCheck.isWater ? '站點不可移入水域' : `「${lockedDist!.name}」尚未解鎖`);
+        }
+        return;
+      }
+
+      const oldX = st.x;
+      const oldY = st.y;
+      st.x = wx;
+      st.y = wy;
+
+      for (const seg of sim.segments) {
+        if (seg.fromStationId === stationId || seg.toStationId === stationId) {
+          const stA = sim.stations.find((s) => s.id === seg.fromStationId);
+          const stB = sim.stations.find((s) => s.id === seg.toStationId);
+          if (stA && stB) {
+            const otherX = seg.fromStationId === stationId ? stB.x : stA.x;
+            const otherY = seg.fromStationId === stationId ? stB.y : stA.y;
+            const oldMidX = (oldX + otherX) / 2;
+            const oldMidY = (oldY + otherY) / 2;
+            if (!seg.nodes?.length && Math.hypot(seg.controlX - oldMidX, seg.controlY - oldMidY) < 2) {
+              seg.controlX = (stA.x + stB.x) / 2;
+              seg.controlY = (stA.y + stB.y) / 2;
+            }
+          }
+          seg.elevationPoints = undefined;
+          if (finalize) {
+            recomputeSegmentGeometry(sim.map, seg, sim.stations, sim.segments, sim.lines, difficulty);
+          }
+        }
+      }
+
+      if (finalize) {
+        recomputeMapCoverage(sim.map, sim.stations);
+        routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+        syncUiSnapshots();
+        const sp = canvasHandleRef.current?.projectWorld(st.x, st.y);
+        if (sp && selectedStationId === st.id) {
+          setInspectorAnchor({ sx: sp.x, sy: sp.y });
+        }
+      }
+    },
+    [difficulty, selectedStationId, showToast, syncUiSnapshots]
+  );
+
+  const handleMoveSegmentNode = useCallback(
+    (segmentId: string, nodeId: string, wx: number, wy: number, finalize: boolean) => {
+      const sim = simDataRef.current;
+      const seg = sim.segments.find((s) => s.id === segmentId);
+      if (!seg) return;
+      if (!seg.nodes) seg.nodes = [];
+      let target = seg.nodes.find((n) => n.id === nodeId);
+      if (!target) {
+        target = { id: nodeId, x: wx, y: wy };
+        seg.nodes.push(target);
+      } else {
+        target.x = wx;
+        target.y = wy;
+      }
+      seg.elevationPoints = undefined;
+
+      if (finalize) {
+        recomputeSegmentGeometry(sim.map, seg, sim.stations, sim.segments, sim.lines, difficulty);
+        routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+        syncUiSnapshots();
+      }
+    },
+    [difficulty, syncUiSnapshots]
+  );
+
+  const handleAddSegmentNode = useCallback(
+    (segmentId: string, tParam: number, wx: number, wy: number) => {
+      const sim = simDataRef.current;
+      const seg = sim.segments.find((s) => s.id === segmentId);
+      if (!seg) return null;
+      if (draftMode) pushDraftUndo();
+      const created = insertBendNodeOnSegment(
+        sim.map,
+        seg,
+        tParam,
+        wx,
+        wy,
+        sim.stations,
+        sim.segments,
+        sim.lines,
+        difficulty
+      );
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playUiClick();
+      syncUiSnapshots();
+      showToast('已新增軌道節點（拖曳調整曲線 · 右鍵點擊節點可刪除）');
+      return created;
+    },
+    [difficulty, draftMode, pushDraftUndo, showToast, syncUiSnapshots]
+  );
+
+  const handleExtendLineTail = useCallback(
+    (wx: number, wy: number, targetStationId?: string | null) => {
+      const sim = simDataRef.current;
+      const line = sim.lines.find((l) => l.id === activeLineId) || sim.lines[0];
+      if (!line) return;
+
+      const waterCheck = isWaterAt(sim.map, wx, wy);
+      if (!targetStationId && waterCheck.isWater) {
+        soundEngine.playError();
+        showToast('無法於水域延伸設站，請點擊陸域或既有車站');
+        return;
+      }
+      const lockedDist = !targetStationId ? findLockedDistrictAt(sim.map, wx, wy) : null;
+      if (lockedDist) {
+        soundEngine.playError();
+        showToast(`「${lockedDist.name}」尚未解鎖，無法於此延伸設站`);
+        return;
+      }
+
+      const existingTarget = targetStationId
+        ? sim.stations.find((s) => s.id === targetStationId) ?? null
+        : null;
+
+      if (line.stationIds.length === 0) {
+        if (existingTarget) {
+          line.stationIds.push(existingTarget.id);
+          setTrackStartStationId(existingTarget.id);
+          soundEngine.playUiClick();
+          syncUiSnapshots();
+          showToast(`${line.name} 起點設為「${existingTarget.name}」，雙擊可繼續延伸`);
+          return;
+        }
+        handlePlaceStation(wx, wy);
+        const lastPlaced = sim.stations[sim.stations.length - 1];
+        if (lastPlaced) {
+          line.stationIds.push(lastPlaced.id);
+          setTrackStartStationId(lastPlaced.id);
+          syncUiSnapshots();
+        }
+        return;
+      }
+
+      const headSt = sim.stations.find((s) => s.id === line.stationIds[0]);
+      const tailSt = sim.stations.find((s) => s.id === line.stationIds[line.stationIds.length - 1]);
+      let anchorSt: Station | undefined = tailSt ?? headSt;
+      if (trackStartStationId === headSt?.id) anchorSt = headSt;
+      else if (trackStartStationId === tailSt?.id) anchorSt = tailSt;
+      else if (headSt && tailSt && headSt.id !== tailSt.id) {
+        const dHead = Math.hypot(wx - headSt.x, wy - headSt.y);
+        const dTail = Math.hypot(wx - tailSt.x, wy - tailSt.y);
+        if (dHead < dTail * 0.82) anchorSt = headSt;
+      }
+      if (!anchorSt) return;
+      if (existingTarget && existingTarget.id === anchorSt.id) return;
+
+      const effDepth: TrackDepth = elevationMode === 'elevated' ? 'EL' : activeDepth;
+      const effMeters =
+        elevationMode === 'elevated'
+          ? 10
+          : elevationMode === 'ground'
+          ? 0
+          : depthToDefaults(effDepth).elevationMeters;
+
+      let endSt = existingTarget;
+      let stationCost = 0;
+      if (!endSt) {
+        stationCost = getStationBuildCost(stationSize, effDepth, false, difficulty, !draftMode);
+        const cfg = STATION_CONFIGS[stationSize];
+        const initialName = suggestStationName(sim.map, wx, wy, sim.stations);
+        const engCode = generateEngineeringCode(sim.stations);
+        endSt = {
+          id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: initialName,
+          x: wx,
+          y: wy,
+          size: stationSize,
+          depth: effDepth,
+          elevationMode,
+          elevationMeters: effMeters,
+          platforms: cfg.defaultPlatforms,
+          entrances: 2,
+          isExpressStop: stationSize === 'hub' || stationSize === 'mall',
+          catchmentRadius: cfg.catchment,
+          throughputCapacity: cfg.throughput,
+          waiting: [],
+          boardedTotal: 0,
+          alightedTotal: 0,
+          congestionLoad: 0,
+          isDraft: draftMode,
+          engineeringCode: engCode,
+          provisionalName: initialName,
+          namingPhase: draftMode ? 'planning' : 'operating',
+          builtYear: timeRef.current.year,
+        };
+      }
+
+      const cx = (anchorSt.x + endSt.x) / 2;
+      const cy = (anchorSt.y + endSt.y) / 2;
+      const info = analyzeTrackCrossing(
+        sim.map,
+        anchorSt.x,
+        anchorSt.y,
+        cx,
+        cy,
+        endSt.x,
+        endSt.y,
+        effDepth,
+        difficulty,
+        true,
+        line.speedKmh ?? 60,
+        anchorSt.elevationMeters,
+        endSt.elevationMeters,
+        sim.segments,
+        sim.stations
+      );
+
+      const totalCost = stationCost + info.cost;
+      if (!draftMode && timeRef.current.money < totalCost) {
+        soundEngine.playError();
+        showToast(`資金不足，延伸節點需 ${formatCurrencyWan(totalCost, lang)}`);
+        return;
+      }
+
+      if (draftMode) pushDraftUndo();
+
+      if (!existingTarget) {
+        sim.stations.push(endSt);
+        if (sim.map.geoBounds) {
+          const bounds = sim.map.geoBounds;
+          const targetMap = sim.map;
+          const ll = worldToLatLon(endSt.x, endSt.y, bounds, targetMap.width, targetMap.height);
+          const createdId = endSt.id;
+          fetchSpatialContext500m(ll.lat, ll.lon, bounds, targetMap.width, targetMap.height).then((ctx) => {
+            if (!ctx || simDataRef.current.map !== targetMap) return;
+            const live = simDataRef.current.stations.find((s) => s.id === createdId);
+            if (!live || live.customNamed) return;
+            const others = simDataRef.current.stations.filter((s) => s.id !== live.id);
+            const place = getCachedReverseGeocodePlace(ll.lat, ll.lon);
+            const upgraded = place
+              ? resolveNominatimStationName(place, targetMap, live.x, live.y, others)
+              : suggestStationName(targetMap, live.x, live.y, others);
+            if (upgraded && upgraded !== live.name) {
+              live.name = upgraded;
+              live.provisionalName = upgraded;
+              syncUiSnapshots();
+            }
+          });
+        }
+      }
+
+      const seg: TrackSegment = {
+        id: `seg_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        fromStationId: anchorSt.id,
+        toStationId: endSt.id,
+        controlX: cx,
+        controlY: cy,
+        depth: effDepth,
+        isUnderwater: info.isUnderwater,
+        isBridge: info.isBridge,
+        length: info.length,
+        buildCost: info.cost,
+        isDraft: draftMode,
+        fromElevM: info.fromElevM,
+        toElevM: info.toElevM,
+        midElevM: info.midElevM,
+        maxGradePercent: info.maxGradePercent,
+        elevationPoints: info.elevationPoints,
+        groundElevationPoints: info.groundElevationPoints,
+        crossingLabel: info.crossingLabel,
+      };
+      sim.segments.push(seg);
+
+      if (line.stationIds[0] === anchorSt.id && line.stationIds.length > 1) {
+        if (!line.stationIds.includes(endSt.id)) line.stationIds.unshift(endSt.id);
+      } else {
+        if (!line.stationIds.includes(endSt.id)) line.stationIds.push(endSt.id);
+      }
+      line.segmentIds.push(seg.id);
+
+      if (!draftMode) {
+        timeRef.current.money -= totalCost;
+        setMonthlyCapexWan((c) => c + totalCost);
+      }
+
+      recomputeMapCoverage(sim.map, sim.stations);
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playTrackConnected();
+      setTrackStartStationId(endSt.id);
+      setTrackWaypoint(null);
+      syncUiSnapshots();
+      showToast(`${line.name} 已延伸至「${endSt.name}」`);
+    },
+    [
+      activeDepth,
+      activeLineId,
+      difficulty,
+      draftMode,
+      elevationMode,
+      handlePlaceStation,
+      lang,
+      pushDraftUndo,
+      showToast,
+      stationSize,
+      syncUiSnapshots,
+      trackStartStationId,
+    ]
+  );
+
+  const handleDeleteNode = useCallback(
+    (
+      target:
+        | { kind: 'segment_node'; segmentId: string; nodeId: string }
+        | { kind: 'station'; stationId: string }
+    ) => {
+      const sim = simDataRef.current;
+      if (target.kind === 'segment_node') {
+        const seg = sim.segments.find((s) => s.id === target.segmentId);
+        if (!seg) return;
+        if (draftMode) pushDraftUndo();
+        const ok = removeBendNodeFromSegment(
+          sim.map,
+          seg,
+          target.nodeId,
+          sim.stations,
+          sim.segments,
+          sim.lines,
+          difficulty
+        );
+        if (ok) {
+          routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+          soundEngine.playUiClick();
+          syncUiSnapshots();
+          showToast('已刪除線段彎曲節點');
+        }
+        return;
+      }
+
+      if (draftMode) pushDraftUndo();
+      const { removed, bridgedCount } = removeStationNodeFromNetwork(
+        sim,
+        target.stationId,
+        difficulty
+      );
+      if (!removed) return;
+      if (selectedStationId === target.stationId) {
+        setSelectedStationId(null);
+        setInspectorAnchor(null);
+      }
+      if (trackStartStationId === target.stationId) {
+        setTrackStartStationId(null);
+        setTrackWaypoint(null);
+      }
+      if (selectedSegmentId && !sim.segments.some((s) => s.id === selectedSegmentId)) {
+        setSelectedSegmentId(null);
+        setInspectorAnchor(null);
+      }
+      recomputeMapCoverage(sim.map, sim.stations);
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playUiClick();
+      syncUiSnapshots();
+      showToast(
+        bridgedCount > 0
+          ? `已刪除節點「${removed.name}」並自動銜接相鄰線段`
+          : `已移除節點「${removed.name}」`
+      );
+    },
+    [
+      difficulty,
+      draftMode,
+      pushDraftUndo,
+      selectedSegmentId,
+      selectedStationId,
+      showToast,
+      syncUiSnapshots,
+      trackStartStationId,
+    ]
+  );
+
+  const handleChangeSegmentDepth = useCallback(
+    (segmentId: string, depth: TrackDepth) => {
+      const sim = simDataRef.current;
+      const seg = sim.segments.find((s) => s.id === segmentId);
+      if (!seg || seg.depth === depth) return;
+      if (draftMode) pushDraftUndo();
+      seg.depth = depth;
+      seg.elevationPoints = undefined;
+      recomputeSegmentGeometry(sim.map, seg, sim.stations, sim.segments, sim.lines, difficulty);
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playUiClick();
+      syncUiSnapshots();
+      showToast(`線段埋深已調整為 ${depth}`);
+    },
+    [difficulty, draftMode, pushDraftUndo, showToast, syncUiSnapshots]
+  );
+
+  const handleResetSegmentCurve = useCallback(
+    (segmentId: string) => {
+      const sim = simDataRef.current;
+      const seg = sim.segments.find((s) => s.id === segmentId);
+      if (!seg) return;
+      const stA = sim.stations.find((s) => s.id === seg.fromStationId);
+      const stB = sim.stations.find((s) => s.id === seg.toStationId);
+      if (!stA || !stB) return;
+      if (draftMode) pushDraftUndo();
+      delete seg.nodes;
+      seg.controlX = (stA.x + stB.x) / 2;
+      seg.controlY = (stA.y + stB.y) / 2;
+      seg.elevationPoints = undefined;
+      recomputeSegmentGeometry(sim.map, seg, sim.stations, sim.segments, sim.lines, difficulty);
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playUiClick();
+      syncUiSnapshots();
+      showToast('已拉直該線段並清除中間節點');
+    },
+    [difficulty, draftMode, pushDraftUndo, showToast, syncUiSnapshots]
+  );
+
+  const handleDeleteSegment = useCallback(
+    (segmentId: string) => {
+      const sim = simDataRef.current;
+      if (draftMode) pushDraftUndo();
+      const removed = removeSegmentFromNetwork(sim, segmentId);
+      if (!removed) return;
+      if (selectedSegmentId === segmentId) {
+        setSelectedSegmentId(null);
+        setInspectorAnchor(null);
+      }
+      routerRef.current.rebuild(sim.stations, sim.segments, sim.lines);
+      soundEngine.playUiClick();
+      syncUiSnapshots();
+      showToast('已拆除此段軌道線段');
+    },
+    [draftMode, pushDraftUndo, selectedSegmentId, showToast, syncUiSnapshots]
   );
 
   const handleDemolishAt = useCallback(
@@ -2540,6 +3074,7 @@ export default function App() {
             activeDepth={elevationMode === 'elevated' ? 'EL' : activeDepth}
             activeLineId={activeLineId}
             selectedStationId={selectedStationId}
+            selectedSegmentId={selectedSegmentId}
             trackStartStationId={trackStartStationId}
             trackWaypoint={trackWaypoint}
             layers={layers}
@@ -2551,7 +3086,14 @@ export default function App() {
             onSelectSpawnPoint={(wx, wy) => void handleSelectSpawnPoint(wx, wy)}
             onPlaceStation={handlePlaceStation}
             onInsertStationOnSegment={handleInsertStationOnSegment}
-            onSelectStation={setSelectedStationId}
+            onSelectStation={handleSelectStationAnchor}
+            onSelectSegment={handleSelectSegmentAnchor}
+            onClearSelection={handleClearInspectors}
+            onMoveStation={handleMoveStation}
+            onMoveSegmentNode={handleMoveSegmentNode}
+            onAddSegmentNode={handleAddSegmentNode}
+            onExtendLineTail={handleExtendLineTail}
+            onDeleteNode={handleDeleteNode}
             onTrackClickStation={handleTrackClickStation}
             onTrackSetWaypoint={(x, y) => {
               setTrackWaypoint({ x, y });
@@ -2721,6 +3263,7 @@ export default function App() {
               </div>
             </>
           ) : (
+            <>
             <FloatingHud
               lang={lang}
               onChangeLang={setLang}
@@ -2779,7 +3322,7 @@ export default function App() {
               onCreateLine={handleCreateLine}
               onUpdateLine={handleUpdateLine}
               selectedStation={selectedStation}
-              onClearSelectedStation={() => setSelectedStationId(null)}
+              onClearSelectedStation={handleClearInspectors}
               onUpdateStation={handleUpdateStation}
               onUpgradeStation={handleUpgradeStation}
               onDevelopTod={handleDevelopStationTod}
@@ -2819,6 +3362,48 @@ export default function App() {
               onOpenMetroCircle={() => setMetroCircleOpen(true)}
               unreadCircleCount={unreadCircleCount}
             />
+
+          {/* Floating Contextual Station & Segment Popovers */}
+          <FloatingInspectors
+            lang={lang}
+            map={simDataRef.current.map}
+            difficulty={difficulty}
+            stations={stationsSnapshot}
+            segments={segmentsSnapshot}
+            lines={linesSnapshot}
+            selectedStationId={selectedStationId}
+            selectedSegmentId={selectedSegmentId}
+            anchor={inspectorAnchor}
+            onClose={handleClearInspectors}
+            onUpdateStation={handleUpdateStation}
+            onUpgradeStation={handleUpgradeStation}
+            onDevelopTod={handleDevelopStationTod}
+            onDeleteStation={handleDeleteStation}
+            onStartExtendFromStation={(stId) => {
+              const owningLine = linesSnapshot.find((l) => l.stationIds.includes(stId));
+              if (owningLine) setActiveLineId(owningLine.id);
+              setTool('track');
+              setTrackStartStationId(stId);
+              setTrackWaypoint(null);
+              handleClearInspectors();
+              const st = stationsSnapshot.find((s) => s.id === stId);
+              if (st) showToast(`已從「${st.name}」啟用延伸繪線（雙擊線尾或點擊下一站連線）`);
+            }}
+            onChangeSegmentDepth={handleChangeSegmentDepth}
+            onResetSegmentCurve={handleResetSegmentCurve}
+            onInsertStationOnSegment={(segId) => {
+              const seg = simDataRef.current.segments.find((s) => s.id === segId);
+              if (!seg) return;
+              const stA = simDataRef.current.stations.find((s) => s.id === seg.fromStationId);
+              const stB = simDataRef.current.stations.find((s) => s.id === seg.toStationId);
+              if (!stA || !stB) return;
+              const mid = evalSegmentPath(stA.x, stA.y, seg, stB.x, stB.y, 0.5);
+              handleInsertStationOnSegment(segId, 0.5, mid.x, mid.y);
+            }}
+            onDeleteSegment={handleDeleteSegment}
+            onSelectStation={(stId) => handleSelectStationAnchor(stId)}
+          />
+          </>
           )}
 
           {/* Clean Architectural Toast Notification */}
@@ -2887,8 +3472,8 @@ export default function App() {
         onUpdateLine={handleUpdateLine}
         onDeleteLine={handleDeleteLine}
         onFocusStation={(st) => {
-          setSelectedStationId(st.id);
           canvasHandleRef.current?.focusAt(st.x, st.y, 1.35);
+          handleSelectStationAnchor(st.id);
           setMetroCoreState((s) => ({ ...s, open: false }));
         }}
         onUpgradeStation={handleUpgradeStation}

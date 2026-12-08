@@ -14,6 +14,7 @@ import {
   StationSize,
   STATION_CONFIGS,
   ToolMode,
+  TrackControlNode,
   TrackDepth,
   TrackSegment,
   TransitLine,
@@ -23,6 +24,7 @@ import {
   computeSegmentElevationProfile,
   evalQuadraticBezier,
   evalSegmentElevationAt,
+  evalSegmentPath,
   findLockedDistrictAt,
   findNearestTrackSegment,
   getCityUnlockCost,
@@ -129,6 +131,7 @@ export interface MetroCanvasHandle {
   focusAt: (wx: number, wy: number, targetZoom?: number) => void;
   flyToLatLon: (lat: number, lon: number, zoom?: number) => void;
   fitNationalView: () => void;
+  projectWorld: (wx: number, wy: number) => { x: number; y: number };
 }
 
 interface MetroCanvasProps {
@@ -149,6 +152,7 @@ interface MetroCanvasProps {
   activeDepth: TrackDepth;
   activeLineId: string;
   selectedStationId: string | null;
+  selectedSegmentId: string | null;
   trackStartStationId: string | null;
   trackWaypoint: { x: number; y: number } | null;
   layers: LayerVisibility;
@@ -160,7 +164,29 @@ interface MetroCanvasProps {
   onSelectSpawnPoint?: (wx: number, wy: number) => void;
   onPlaceStation: (x: number, y: number) => void;
   onInsertStationOnSegment: (segmentId: string, t: number, wx: number, wy: number) => void;
-  onSelectStation: (id: string | null) => void;
+  onSelectStation: (id: string | null, sx?: number, sy?: number) => void;
+  onSelectSegment: (id: string | null, sx?: number, sy?: number) => void;
+  onClearSelection: () => void;
+  onMoveStation: (stationId: string, wx: number, wy: number, finalize: boolean) => void;
+  onMoveSegmentNode: (
+    segmentId: string,
+    nodeId: string,
+    wx: number,
+    wy: number,
+    finalize: boolean
+  ) => void;
+  onAddSegmentNode: (
+    segmentId: string,
+    t: number,
+    wx: number,
+    wy: number
+  ) => TrackControlNode | null;
+  onExtendLineTail: (wx: number, wy: number, targetStationId?: string | null) => void;
+  onDeleteNode: (
+    target:
+      | { kind: 'segment_node'; segmentId: string; nodeId: string }
+      | { kind: 'station'; stationId: string }
+  ) => void;
   onTrackClickStation: (stationId: string) => void;
   onTrackSetWaypoint: (x: number, y: number) => void;
   onDemolishAt: (worldX: number, worldY: number) => void;
@@ -1280,6 +1306,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       activeDepth,
       activeLineId,
       selectedStationId,
+      selectedSegmentId,
       trackStartStationId,
       trackWaypoint,
       layers,
@@ -1292,6 +1319,13 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       onPlaceStation,
       onInsertStationOnSegment,
       onSelectStation,
+      onSelectSegment,
+      onClearSelection,
+      onMoveStation,
+      onMoveSegmentNode,
+      onAddSegmentNode,
+      onExtendLineTail,
+      onDeleteNode,
       onTrackClickStation,
       onTrackSetWaypoint,
       onDemolishAt,
@@ -1317,6 +1351,57 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       null
     );
     const hoveredStationRef = useRef<string | null>(null);
+    const hoveredSegmentRef = useRef<string | null>(null);
+    const hoveredBendNodeRef = useRef<{ segmentId: string; nodeId: string } | null>(null);
+    const bendNodeHitboxesRef = useRef<
+      { segmentId: string; nodeId: string; sx: number; sy: number; color: string }[]
+    >([]);
+    const segmentScreenCacheRef = useRef<
+      { segmentId: string; lineId: string; pts: { x: number; y: number }[] }[]
+    >([]);
+    const dragStateRef = useRef<
+      | {
+          kind: 'station';
+          stationId: string;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        }
+      | {
+          kind: 'bend_node';
+          segmentId: string;
+          nodeId: string;
+          startClientX: number;
+          startClientY: number;
+          moved: boolean;
+        }
+      | null
+    >(null);
+    const pendingSegmentClickRef = useRef<{
+      segmentId: string;
+      sx: number;
+      sy: number;
+      startClientX: number;
+      startClientY: number;
+    } | null>(null);
+    const rightClickCandidateRef = useRef<
+      | {
+          kind: 'segment_node';
+          segmentId: string;
+          nodeId: string;
+          startClientX: number;
+          startClientY: number;
+        }
+      | {
+          kind: 'station';
+          stationId: string;
+          startClientX: number;
+          startClientY: number;
+        }
+      | null
+    >(null);
+    const [isHoveringNode, setIsHoveringNode] = useState(false);
+    const [isDraggingNode, setIsDraggingNode] = useState(false);
     const hoveredRoadRef = useRef<RoadSegment | null>(null);
     const lockedDistrictHitboxesRef = useRef<
       { kind: 'province' | 'city' | 'district'; id: string; x1: number; y1: number; x2: number; y2: number }[]
@@ -1353,6 +1438,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       activeDepth,
       activeLineId,
       selectedStationId,
+      selectedSegmentId,
       trackStartStationId,
       trackWaypoint,
       layers,
@@ -1371,6 +1457,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       activeDepth,
       activeLineId,
       selectedStationId,
+      selectedSegmentId,
       trackStartStationId,
       trackWaypoint,
       layers,
@@ -1830,6 +1917,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           });
         }
       },
+      projectWorld: (wx: number, wy: number) => projectWorldToScreen(wx, wy),
     }));
 
     useEffect(() => {
@@ -1873,15 +1961,70 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       };
     };
 
+    const getCurrentZoomRatio = (): number => {
+      const geo = simDataRef.current.map.geoBounds;
+      const mlMap = mlMapRef.current;
+      if (geo && mlMap) {
+        return Math.pow(2, mlMap.getZoom() - geo.defaultZoom);
+      }
+      return cameraRef.current.zoom;
+    };
+
+    const getStationScreenShiftY = (stObj: Station): number => {
+      if (!uiRef.current.is25D) return 0;
+      const zScale = Math.min(1.25, Math.max(0.65, getCurrentZoomRatio() * 0.85));
+      const absElevM =
+        getGroundElevationMeters(simDataRef.current.map, stObj.x, stObj.y) + stObj.elevationMeters;
+      return -(absElevM - 2) * 0.68 * zScale;
+    };
+
     const findStationNearScreen = (sx: number, sy: number, maxScreenDist = 18): Station | null => {
       let best: Station | null = null;
       let bestD = maxScreenDist;
       for (const st of simDataRef.current.stations) {
         const p = projectWorldToScreen(st.x, st.y);
-        const d = Math.hypot(p.x - sx, p.y - sy);
+        const py = p.y + getStationScreenShiftY(st);
+        const d = Math.hypot(p.x - sx, py - sy);
         if (d < bestD) {
           bestD = d;
           best = st;
+        }
+      }
+      return best;
+    };
+
+    const findBendNodeNearScreen = (
+      sx: number,
+      sy: number,
+      maxScreenDist = 13
+    ): { segmentId: string; nodeId: string; sx: number; sy: number } | null => {
+      let best: { segmentId: string; nodeId: string; sx: number; sy: number } | null = null;
+      let bestD = maxScreenDist;
+      for (const hb of bendNodeHitboxesRef.current) {
+        const d = Math.hypot(hb.sx - sx, hb.sy - sy);
+        if (d < bestD) {
+          bestD = d;
+          best = hb;
+        }
+      }
+      return best;
+    };
+
+    const findSegmentNearScreen = (
+      sx: number,
+      sy: number,
+      maxScreenDist = 12
+    ): { segmentId: string; lineId: string } | null => {
+      let best: { segmentId: string; lineId: string } | null = null;
+      let bestD = maxScreenDist;
+      for (const entry of segmentScreenCacheRef.current) {
+        const pts = entry.pts;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const d = distToSegment(sx, sy, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+          if (d < bestD) {
+            bestD = d;
+            best = { segmentId: entry.segmentId, lineId: entry.lineId };
+          }
         }
       }
       return best;
@@ -2926,6 +3069,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             }
 
             // 7. Track Segments & Glowing Metro Lines
+            segmentScreenCacheRef.current = [];
+            bendNodeHitboxesRef.current = [];
             const stationMap = new Map(st.stations.map((s) => [s.id, s]));
             const segMap = new Map<string, TrackSegment>();
             for (const seg of st.segments) {
@@ -2974,7 +3119,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 const evalSt0 = isReversed ? stB : stA;
                 const evalSt1 = isReversed ? stA : stB;
 
-                const curveSamples = 36;
+                const curveSamples = seg?.nodes && seg.nodes.length > 0 ? Math.max(36, seg.nodes.length * 14) : 36;
                 const screenPts: { x: number; y: number }[] = [];
                 const groundPts: { x: number; y: number }[] = [];
                 const clearances: number[] = [];
@@ -2983,15 +3128,17 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
 
                 for (let s = 0; s <= curveSamples; s++) {
                   const frac = s / curveSamples;
-                  const ptW = evalQuadraticBezier(
-                    stA.x + nx,
-                    stA.y + ny,
-                    cx,
-                    cy,
-                    stB.x + nx,
-                    stB.y + ny,
-                    frac
-                  );
+                  const ptW = seg
+                    ? evalSegmentPath(stA.x, stA.y, seg, stB.x, stB.y, frac, isReversed, nx, ny)
+                    : evalQuadraticBezier(
+                        stA.x + nx,
+                        stA.y + ny,
+                        cx,
+                        cy,
+                        stB.x + nx,
+                        stB.y + ny,
+                        frac
+                      );
                   const sp = proj(ptW.x, ptW.y);
                   const ev = evalSegmentElevationAt(
                     st.map,
@@ -3008,12 +3155,38 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                 }
                 if (screenPts.some((p) => !isSaneScreenPt(p))) continue;
 
+                if (seg && !dimmed) {
+                  segmentScreenCacheRef.current.push({
+                    segmentId: seg.id,
+                    lineId: line.id,
+                    pts: screenPts,
+                  });
+                }
+
+                const isSelectedSeg = Boolean(seg && seg.id === st.selectedSegmentId);
+                const isHoveredSeg = Boolean(seg && seg.id === hoveredSegmentRef.current);
+
                 const coreWidth =
                   (line.id === st.activeLineId ? 5.0 : 3.8) *
                   Math.min(1.35, Math.max(0.8, zoomRatio * 0.9));
 
                 ctx.save();
                 ctx.globalAlpha = dimmed ? 0.14 : seg?.isDraft ? 0.78 : 1;
+
+                // Segment selection / hover highlight halo
+                if ((isSelectedSeg || isHoveredSeg) && !dimmed) {
+                  ctx.beginPath();
+                  screenPts.forEach((p, idx) =>
+                    idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)
+                  );
+                  ctx.strokeStyle = isSelectedSeg
+                    ? 'rgba(37, 99, 235, 0.45)'
+                    : 'rgba(56, 189, 248, 0.36)';
+                  ctx.lineWidth = coreWidth + 7.5;
+                  ctx.lineCap = 'round';
+                  ctx.lineJoin = 'round';
+                  ctx.stroke();
+                }
 
                 // In 2.5D mode, draw viaduct ground shadow + concrete T-piers + box-girder deck for elevated spans, portal ramps & tunnel casing
                 if (st.is25D && !dimmed && maxClearanceM > 2.5) {
@@ -3154,8 +3327,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                   ctx.beginPath();
                   ctx.roundRect(mid.x - pillW / 2, mid.y - 8, pillW, 15, 3);
                   ctx.fill();
-                  ctx.strokeStyle = line.color;
-                  ctx.lineWidth = 1.1;
+                  ctx.strokeStyle = isSelectedSeg ? '#2563EB' : line.color;
+                  ctx.lineWidth = isSelectedSeg ? 1.8 : 1.1;
                   ctx.stroke();
                   ctx.fillStyle = isDarkMap ? '#E2E8F0' : '#0F172A';
                   ctx.textAlign = 'center';
@@ -3163,6 +3336,71 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
                   ctx.fillText(pillLabel, mid.x, mid.y);
                 }
 
+                // Collect editable bend-node handles along this segment
+                if (seg && !dimmed && seg.nodes && seg.nodes.length > 0) {
+                  const nodeCount = seg.nodes.length;
+                  const orderedNodes = isReversed ? [...seg.nodes].reverse() : seg.nodes;
+                  for (let ni = 0; ni < nodeCount; ni++) {
+                    const bNode = orderedNodes[ni];
+                    const approxFrac = (ni + 1) / (nodeCount + 1);
+                    const ev = evalSegmentElevationAt(
+                      st.map,
+                      evalSt0,
+                      evalSt1,
+                      seg,
+                      isReversed ? 1 - approxFrac : approxFrac
+                    );
+                    const nsp = proj(bNode.x + nx, bNode.y + ny);
+                    const nodeScreenPt = { x: nsp.x, y: nsp.y + getElevScreenShiftY(ev.absElevM) };
+                    if (isSaneScreenPt(nodeScreenPt)) {
+                      bendNodeHitboxesRef.current.push({
+                        segmentId: seg.id,
+                        nodeId: bNode.id,
+                        sx: nodeScreenPt.x,
+                        sy: nodeScreenPt.y,
+                        color: line.color,
+                      });
+                    }
+                  }
+                }
+
+                ctx.restore();
+              }
+            }
+
+            // 7b. Render editable spline bend-node handles
+            if (bendNodeHitboxesRef.current.length > 0) {
+              for (const hb of bendNodeHitboxesRef.current) {
+                const isHoveredNode =
+                  hoveredBendNodeRef.current?.segmentId === hb.segmentId &&
+                  hoveredBendNodeRef.current?.nodeId === hb.nodeId;
+                const isDraggingThis =
+                  dragStateRef.current?.kind === 'bend_node' &&
+                  dragStateRef.current.segmentId === hb.segmentId &&
+                  dragStateRef.current.nodeId === hb.nodeId;
+                const activeGrip = isHoveredNode || isDraggingThis;
+                const r = activeGrip ? 6.8 : 5.2;
+
+                ctx.save();
+                if (activeGrip) {
+                  ctx.beginPath();
+                  ctx.arc(hb.sx, hb.sy, r + 4, 0, Math.PI * 2);
+                  ctx.strokeStyle = isDraggingThis ? '#FACC15' : '#38BDF8';
+                  ctx.lineWidth = 2;
+                  ctx.stroke();
+                }
+                ctx.beginPath();
+                ctx.arc(hb.sx, hb.sy, r, 0, Math.PI * 2);
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fill();
+                ctx.strokeStyle = hb.color;
+                ctx.lineWidth = 2.2;
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.arc(hb.sx, hb.sy, 2.0, 0, Math.PI * 2);
+                ctx.fillStyle = isDraggingThis ? '#D97706' : hb.color;
+                ctx.fill();
                 ctx.restore();
               }
             }
@@ -3759,7 +3997,45 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
     const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
       const { wx, wy, sx, sy } = screenToWorld(e.clientX, e.clientY);
 
-      if (e.button === 1 || e.button === 2) {
+      if (e.button === 2) {
+        if (!selectingSpawn && (tool === 'select' || tool === 'track')) {
+          const hitBend = findBendNodeNearScreen(sx, sy, 13);
+          if (hitBend) {
+            rightClickCandidateRef.current = {
+              kind: 'segment_node',
+              segmentId: hitBend.segmentId,
+              nodeId: hitBend.nodeId,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+            };
+            return;
+          }
+          const hitStation = findStationNearScreen(sx, sy, 20);
+          if (hitStation) {
+            rightClickCandidateRef.current = {
+              kind: 'station',
+              stationId: hitStation.id,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+            };
+            return;
+          }
+        }
+        rightClickCandidateRef.current = null;
+        isPanningRef.current = true;
+        panStartRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+          camX: cameraRef.current.x,
+          camY: cameraRef.current.y,
+          moved: false,
+        };
+        return;
+      }
+
+      if (e.button === 1) {
         isPanningRef.current = true;
         panStartRef.current = {
           x: e.clientX,
@@ -3813,11 +4089,50 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         return;
       }
 
-      if (tool === 'select') {
-        const hit = findStationNearScreen(sx, sy, 20);
-        if (hit) {
-          onSelectStation(hit.id);
-        } else {
+      if (tool === 'select' || tool === 'track') {
+        // 1. Bend node handles take highest priority for direct dragging
+        const hitBend = findBendNodeNearScreen(sx, sy, 13);
+        if (hitBend) {
+          pendingSegmentClickRef.current = null;
+          dragStateRef.current = {
+            kind: 'bend_node',
+            segmentId: hitBend.segmentId,
+            nodeId: hitBend.nodeId,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            moved: false,
+          };
+          return;
+        }
+
+        // 2. Station nodes (click selects or connects; drag moves position smoothly)
+        const hitStation = findStationNearScreen(sx, sy, 20);
+        if (hitStation) {
+          pendingSegmentClickRef.current = null;
+          if (tool === 'track' && trackStartStationId) {
+            onTrackClickStation(hitStation.id);
+            return;
+          }
+          dragStateRef.current = {
+            kind: 'station',
+            stationId: hitStation.id,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            moved: false,
+          };
+          return;
+        }
+
+        // 3. Track segment click (wait until pointerup without drag so map panning still works)
+        const hitSeg = findSegmentNearScreen(sx, sy, 12);
+        if (hitSeg && (tool === 'select' || !trackStartStationId)) {
+          pendingSegmentClickRef.current = {
+            segmentId: hitSeg.segmentId,
+            sx,
+            sy,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+          };
           isPanningRef.current = true;
           panStartRef.current = {
             x: e.clientX,
@@ -3828,14 +4143,33 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             camY: cameraRef.current.y,
             moved: false,
           };
+          return;
         }
+
+        if (tool === 'track' && trackStartStationId) {
+          onTrackSetWaypoint(wx, wy);
+          hoverWorldRef.current = { x: wx, y: wy, screenX: sx, screenY: sy };
+          return;
+        }
+
+        // 4. Empty space: pan on drag, or clear popovers on click
+        isPanningRef.current = true;
+        panStartRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+          camX: cameraRef.current.x,
+          camY: cameraRef.current.y,
+          moved: false,
+        };
         return;
       }
 
       if (tool === 'station') {
         const near = findStationNearScreen(sx, sy, 13);
         if (near) {
-          onSelectStation(near.id);
+          onSelectStation(near.id, sx, sy);
         } else {
           const p0 = projectWorldToScreen(wx, wy);
           const p1 = projectWorldToScreen(wx + 0.25, wy);
@@ -3856,15 +4190,6 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         return;
       }
 
-      if (tool === 'track') {
-        const hit = findStationNearScreen(sx, sy, 22);
-        if (hit) {
-          onTrackClickStation(hit.id);
-        } else if (trackStartStationId) {
-          onTrackSetWaypoint(wx, wy);
-        }
-      }
-
       hoverWorldRef.current = { x: wx, y: wy, screenX: sx, screenY: sy };
     };
 
@@ -3872,11 +4197,55 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       const { wx, wy, sx, sy } = screenToWorld(e.clientX, e.clientY);
       hoverWorldRef.current = { x: wx, y: wy, screenX: sx, screenY: sy };
 
-      const hit = findStationNearScreen(sx, sy, 20);
+      if (rightClickCandidateRef.current) {
+        const cand = rightClickCandidateRef.current;
+        if (Math.hypot(e.clientX - cand.startClientX, e.clientY - cand.startClientY) > 6) {
+          rightClickCandidateRef.current = null;
+        }
+      }
+
+      if (dragStateRef.current) {
+        const drag = dragStateRef.current;
+        const distPx = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
+        const threshold = drag.kind === 'bend_node' ? 2 : 4;
+        if (distPx > threshold) {
+          drag.moved = true;
+          setIsDraggingNode((prev) => (prev ? prev : true));
+        }
+        if (drag.moved) {
+          if (drag.kind === 'station') {
+            onMoveStation(drag.stationId, wx, wy, false);
+          } else {
+            onMoveSegmentNode(drag.segmentId, drag.nodeId, wx, wy, false);
+          }
+        }
+        return;
+      }
+
+      if (pendingSegmentClickRef.current) {
+        const pClick = pendingSegmentClickRef.current;
+        if (Math.hypot(e.clientX - pClick.startClientX, e.clientY - pClick.startClientY) > 5) {
+          pendingSegmentClickRef.current = null;
+        }
+      }
+
+      const hitBend = findBendNodeNearScreen(sx, sy, 13);
+      hoveredBendNodeRef.current = hitBend
+        ? { segmentId: hitBend.segmentId, nodeId: hitBend.nodeId }
+        : null;
+
+      const hit = hitBend ? null : findStationNearScreen(sx, sy, 20);
       hoveredStationRef.current = hit ? hit.id : null;
 
+      const hitSeg =
+        !hitBend && !hit && !isPanningRef.current ? findSegmentNearScreen(sx, sy, 12) : null;
+      hoveredSegmentRef.current = hitSeg ? hitSeg.segmentId : null;
+
+      const hoveringNode = Boolean(hitBend || hit || hitSeg);
+      setIsHoveringNode((prev) => (prev === hoveringNode ? prev : hoveringNode));
+
       let hitLockedBadge: { id: string; x1: number; y1: number; x2: number; y2: number } | undefined;
-      if (!hit) {
+      if (!hit && !hitBend) {
         for (let i = lockedDistrictHitboxesRef.current.length - 1; i >= 0; i--) {
           const b = lockedDistrictHitboxesRef.current[i];
           if (sx >= b.x1 && sx <= b.x2 && sy >= b.y1 && sy <= b.y2) {
@@ -3912,7 +4281,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       const hoveringDist = Boolean(hitLockedBadge);
       setIsHoveringDistrict((prev) => (prev === hoveringDist ? prev : hoveringDist));
 
-      if (!hit && tool === 'select' && !isPanningRef.current) {
+      if (!hit && !hitBend && !hitSeg && tool === 'select' && !isPanningRef.current) {
         let bestRoad: RoadSegment | null = null;
         let bestDist = 10;
         for (const r of simDataRef.current.map.roads) {
@@ -4009,13 +4378,124 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
     };
 
     const handlePointerUp = (e?: React.PointerEvent<HTMLCanvasElement>) => {
+      if (rightClickCandidateRef.current) {
+        const cand = rightClickCandidateRef.current;
+        rightClickCandidateRef.current = null;
+        if (e && e.button === 2) {
+          const moved =
+            Math.hypot(e.clientX - cand.startClientX, e.clientY - cand.startClientY) > 6;
+          if (!moved) {
+            if (cand.kind === 'segment_node') {
+              onDeleteNode({
+                kind: 'segment_node',
+                segmentId: cand.segmentId,
+                nodeId: cand.nodeId,
+              });
+            } else {
+              onDeleteNode({ kind: 'station', stationId: cand.stationId });
+            }
+          }
+        }
+        isPanningRef.current = false;
+        return;
+      }
+
+      if (dragStateRef.current) {
+        const drag = dragStateRef.current;
+        dragStateRef.current = null;
+        setIsDraggingNode(false);
+        const coords = e ? screenToWorld(e.clientX, e.clientY) : null;
+        if (drag.moved && coords) {
+          if (drag.kind === 'station') {
+            onMoveStation(drag.stationId, coords.wx, coords.wy, true);
+          } else {
+            onMoveSegmentNode(drag.segmentId, drag.nodeId, coords.wx, coords.wy, true);
+          }
+        } else if (!drag.moved) {
+          if (drag.kind === 'station') {
+            if (tool === 'select') {
+              onSelectStation(drag.stationId, coords?.sx, coords?.sy);
+            } else if (tool === 'track') {
+              onTrackClickStation(drag.stationId);
+            }
+          }
+        }
+        isPanningRef.current = false;
+        return;
+      }
+
+      if (pendingSegmentClickRef.current) {
+        const pending = pendingSegmentClickRef.current;
+        pendingSegmentClickRef.current = null;
+        if (!panStartRef.current.moved) {
+          onSelectSegment(pending.segmentId, pending.sx, pending.sy);
+        }
+        isPanningRef.current = false;
+        return;
+      }
+
       if (selectingSpawn && isPanningRef.current && !panStartRef.current.moved && e && e.button === 0) {
         const { wx, wy } = screenToWorld(e.clientX, e.clientY);
         onSelectSpawnPoint?.(wx, wy);
       } else if (isPanningRef.current && !panStartRef.current.moved && tool === 'select') {
-        onSelectStation(null);
+        onClearSelection();
       }
       isPanningRef.current = false;
+    };
+
+    const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+      if (selectingSpawn || (tool !== 'select' && tool !== 'track')) return;
+      e.preventDefault();
+      pendingSegmentClickRef.current = null;
+      isPanningRef.current = false;
+      dragStateRef.current = null;
+
+      const { wx, wy, sx, sy } = screenToWorld(e.clientX, e.clientY);
+      const hitStation = findStationNearScreen(sx, sy, 20);
+      if (hitStation) {
+        onClearSelection();
+        onExtendLineTail(hitStation.x, hitStation.y, hitStation.id);
+        return;
+      }
+
+      const hitBend = findBendNodeNearScreen(sx, sy, 13);
+      if (hitBend) {
+        return;
+      }
+
+      const p0 = projectWorldToScreen(wx, wy);
+      const p1 = projectWorldToScreen(wx + 0.25, wy);
+      const pxScale = Math.max(0.2, Math.hypot(p1.x - p0.x, p1.y - p0.y) / 0.25);
+      let snap = findNearestTrackSegment(
+        wx,
+        wy,
+        simDataRef.current.stations,
+        simDataRef.current.segments,
+        20 / pxScale
+      );
+      if (!snap) {
+        const hitSeg = findSegmentNearScreen(sx, sy, 16);
+        if (hitSeg) {
+          const matched = simDataRef.current.segments.find((s) => s.id === hitSeg.segmentId);
+          if (matched) {
+            snap = findNearestTrackSegment(
+              wx,
+              wy,
+              simDataRef.current.stations,
+              [matched],
+              160 / pxScale
+            );
+          }
+        }
+      }
+      if (snap) {
+        onClearSelection();
+        onAddSegmentNode(snap.segment.id, snap.t, snap.point.x, snap.point.y);
+        return;
+      }
+
+      onClearSelection();
+      onExtendLineTail(wx, wy, null);
     };
 
     const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -4083,9 +4563,13 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
+            onDoubleClick={handleDoubleClick}
             onPointerLeave={() => {
               handlePointerUp();
               hoveredDistrictRef.current = null;
+              hoveredSegmentRef.current = null;
+              hoveredBendNodeRef.current = null;
+              setIsHoveringNode(false);
               if (prevHoveredRegionRef.current && mlMapRef.current?.getSource('city-regions-geojson')) {
                 try {
                   mlMapRef.current.setFeatureState(
@@ -4101,7 +4585,10 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
               setHoveredRoadTooltip(null);
             }}
             onWheel={handleWheel}
-            onContextMenu={(e) => e.preventDefault()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
             style={{
               position: 'absolute',
               inset: 0,
@@ -4111,7 +4598,9 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
             className={`z-10 block ${
               selectingSpawn
                 ? 'cursor-pointer active:cursor-grabbing'
-                : isHoveringDistrict
+                : isDraggingNode
+                ? 'cursor-grabbing'
+                : isHoveringNode || isHoveringDistrict
                 ? 'cursor-pointer'
                 : tool === 'station' || tool === 'track' || tool === 'demolish'
                 ? 'cursor-crosshair'
