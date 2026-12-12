@@ -185,7 +185,7 @@ export function getEsriDarkGrayStyle(): StyleSpecification {
 /**
  * Pure GeoJSON vector river & crisp light cartographic background fallback style (zero external tile dependencies)
  */
-export function getPureCanvasGeoStyle(): StyleSpecification {
+export function getPureCanvasGeoStyle(isDark = false): StyleSpecification {
   return {
     version: 8,
     sources: {},
@@ -194,7 +194,7 @@ export function getPureCanvasGeoStyle(): StyleSpecification {
         id: 'pure-light-bg',
         type: 'background',
         paint: {
-          'background-color': '#DCE9F5',
+          'background-color': isDark ? '#091526' : '#CFE1F1',
         },
       },
     ],
@@ -280,9 +280,12 @@ export interface RiverGeoJsonCollection {
   }>;
 }
 
-const riversGeoJsonCache = new WeakMap<CityMap, RiverGeoJsonCollection>();
-const waterPolysGeoJsonCache = new WeakMap<CityMap, RiverGeoJsonCollection>();
-const pureLandGeoJsonCache = new WeakMap<CityMap, { distCount: number; data: GeoJsonMultiPolygonCollection }>();
+const riversGeoJsonCache = new WeakMap<CityMap, { sig: string; data: RiverGeoJsonCollection }>();
+const waterPolysGeoJsonCache = new WeakMap<
+  CityMap,
+  { ref: CityMap['waterPolygons']; len: number; data: RiverGeoJsonCollection }
+>();
+const pureLandGeoJsonCache = new WeakMap<CityMap, { sig: string; data: GeoJsonMultiPolygonCollection }>();
 
 export interface RoadGeoJsonCollection {
   type: 'FeatureCollection';
@@ -302,8 +305,12 @@ export function buildCityRiversGeoJson(map: CityMap): RiverGeoJsonCollection {
   if (!map.geoBounds) {
     return { type: 'FeatureCollection', features: [] };
   }
+  const activeIds = map.rivers
+    .filter((rv) => !rv.skipPolylineWaterCheck)
+    .map((rv) => rv.id)
+    .join(',');
   const cached = riversGeoJsonCache.get(map);
-  if (cached) return cached;
+  if (cached && cached.sig === activeIds) return cached.data;
   const geo = map.geoBounds;
   const features = map.rivers
     .filter((rv) => !rv.skipPolylineWaterCheck)
@@ -323,7 +330,7 @@ export function buildCityRiversGeoJson(map: CityMap): RiverGeoJsonCollection {
     .filter((f): f is NonNullable<typeof f> => f !== null);
 
   const res: RiverGeoJsonCollection = { type: 'FeatureCollection', features };
-  riversGeoJsonCache.set(map, res);
+  riversGeoJsonCache.set(map, { sig: activeIds, data: res });
   return res;
 }
 
@@ -345,12 +352,19 @@ export function buildPureLandGeoJson(map: CityMap): GeoJsonMultiPolygonCollectio
   if (!map.geoBounds) {
     return { type: 'FeatureCollection', features: [] };
   }
+  const provCount = map.provinces?.length ?? 0;
+  const cityCount = map.cities?.length ?? 0;
+  const distCount = map.districts.length;
+  const sampleJsPts = map.districts[16]?.polygons?.[0]?.length ?? 0;
+  const sampleProvPts = map.provinces?.[0]?.polygons?.[0]?.length ?? 0;
+  const sig = `${provCount}_${cityCount}_${distCount}_${sampleJsPts}_${sampleProvPts}`;
   const cached = pureLandGeoJsonCache.get(map);
-  if (cached && cached.distCount === map.districts.length) {
+  if (cached && cached.sig === sig) {
     return cached.data;
   }
   const geo = map.geoBounds;
   const features: GeoJsonMultiPolygonFeature[] = [];
+
   for (const d of map.districts) {
     const rings = d.polygons ?? (d.polygon ? [d.polygon] : []);
     const polyCoords: number[][][][] = [];
@@ -368,8 +382,27 @@ export function buildPureLandGeoJson(map: CityMap): GeoJsonMultiPolygonCollectio
       },
     });
   }
+
+  for (const p of map.provinces ?? []) {
+    if (p.loaded || !p.polygons || p.polygons.length === 0) continue;
+    const polyCoords: number[][][][] = [];
+    for (const r of p.polygons) {
+      const closed = closeWorldRingToLonLat(r, geo, map.width, map.height);
+      if (closed) polyCoords.push([closed]);
+    }
+    if (polyCoords.length === 0) continue;
+    features.push({
+      type: 'Feature',
+      properties: { id: p.id, name: p.name },
+      geometry: {
+        type: 'MultiPolygon',
+        coordinates: polyCoords,
+      },
+    });
+  }
+
   const data: GeoJsonMultiPolygonCollection = { type: 'FeatureCollection', features };
-  pureLandGeoJsonCache.set(map, { distCount: map.districts.length, data });
+  pureLandGeoJsonCache.set(map, { sig, data });
   return data;
 }
 
@@ -378,23 +411,32 @@ export function buildWaterPolygonsGeoJson(map: CityMap): RiverGeoJsonCollection 
     return { type: 'FeatureCollection', features: [] };
   }
   const cached = waterPolysGeoJsonCache.get(map);
-  if (cached) return cached;
+  if (cached && cached.ref === map.waterPolygons && cached.len === map.waterPolygons.length) {
+    return cached.data;
+  }
   const geo = map.geoBounds;
   const features: RiverGeoJsonCollection['features'] = [];
   for (const wp of map.waterPolygons) {
-    const coords = closeWorldRingToLonLat(wp.points, geo, map.width, map.height);
-    if (!coords) continue;
+    const outer = closeWorldRingToLonLat(wp.points, geo, map.width, map.height);
+    if (!outer) continue;
+    const rings: number[][][] = [outer];
+    if (wp.holes && wp.holes.length > 0) {
+      for (const h of wp.holes) {
+        const holeCoords = closeWorldRingToLonLat(h, geo, map.width, map.height);
+        if (holeCoords) rings.push(holeCoords);
+      }
+    }
     features.push({
       type: 'Feature',
       properties: { id: wp.id, name: wp.id },
       geometry: {
         type: 'Polygon',
-        coordinates: [coords],
+        coordinates: rings,
       },
     });
   }
   const res: RiverGeoJsonCollection = { type: 'FeatureCollection', features };
-  waterPolysGeoJsonCache.set(map, res);
+  waterPolysGeoJsonCache.set(map, { ref: map.waterPolygons, len: map.waterPolygons.length, data: res });
   return res;
 }
 
@@ -2152,7 +2194,6 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
     }
   }
 
-  const landSmooth = smoothGrid5Tap(landRaw, cols, rows, 3);
   const deltaSmooth = smoothGrid5Tap(deltaRaw, cols, rows, 3);
 
   const useHiRes = worldpopHiResCache !== null;
@@ -2160,9 +2201,8 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
   const baseW = useHiRes ? WORLDPOP_HI_WIDTH : WORLDPOP_CELL_COLS;
   const baseH = useHiRes ? WORLDPOP_HI_HEIGHT : WORLDPOP_CELL_ROWS;
 
-  // MapLibre already applies GPU bilinear resampling ('raster-resampling': 'linear'),
-  // so 2x upscaling (424x624) gives identical visual smoothness at 4x faster encode/upload speed.
-  const upScale = 2;
+  // 4x upscaling (848x1248, ~790m/px) paired with vector coastline & river/lake masking
+  const upScale = 4;
   const outW = cols * upScale;
   const outH = rows * upScale;
   const canvas = document.createElement('canvas');
@@ -2171,6 +2211,73 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
+  let vectorMaskData: Uint8ClampedArray | null = null;
+  if (cityMap.districts.length > 0 && cityMap.width > 0 && cityMap.height > 0) {
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = outW;
+    maskCanvas.height = outH;
+    const maskCtx = maskCanvas.getContext('2d');
+    if (maskCtx) {
+      const sx = outW / cityMap.width;
+      const sy = outH / cityMap.height;
+      maskCtx.clearRect(0, 0, outW, outH);
+      maskCtx.fillStyle = '#ffffff';
+
+      const traceWorldRing = (ring: { x: number; y: number }[]) => {
+        if (ring.length < 3) return;
+        maskCtx.moveTo(ring[0].x * sx, ring[0].y * sy);
+        for (let i = 1; i < ring.length; i++) {
+          maskCtx.lineTo(ring[i].x * sx, ring[i].y * sy);
+        }
+        maskCtx.closePath();
+      };
+
+      maskCtx.beginPath();
+      for (const d of cityMap.districts) {
+        const rings = d.polygons ?? (d.polygon ? [d.polygon] : []);
+        for (const ring of rings) traceWorldRing(ring);
+      }
+      for (const p of cityMap.provinces ?? []) {
+        if (p.loaded || !p.polygons) continue;
+        for (const ring of p.polygons) traceWorldRing(ring);
+      }
+      maskCtx.fill();
+
+      // Carve out inland lakes and variable-width rivers/estuaries cleanly (preserving inner islands via evenodd)
+      maskCtx.globalCompositeOperation = 'destination-out';
+      for (const wp of cityMap.waterPolygons ?? []) {
+        maskCtx.beginPath();
+        traceWorldRing(wp.points);
+        if (wp.holes && wp.holes.length > 0) {
+          for (const h of wp.holes) traceWorldRing(h);
+        }
+        maskCtx.fill('evenodd');
+      }
+      maskCtx.beginPath();
+      for (const rv of cityMap.rivers) {
+        if (rv.skipPolylineWaterCheck) continue;
+        const poly = riverPathToPolygonRing(rv);
+        if (poly.length >= 3) traceWorldRing(poly);
+      }
+      maskCtx.fill();
+      maskCtx.globalCompositeOperation = 'source-over';
+
+      const featherCanvas = document.createElement('canvas');
+      featherCanvas.width = outW;
+      featherCanvas.height = outH;
+      const fCtx = featherCanvas.getContext('2d');
+      if (fCtx) {
+        fCtx.filter = 'blur(1.1px)';
+        fCtx.drawImage(maskCanvas, 0, 0);
+        fCtx.filter = 'none';
+        vectorMaskData = fCtx.getImageData(0, 0, outW, outH).data;
+      } else {
+        vectorMaskData = maskCtx.getImageData(0, 0, outW, outH).data;
+      }
+    }
+  }
+
+  const landSmooth = vectorMaskData ? null : smoothGrid5Tap(landRaw, cols, rows, 3);
   const img = ctx.createImageData(outW, outH);
   const px = img.data;
 
@@ -2178,18 +2285,24 @@ export function buildPopulationHeatmapCanvas(cityMap: CityMap): HTMLCanvasElemen
     const vNorm = (oy + 0.5) / outH;
     for (let ox = 0; ox < outW; ox++) {
       const uNorm = (ox + 0.5) / outW;
+      const outIdx = (oy * outW + ox) * 4;
 
-      const landFrac = sampleBilinear(landSmooth, cols, rows, uNorm, vNorm);
-      if (landFrac <= 0.04) continue;
+      let coastFade = 1;
+      if (vectorMaskData) {
+        const maskAlpha = vectorMaskData[outIdx + 3];
+        if (maskAlpha <= 6) continue;
+        coastFade = maskAlpha / 255;
+      } else if (landSmooth) {
+        const landFrac = sampleBilinear(landSmooth, cols, rows, uNorm, vNorm);
+        if (landFrac <= 0.04) continue;
+        coastFade = Math.min(1, Math.max(0, (landFrac - 0.04) * 1.45));
+      }
 
       const baseNorm = sampleBilinear(baseGrid, baseW, baseH, uNorm, vNorm);
       const todDelta = sampleBilinear(deltaSmooth, cols, rows, uNorm, vNorm);
       const norm = Math.max(0, Math.min(1, baseNorm + Math.min(0.28, todDelta / 2600)));
 
       const lutIdx = Math.min(255, Math.max(0, Math.round(norm * 255))) * 4;
-      const outIdx = (oy * outW + ox) * 4;
-
-      const coastFade = Math.min(1, Math.max(0, (landFrac - 0.04) * 1.45));
       px[outIdx] = POP_HEATMAP_LUT[lutIdx];
       px[outIdx + 1] = POP_HEATMAP_LUT[lutIdx + 1];
       px[outIdx + 2] = POP_HEATMAP_LUT[lutIdx + 2];

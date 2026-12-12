@@ -298,3 +298,126 @@ export async function ensureProvinceChunkLoaded(
   prov.loaded = true;
   return true;
 }
+
+export interface ExactYrdWaterPoly {
+  id: string;
+  name: string;
+  points: [number, number][];
+  holes?: [number, number][][];
+}
+
+interface ExactProvinceChunkPayload extends ProvinceChunkPayload {
+  provinceRings?: [number, number][][];
+}
+
+let exactYrdWaterPromise: Promise<ExactYrdWaterPoly[] | null> | null = null;
+const exactYrdUpgradedMaps = new WeakSet<CityMap>();
+
+export function fetchExactYrdWaterPolygons(): Promise<ExactYrdWaterPoly[] | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (!exactYrdWaterPromise) {
+    exactYrdWaterPromise = fetch('/geo/yrd_water_exact.json')
+      .then((res) => (res.ok ? (res.json() as Promise<ExactYrdWaterPoly[]>) : null))
+      .catch(() => null);
+  }
+  return exactYrdWaterPromise;
+}
+
+export async function upgradeExactYrdData(
+  map: CityMap,
+  onAfterCellsUpgrade?: (map: CityMap) => void
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !map.geoBounds || exactYrdUpgradedMaps.has(map)) {
+    return false;
+  }
+
+  const [jsChunk, zjChunk, regWater] = await Promise.all([
+    fetchProvinceChunk('320000') as Promise<ExactProvinceChunkPayload | null>,
+    fetchProvinceChunk('330000') as Promise<ExactProvinceChunkPayload | null>,
+    fetchExactYrdWaterPolygons(),
+  ]);
+
+  const geo = map.geoBounds;
+  let changed = false;
+
+  const projectRings = (rings: [number, number][][]) =>
+    rings.map((ring) => ring.map(([la, lo]) => latLonToWorld(la, lo, geo, map.width, map.height)));
+
+  for (const chunk of [jsChunk, zjChunk]) {
+    if (!chunk) continue;
+
+    if (chunk.provinceRings && chunk.provinceRings.length > 0 && map.provinces) {
+      const prov = map.provinces.find(
+        (p) => p.id === chunk.provinceId || p.adcode === chunk.adcode
+      );
+      if (prov) {
+        prov.polygons = projectRings(chunk.provinceRings);
+        changed = true;
+      }
+    }
+
+    if (map.cities && chunk.cities.length > 0) {
+      const byCityId = new Map(chunk.cities.map((c) => [c.id, c]));
+      for (const city of map.cities) {
+        const src = byCityId.get(city.id);
+        if (src && src.rings.length > 0) {
+          city.polygons = projectRings(src.rings);
+          changed = true;
+        }
+      }
+    }
+
+    if (chunk.districts.length > 0) {
+      const byDistId = new Map(chunk.districts.map((d) => [d.id, d]));
+      for (const dist of map.districts) {
+        const src = byDistId.get(dist.id);
+        if (src && src.rings.length > 0) {
+          const projected = projectRings(src.rings);
+          dist.polygons = projected;
+          dist.polygon = projected[0];
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (regWater && regWater.length > 0) {
+    // Preserve exact synchronous Shanghai Huangpu & Suzhou Creek polygons, replace lakes/Yangtze/Qiantang with sub-meter regional polygons
+    const preservedShRivers = (map.waterPolygons ?? []).filter(
+      (w) => w.id.startsWith('river_huangpu') || w.id.startsWith('river_suzhou')
+    );
+    const projectedRegional = regWater.map((w) => ({
+      id: w.id,
+      name: w.name,
+      points: w.points.map(([la, lo]) => latLonToWorld(la, lo, geo, map.width, map.height)),
+      ...(w.holes && w.holes.length > 0
+        ? {
+            holes: w.holes.map((h) =>
+              h.map(([la, lo]) => latLonToWorld(la, lo, geo, map.width, map.height))
+            ),
+          }
+        : {}),
+    }));
+
+    map.waterPolygons = [...preservedShRivers, ...projectedRegional];
+
+    const hasYangtze = regWater.some((w) => w.id.startsWith('river_yangtze'));
+    const hasQiantang = regWater.some((w) => w.id.startsWith('river_qiandao'));
+    for (const rv of map.rivers) {
+      if (hasYangtze && (rv.id === 'rv_cj' || rv.id === 'rv_cj_north')) {
+        rv.skipPolylineWaterCheck = true;
+      }
+      if (hasQiantang && rv.id === 'rv_qt') {
+        rv.skipPolylineWaterCheck = true;
+      }
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    exactYrdUpgradedMaps.add(map);
+    onAfterCellsUpgrade?.(map);
+  }
+  return changed;
+}
+

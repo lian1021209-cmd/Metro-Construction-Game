@@ -34,14 +34,23 @@ import {
   TrackSegment,
   TransitLine,
 } from './types/game';
-import { applySpawnToMap, generateCityMap, generateEngineeringCode, resolveNominatimStationName, suggestStationName } from './engine/noise';
+import {
+  applySpawnToMap,
+  generateCityMap,
+  generateEngineeringCode,
+  recomputeCoastalCellsPrecision,
+  resolveNominatimStationName,
+  suggestStationName,
+} from './engine/noise';
 import { recomputeMapCoverage, TransitRouter } from './engine/pathfinding';
 import {
   analyzeTrackCrossing,
   applyDailyUrbanEvolution,
+  computeDailyMaintenanceWan,
   computeNetworkMileageKm,
   computeNetworkOdMatrix,
   DEFAULT_FARE_POLICY,
+  estimateDailyRevenueFromOdWan,
   evalSegmentPath,
   findLockedDistrictAt,
   findRegionAtWorld,
@@ -82,6 +91,7 @@ import {
   ensureProvinceChunkLoaded,
   loadNationalProvinces,
   purgeTaiwanFromMap,
+  upgradeExactYrdData,
 } from './engine/chinaGeoLoader';
 import { detectIsChinaUserSync, verifyChinaUserIpCountry } from './engine/regionPolicy';
 import { formatCurrencyWan, formatPop } from './i18n/translations';
@@ -433,6 +443,7 @@ export default function App() {
   const loansRef = useRef<ActiveLoan[]>([]);
 
   const initialSeedDaily = Math.round(starterOd.projectedDailyRidership * 0.56);
+  const initialSeedDailyRev = estimateDailyRevenueFromOdWan(starterOd, DEFAULT_FARE_POLICY);
   const timeRef = useRef({
     minutes: 14 * 60 + 54,
     day: 13,
@@ -440,9 +451,9 @@ export default function App() {
     money: DIFFICULTIES.normal.startingMoney,
     dailyRidership: initialSeedDaily,
     totalRidership: starterOd.projectedDailyRidership * 12 + initialSeedDaily,
-    dailyRevenue: Number(((initialSeedDaily * 2.6) / 10000).toFixed(1)),
+    dailyRevenue: initialSeedDailyRev,
     satisfaction: 84,
-    avgFare: 2.6,
+    avgFare: DEFAULT_FARE_POLICY.baseFare + 0.8,
   });
 
   const [tool, setTool] = useState<ToolMode>('select');
@@ -526,15 +537,11 @@ export default function App() {
       const demandInfo = getTimeOfDayDemand(timeRef.current.minutes, timeRef.current.day);
 
       const waitingTotal = liveStations.reduce((sum, s) => sum + s.waiting.length, 0);
-      const dailyMaint = Math.round(
-        (liveStations.reduce((sum, s) => sum + STATION_CONFIGS[s.size].maintenance, 0) +
-          liveSegments.length * 14 +
-          liveLines.reduce(
-            (sum, l) =>
-              sum + l.trains.length * 12 * (LINE_SPEED_CONFIGS[l.speedKmh ?? 60]?.costMult ?? 0.92),
-            0
-          )) *
-          difficulty.maintenanceMultiplier
+      const dailyMaint = computeDailyMaintenanceWan(
+        sim.stations,
+        sim.segments,
+        sim.lines,
+        difficulty
       );
 
       const dailyTotalCityTrips = od.dailyTotalCityTrips;
@@ -736,8 +743,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     const targetMap = simDataRef.current.map;
-    loadNationalProvinces(targetMap, isChinaUserRef.current).then((changed) => {
-      if (cancelled || !changed || simDataRef.current.map !== targetMap) return;
+    loadNationalProvinces(targetMap, isChinaUserRef.current).then(async (changed) => {
+      if (cancelled || simDataRef.current.map !== targetMap) return;
+      const upgradedExact = await upgradeExactYrdData(targetMap, recomputeCoastalCellsPrecision);
+      if (cancelled || (!changed && !upgradedExact) || simDataRef.current.map !== targetMap) return;
       recomputeMapCoverage(targetMap, simDataRef.current.stations);
       setMapVersion((v) => v + 1);
       syncUiSnapshots();
@@ -864,18 +873,11 @@ export default function App() {
             }
           }
 
-          const liveStations = sim.stations.filter((s) => !s.isDraft);
-          const liveSegments = sim.segments.filter((seg) => !seg.isDraft);
-          const liveLines = sim.lines.filter((l) => !l.isDraft);
-          const maint = Math.round(
-            (liveStations.reduce((sum, s) => sum + STATION_CONFIGS[s.size].maintenance, 0) +
-              liveSegments.length * 14 +
-              liveLines.reduce(
-                (sum, l) =>
-                  sum + l.trains.length * 12 * (LINE_SPEED_CONFIGS[l.speedKmh ?? 60]?.costMult ?? 0.92),
-                0
-              )) *
-              difficulty.maintenanceMultiplier
+          const maint = computeDailyMaintenanceWan(
+            sim.stations,
+            sim.segments,
+            sim.lines,
+            difficulty
           );
           timeRef.current.money -= maint;
           timeRef.current.dailyRidership = 0;
@@ -1098,8 +1100,44 @@ export default function App() {
       }
     }
 
+    const od = computeNetworkOdMatrix(
+      sim.map,
+      sim.stations,
+      sim.lines,
+      routerRef.current,
+      difficulty,
+      farePolicy,
+      timeRef.current.minutes,
+      timeRef.current.day
+    );
+    const estDailyRevWan = estimateDailyRevenueFromOdWan(od, farePolicy);
+    const liveDailyRevWan =
+      timeRef.current.dailyRidership > 500 && timeRef.current.dailyRevenue > 0
+        ? Math.max(estDailyRevWan, timeRef.current.dailyRevenue)
+        : estDailyRevWan;
+    const dailyMaintWan = computeDailyMaintenanceWan(
+      sim.stations,
+      sim.segments,
+      sim.lines,
+      difficulty
+    );
+    const monthlyOpNetWan = Math.round((liveDailyRevWan - dailyMaintWan) * 30);
+    timeRef.current.money += monthlyOpNetWan;
+    if (od.projectedDailyRidership > 0) {
+      timeRef.current.dailyRidership = od.projectedDailyRidership;
+      timeRef.current.totalRidership += od.projectedDailyRidership * 30;
+      timeRef.current.dailyRevenue = Number(liveDailyRevWan.toFixed(1));
+    }
+
     const { totalTodRentWan, totalLoanPaidWan } = settleMonthlyFinances(sim);
     const financeParts: string[] = [];
+    if (monthlyOpNetWan !== 0) {
+      financeParts.push(
+        monthlyOpNetWan >= 0
+          ? `營運淨利 +${formatCurrencyWan(monthlyOpNetWan, lang)}`
+          : `營運虧損 -${formatCurrencyWan(Math.abs(monthlyOpNetWan), lang)}`
+      );
+    }
     if (totalTodRentWan > 0) {
       financeParts.push(`物業收租 +${formatCurrencyWan(totalTodRentWan, lang)}`);
     }
@@ -2661,6 +2699,7 @@ export default function App() {
 
         const newMap = generateCityMap('real_city', seed, nextRealCity, safeSpawn);
         await loadNationalProvinces(newMap, allowTw);
+        await upgradeExactYrdData(newMap, recomputeCoastalCellsPrecision);
 
         let resolvedSpawn = newMap.spawnConfig;
         if (safeSpawn) {

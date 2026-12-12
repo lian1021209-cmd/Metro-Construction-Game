@@ -271,9 +271,43 @@ function buildBaseMapCanvas(map: CityMap, isDark = false): HTMLCanvasElement {
   const ctx = off.getContext('2d');
   if (!ctx) return off;
 
-  // 1. Matte land base
-  ctx.fillStyle = isDark ? '#2B2F35' : '#F3F5F8';
-  ctx.fillRect(0, 0, map.width, map.height);
+  const hasVectorLand = map.districts.length > 0;
+  const traceRing = (ring: { x: number; y: number }[]) => {
+    if (ring.length < 3) return;
+    ctx.moveTo(ring[0].x, ring[0].y);
+    for (let i = 1; i < ring.length; i++) {
+      ctx.lineTo(ring[i].x, ring[i].y);
+    }
+    ctx.closePath();
+  };
+
+  // 1. Ocean/land base
+  if (hasVectorLand) {
+    ctx.fillStyle = isDark ? '#091526' : '#CBE0F0';
+    ctx.fillRect(0, 0, map.width, map.height);
+
+    // Subtle shallow coastal shelf rim around high-res land polygons
+    ctx.save();
+    ctx.beginPath();
+    for (const d of map.districts) {
+      for (const r of d.polygons ?? (d.polygon ? [d.polygon] : [])) traceRing(r);
+    }
+    for (const p of map.provinces ?? []) {
+      if (!p.loaded && p.polygons) {
+        for (const r of p.polygons) traceRing(r);
+      }
+    }
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = isDark ? 'rgba(24, 62, 102, 0.45)' : 'rgba(158, 198, 228, 0.52)';
+    ctx.stroke();
+    ctx.fillStyle = isDark ? '#2B2F35' : '#F3F5F8';
+    ctx.fill();
+    ctx.clip();
+  } else {
+    ctx.fillStyle = isDark ? '#2B2F35' : '#F3F5F8';
+    ctx.fillRect(0, 0, map.width, map.height);
+  }
 
   // 2. Subtle organic urban fabric & park greenbelts
   const cs = map.cellSize;
@@ -321,8 +355,12 @@ function buildBaseMapCanvas(map: CityMap, isDark = false): HTMLCanvasElement {
     }
   }
 
-  // 4. Smooth organic coastlines and bays via blurred-alpha threshold mask
-  if (hasWaterCells) {
+  if (hasVectorLand) {
+    ctx.restore();
+  }
+
+  // 4. Fallback blurred coastlines only for procedural maps without district polygons
+  if (!hasVectorLand && hasWaterCells) {
     const scaleDown = 6;
     const mw = Math.max(1, Math.round(map.width / scaleDown));
     const mh = Math.max(1, Math.round(map.height / scaleDown));
@@ -377,27 +415,48 @@ function buildBaseMapCanvas(map: CityMap, isDark = false): HTMLCanvasElement {
     }
   }
 
+  // 4B. High-precision inland lakes & river bank polygons (respecting inner island holes)
+  if (map.waterPolygons && map.waterPolygons.length > 0) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = isDark ? '#18385E' : '#9EC1DC';
+    ctx.fillStyle = isDark ? '#091526' : '#CBE0F0';
+    for (const wp of map.waterPolygons) {
+      ctx.beginPath();
+      traceRing(wp.points);
+      if (wp.holes && wp.holes.length > 0) {
+        for (const hole of wp.holes) traceRing(hole);
+      }
+      ctx.stroke();
+      ctx.fill('evenodd');
+    }
+    ctx.restore();
+  }
+
   // 5. Two-Pass Seamless Smooth Rivers (Pass 1: all shorelines, Pass 2: all water channels -> zero junction seams)
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
   for (const rv of map.rivers) {
+    if (rv.skipPolylineWaterCheck) continue;
     traceVariableRiverPolygon(ctx, rv, 6);
-    ctx.fillStyle = isDark ? '#22262C' : '#B7D3E6';
+    ctx.fillStyle = isDark ? '#18385E' : '#9EC1DC';
     ctx.fill();
     drawSmoothRiver(ctx, rv.points);
-    ctx.strokeStyle = isDark ? '#22262C' : '#B7D3E6';
+    ctx.strokeStyle = isDark ? '#18385E' : '#9EC1DC';
     ctx.lineWidth = rv.width + 6;
     ctx.stroke();
   }
 
   for (const rv of map.rivers) {
+    if (rv.skipPolylineWaterCheck) continue;
     traceVariableRiverPolygon(ctx, rv, 0);
-    ctx.fillStyle = isDark ? '#16191D' : '#CBE0F0';
+    ctx.fillStyle = isDark ? '#091526' : '#CBE0F0';
     ctx.fill();
     drawSmoothRiver(ctx, rv.points);
-    ctx.strokeStyle = isDark ? '#16191D' : '#CBE0F0';
+    ctx.strokeStyle = isDark ? '#091526' : '#CBE0F0';
     ctx.lineWidth = rv.width;
     ctx.stroke();
   }
@@ -528,9 +587,102 @@ function getExactRingBBox(ring: { x: number; y: number }[]) {
 }
 
 function getStyleForMapMode(styleId: OpenMapStyleId) {
-  if (styleId === 'canvas_vector') return getPureCanvasGeoStyle();
+  if (styleId === 'canvas_vector') return getPureCanvasGeoStyle(false);
   if (styleId === 'esri_dark_gray') return getEsriDarkGrayStyle();
   return getEsriLightGrayStyle();
+}
+
+interface SeaTileIndexEntry {
+  tile: string;
+  gx: number;
+  gy: number;
+  size: number;
+}
+
+interface SeaTilePayload {
+  tile: string;
+  bbox: [number, number, number, number];
+  sea: {
+    type: 'Feature';
+    properties: Record<string, unknown>;
+    geometry: { type: 'MultiPolygon'; coordinates: number[][][][] };
+  } | null;
+  coast: {
+    type: 'Feature';
+    properties: Record<string, unknown>;
+    geometry: { type: 'MultiLineString'; coordinates: number[][][] };
+  } | null;
+}
+
+let coastalSeaGeoJsonCache: unknown | null = null;
+let coastalSeaFetchPromise: Promise<unknown | null> | null = null;
+let seaTileIndexCache: SeaTileIndexEntry[] | null = null;
+let seaTileIndexPromise: Promise<SeaTileIndexEntry[]> | null = null;
+const exactSeaTileCache = new Map<string, SeaTilePayload | null>();
+const exactSeaTilePromises = new Map<string, Promise<SeaTilePayload | null>>();
+
+function fetchCoastalSeaGeoJson(): Promise<unknown | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (coastalSeaGeoJsonCache) return Promise.resolve(coastalSeaGeoJsonCache);
+  if (!coastalSeaFetchPromise) {
+    coastalSeaFetchPromise = fetch('/geo/china_coastal_sea.json')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) coastalSeaGeoJsonCache = data;
+        return data;
+      })
+      .catch(() => null);
+  }
+  return coastalSeaFetchPromise;
+}
+
+function fetchSeaTileIndex(): Promise<SeaTileIndexEntry[]> {
+  if (typeof window === 'undefined') return Promise.resolve([]);
+  if (seaTileIndexCache) return Promise.resolve(seaTileIndexCache);
+  if (!seaTileIndexPromise) {
+    seaTileIndexPromise = fetch('/geo/sea/index.json')
+      .then((res) => (res.ok ? (res.json() as Promise<SeaTileIndexEntry[]>) : []))
+      .then((list) => {
+        seaTileIndexCache = Array.isArray(list) ? list : [];
+        return seaTileIndexCache;
+      })
+      .catch(() => []);
+  }
+  return seaTileIndexPromise;
+}
+
+function fetchSeaTile(tileKey: string): Promise<SeaTilePayload | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (exactSeaTileCache.has(tileKey)) return Promise.resolve(exactSeaTileCache.get(tileKey) ?? null);
+  const existing = exactSeaTilePromises.get(tileKey);
+  if (existing) return existing;
+  const p = fetch(`/geo/sea/${tileKey}.json`)
+    .then((res) => (res.ok ? (res.json() as Promise<SeaTilePayload>) : null))
+    .then((data) => {
+      exactSeaTileCache.set(tileKey, data);
+      return data;
+    })
+    .catch(() => {
+      exactSeaTileCache.set(tileKey, null);
+      return null;
+    });
+  exactSeaTilePromises.set(tileKey, p);
+  return p;
+}
+
+function getViewportSeaTileKeys(mlMap: maplibregl.Map, indexList: SeaTileIndexEntry[]): string[] {
+  const b = mlMap.getBounds();
+  const w = b.getWest() - 0.15;
+  const e = b.getEast() + 0.15;
+  const s = b.getSouth() - 0.15;
+  const n = b.getNorth() + 0.15;
+  const keys: string[] = [];
+  for (const t of indexList) {
+    if (t.gx + 2 >= w && t.gx <= e && t.gy + 2 >= s && t.gy <= n) {
+      keys.push(t.tile);
+    }
+  }
+  return keys;
 }
 
 function upsertGeoJsonSource(
@@ -550,15 +702,202 @@ function upsertGeoJsonSource(
     ...(opts?.promoteId ? { promoteId: opts.promoteId } : {}),
     tolerance: opts?.tolerance ?? 0,
     buffer: opts?.buffer ?? 128,
-    maxzoom: opts?.maxzoom ?? 19,
+    maxzoom: opts?.maxzoom ?? 18,
   });
   return true;
 }
 
 const uploadedHeatmapUrlByMap = new WeakMap<maplibregl.Map, string>();
-const pureLandDistCountByMap = new WeakMap<maplibregl.Map, number>();
+const pureLandSigByMap = new WeakMap<maplibregl.Map, string>();
+const uploadedWaterPolysSigByMap = new WeakMap<maplibregl.Map, string>();
+const uploadedRiversSigByMap = new WeakMap<maplibregl.Map, string>();
+const uploadedSeaTilesSigByMap = new WeakMap<maplibregl.Map, string>();
 const uploadedRoadCountByMap = new WeakMap<maplibregl.Map, number>();
 const uploadedBuildingsSigByMap = new WeakMap<maplibregl.Map, string>();
+
+function ensureViewportSeaTiles(
+  mlMap: maplibregl.Map,
+  styleId: OpenMapStyleId,
+  isFallback: boolean
+) {
+  if (mlMap.getZoom() < 7.2) return;
+  fetchSeaTileIndex().then((indexList) => {
+    if (indexList.length === 0 || !mlMap.getStyle()) return;
+    const neededKeys = getViewportSeaTileKeys(mlMap, indexList);
+    if (neededKeys.length === 0 || neededKeys.length > 16) return;
+    const missing = neededKeys.filter((k) => !exactSeaTileCache.has(k));
+    if (missing.length === 0) {
+      const readySig = neededKeys
+        .filter((k) => exactSeaTileCache.get(k))
+        .sort()
+        .join(',');
+      if (readySig && uploadedSeaTilesSigByMap.get(mlMap) !== readySig) {
+        try {
+          syncCoastalSeaLayer(mlMap, styleId, isFallback);
+        } catch {
+          // ignore if style switched or map removed
+        }
+      }
+      return;
+    }
+    Promise.all(missing.map((k) => fetchSeaTile(k))).then(() => {
+      if (mlMap.getStyle()) {
+        try {
+          syncCoastalSeaLayer(mlMap, styleId, isFallback);
+        } catch {
+          // ignore if style switched or map removed
+        }
+      }
+    });
+  });
+}
+
+function syncCoastalSeaLayer(
+  mlMap: maplibregl.Map,
+  styleId: OpenMapStyleId,
+  isFallback: boolean
+) {
+  if (!mlMap.getStyle()) return;
+  const isDark = styleId === 'esri_dark_gray';
+  const useVectorBase = isFallback || styleId === 'canvas_vector';
+
+  const beforeSeaTarget = mlMap.getLayer('city-water-polygons-fill')
+    ? 'city-water-polygons-fill'
+    : mlMap.getLayer('city-rivers-casing')
+    ? 'city-rivers-casing'
+    : mlMap.getLayer('city-roads-casing')
+    ? 'city-roads-casing'
+    : mlMap.getLayer('city-buildings-extrusion')
+    ? 'city-buildings-extrusion'
+    : mlMap.getLayer('city-regions-fill')
+    ? 'city-regions-fill'
+    : undefined;
+
+  const seaColor = isDark ? '#091526' : useVectorBase ? '#CBE0F0' : '#CFE1F0';
+  const shoreLineColor = isDark ? '#1B4068' : '#8FB7D6';
+
+  // Assemble currently loaded sub-meter coastal sea + shoreline tiles intersecting viewport
+  const activeExactSeaFeatures: NonNullable<SeaTilePayload['sea']>[] = [];
+  const activeExactCoastFeatures: NonNullable<SeaTilePayload['coast']>[] = [];
+  const loadedTileKeys: string[] = [];
+  if (seaTileIndexCache && seaTileIndexCache.length > 0 && mlMap.getZoom() >= 7.2) {
+    const keys = getViewportSeaTileKeys(mlMap, seaTileIndexCache);
+    for (const k of keys) {
+      const payload = exactSeaTileCache.get(k);
+      if (!payload) continue;
+      loadedTileKeys.push(k);
+      if (payload.sea) activeExactSeaFeatures.push(payload.sea);
+      if (payload.coast) activeExactCoastFeatures.push(payload.coast);
+    }
+  }
+  const hasExactTiles = activeExactSeaFeatures.length > 0 || activeExactCoastFeatures.length > 0;
+
+  if (coastalSeaGeoJsonCache) {
+    if (!mlMap.getSource('city-coastal-sea-geojson')) {
+      upsertGeoJsonSource(mlMap, 'city-coastal-sea-geojson', coastalSeaGeoJsonCache, {
+        tolerance: 0,
+        buffer: 128,
+        maxzoom: 12,
+      });
+    }
+    const overviewOpacityExpr: maplibregl.ExpressionSpecification | number = hasExactTiles
+      ? useVectorBase
+        ? ['interpolate', ['linear'], ['zoom'], 7.8, 1, 8.3, 0]
+        : ['interpolate', ['linear'], ['zoom'], 6.0, 0.22, 7.8, 0.96, 8.3, 0]
+      : useVectorBase
+      ? 1
+      : ['interpolate', ['linear'], ['zoom'], 6.0, 0.22, 8.0, 0.96, 20.5, 0.98];
+
+    if (!mlMap.getLayer('city-coastal-sea-fill')) {
+      mlMap.addLayer(
+        {
+          id: 'city-coastal-sea-fill',
+          type: 'fill',
+          source: 'city-coastal-sea-geojson',
+          paint: {
+            'fill-color': seaColor,
+            'fill-outline-color': seaColor,
+            'fill-opacity': overviewOpacityExpr,
+          },
+        },
+        beforeSeaTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-coastal-sea-fill', 'fill-color', seaColor);
+      mlMap.setPaintProperty('city-coastal-sea-fill', 'fill-outline-color', seaColor);
+      mlMap.setPaintProperty('city-coastal-sea-fill', 'fill-opacity', overviewOpacityExpr);
+    }
+  }
+
+  const tileSig = loadedTileKeys.sort().join(',');
+  if (hasExactTiles && uploadedSeaTilesSigByMap.get(mlMap) !== tileSig) {
+    upsertGeoJsonSource(
+      mlMap,
+      'city-coastal-sea-exact-geojson',
+      { type: 'FeatureCollection', features: activeExactSeaFeatures },
+      { tolerance: 0, buffer: 128, maxzoom: 18 }
+    );
+    upsertGeoJsonSource(
+      mlMap,
+      'city-coastline-exact-geojson',
+      { type: 'FeatureCollection', features: activeExactCoastFeatures },
+      { tolerance: 0, buffer: 128, maxzoom: 18 }
+    );
+    uploadedSeaTilesSigByMap.set(mlMap, tileSig);
+  }
+
+  if (mlMap.getSource('city-coastal-sea-exact-geojson')) {
+    const exactSeaOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 1
+      : ['interpolate', ['linear'], ['zoom'], 7.5, 0.25, 8.2, 1, 20.5, 1];
+    if (!mlMap.getLayer('city-coastal-sea-exact-fill')) {
+      mlMap.addLayer(
+        {
+          id: 'city-coastal-sea-exact-fill',
+          type: 'fill',
+          source: 'city-coastal-sea-exact-geojson',
+          minzoom: 7.5,
+          paint: {
+            'fill-color': seaColor,
+            'fill-outline-color': seaColor,
+            'fill-opacity': exactSeaOpacity,
+          },
+        },
+        beforeSeaTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-coastal-sea-exact-fill', 'fill-color', seaColor);
+      mlMap.setPaintProperty('city-coastal-sea-exact-fill', 'fill-outline-color', seaColor);
+      mlMap.setPaintProperty('city-coastal-sea-exact-fill', 'fill-opacity', exactSeaOpacity);
+    }
+  }
+
+  if (mlMap.getSource('city-coastline-exact-geojson')) {
+    const coastLineOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 1
+      : ['interpolate', ['linear'], ['zoom'], 7.5, 0.35, 8.2, 0.96, 20.5, 1];
+    if (!mlMap.getLayer('city-coastline-exact-line')) {
+      mlMap.addLayer(
+        {
+          id: 'city-coastline-exact-line',
+          type: 'line',
+          source: 'city-coastline-exact-geojson',
+          minzoom: 7.5,
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': shoreLineColor,
+            'line-width': ['interpolate', ['linear'], ['zoom'], 7.5, 0.7, 12, 1.35, 18, 2.0],
+            'line-opacity': coastLineOpacity,
+          },
+        },
+        beforeSeaTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-coastline-exact-line', 'line-color', shoreLineColor);
+      mlMap.setPaintProperty('city-coastline-exact-line', 'line-opacity', coastLineOpacity);
+    }
+  }
+}
 
 function syncMapLibreRoadsOnly(
   mlMap: maplibregl.Map,
@@ -572,17 +911,15 @@ function syncMapLibreRoadsOnly(
     const roadsData = buildCityRoadsGeoJson(cityMap);
     if (roadsData.features.length === 0) return;
     upsertGeoJsonSource(mlMap, 'city-roads-geojson', roadsData, {
-      tolerance: 0.2,
+      tolerance: 0,
       buffer: 128,
-      maxzoom: 19,
+      maxzoom: 20,
     });
     uploadedRoadCountByMap.set(mlMap, cityMap.roads.length);
   }
 
-  const beforeRoadsTarget = mlMap.getLayer('city-water-polygons-fill')
-    ? 'city-water-polygons-fill'
-    : mlMap.getLayer('city-rivers-casing')
-    ? 'city-rivers-casing'
+  const beforeRoadsTarget = mlMap.getLayer('city-buildings-extrusion')
+    ? 'city-buildings-extrusion'
     : mlMap.getLayer('city-regions-fill')
     ? 'city-regions-fill'
     : undefined;
@@ -732,21 +1069,35 @@ function syncMapLibreVectorLayers(
   }
 
   if (useVectorBase) {
+    const sampleJsPts = cityMap.districts[16]?.polygons?.[0]?.length ?? 0;
+    const sampleProvPts = cityMap.provinces?.[0]?.polygons?.[0]?.length ?? 0;
+    const landSig = `${cityMap.provinces?.length ?? 0}_${cityMap.cities?.length ?? 0}_${cityMap.districts.length}_${sampleJsPts}_${sampleProvPts}`;
     const needsLandUpload =
-      !mlMap.getSource('pure-land-geojson') ||
-      pureLandDistCountByMap.get(mlMap) !== cityMap.districts.length;
+      !mlMap.getSource('pure-land-geojson') || pureLandSigByMap.get(mlMap) !== landSig;
     if (needsLandUpload) {
       const landData = buildPureLandGeoJson(cityMap);
       if (landData.features.length > 0) {
         upsertGeoJsonSource(mlMap, 'pure-land-geojson', landData, {
           tolerance: 0,
           buffer: 128,
-          maxzoom: 19,
+          maxzoom: 20,
         });
-        pureLandDistCountByMap.set(mlMap, cityMap.districts.length);
+        pureLandSigByMap.set(mlMap, landSig);
       }
     }
     if (mlMap.getSource('pure-land-geojson')) {
+      if (!mlMap.getLayer('city-coastal-shelf-outer')) {
+        mlMap.addLayer({
+          id: 'city-coastal-shelf-outer',
+          type: 'line',
+          source: 'pure-land-geojson',
+          layout: { 'line-join': 'round', 'line-cap': 'round' },
+          paint: {
+            'line-color': isDark ? 'rgba(20, 56, 94, 0.52)' : 'rgba(158, 198, 228, 0.55)',
+            'line-width': ['interpolate', ['linear'], ['zoom'], 5, 3, 10, 10, 15, 20],
+          },
+        });
+      }
       if (!mlMap.getLayer('pure-land-fill')) {
         mlMap.addLayer({
           id: 'pure-land-fill',
@@ -774,10 +1125,16 @@ function syncMapLibreVectorLayers(
   }
 
   // Smooth White -> Yellow -> Orange -> Red -> Magenta -> Purple WorldPop 2020 density raster (YRD + Nationwide + Conditional Taiwan)
-  const beforeHeatmapTarget = mlMap.getLayer('city-water-polygons-fill')
+  const beforeHeatmapTarget = mlMap.getLayer('city-coastal-sea-fill')
+    ? 'city-coastal-sea-fill'
+    : mlMap.getLayer('city-water-polygons-fill')
     ? 'city-water-polygons-fill'
     : mlMap.getLayer('city-rivers-casing')
     ? 'city-rivers-casing'
+    : mlMap.getLayer('city-roads-casing')
+    ? 'city-roads-casing'
+    : mlMap.getLayer('city-buildings-extrusion')
+    ? 'city-buildings-extrusion'
     : mlMap.getLayer('city-regions-fill')
     ? 'city-regions-fill'
     : undefined;
@@ -928,82 +1285,155 @@ function syncMapLibreVectorLayers(
     }
   }
 
-  // Crisp multi-tier OSM WebGL road vectors positioned above heatmap and beneath rivers/locked masks
-  syncMapLibreRoadsOnly(mlMap, cityMap, styleId);
-
-  if (useVectorBase) {
-    if (!mlMap.getSource('city-water-polygons-geojson')) {
-      const waterPolys = buildWaterPolygonsGeoJson(cityMap);
-      if (waterPolys.features.length > 0) {
-        upsertGeoJsonSource(mlMap, 'city-water-polygons-geojson', waterPolys, {
-          tolerance: 0,
-          buffer: 128,
-          maxzoom: 19,
-        });
+  // High-precision vector seawater across ALL map modes (replaces blurry z16 Esri sea & clips coastal heatmap bleed)
+  if (coastalSeaGeoJsonCache) {
+    syncCoastalSeaLayer(mlMap, styleId, isFallback);
+    ensureViewportSeaTiles(mlMap, styleId, isFallback);
+  } else {
+    fetchCoastalSeaGeoJson().then((data) => {
+      if (data && mlMap.getStyle()) {
+        try {
+          syncCoastalSeaLayer(mlMap, styleId, isFallback);
+          ensureViewportSeaTiles(mlMap, styleId, isFallback);
+        } catch {
+          // ignore if map unmounted or style transitioning
+        }
       }
+    });
+  }
+
+  // High-precision inland water bodies & variable-width river channels across ALL map modes
+  const beforeWaterTarget = mlMap.getLayer('city-roads-casing')
+    ? 'city-roads-casing'
+    : mlMap.getLayer('city-buildings-extrusion')
+    ? 'city-buildings-extrusion'
+    : mlMap.getLayer('city-regions-fill')
+    ? 'city-regions-fill'
+    : undefined;
+
+  const wpSig = `${cityMap.waterPolygons?.length ?? 0}_${cityMap.waterPolygons?.[0]?.points.length ?? 0}_${cityMap.waterPolygons?.find((w) => w.id === 'lake_taihu')?.points.length ?? 0}`;
+  if (!mlMap.getSource('city-water-polygons-geojson') || uploadedWaterPolysSigByMap.get(mlMap) !== wpSig) {
+    const waterPolys = buildWaterPolygonsGeoJson(cityMap);
+    if (waterPolys.features.length > 0) {
+      upsertGeoJsonSource(mlMap, 'city-water-polygons-geojson', waterPolys, {
+        tolerance: 0,
+        buffer: 128,
+        maxzoom: 20,
+      });
+      uploadedWaterPolysSigByMap.set(mlMap, wpSig);
     }
-    if (mlMap.getSource('city-water-polygons-geojson')) {
-      if (!mlMap.getLayer('city-water-polygons-fill')) {
-        mlMap.addLayer({
+  }
+  if (mlMap.getSource('city-water-polygons-geojson')) {
+    const waterFillOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 0.98
+      : ['interpolate', ['linear'], ['zoom'], 8.2, 0.0, 9.2, 0.96];
+    const waterLineOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 1
+      : ['interpolate', ['linear'], ['zoom'], 8.2, 0.0, 9.2, 0.95];
+
+    if (!mlMap.getLayer('city-water-polygons-fill')) {
+      mlMap.addLayer(
+        {
           id: 'city-water-polygons-fill',
           type: 'fill',
           source: 'city-water-polygons-geojson',
+          minzoom: useVectorBase ? 0 : 8.2,
           paint: {
-            'fill-color': isDark ? '#091322' : '#CBE0F0',
-            'fill-opacity': 0.98,
+            'fill-color': isDark ? '#091526' : '#CBE0F0',
+            'fill-opacity': waterFillOpacity,
           },
-        });
-      }
-      if (!mlMap.getLayer('city-water-polygons-line')) {
-        mlMap.addLayer({
+        },
+        beforeWaterTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-water-polygons-fill', 'fill-color', isDark ? '#091526' : '#CBE0F0');
+      mlMap.setPaintProperty('city-water-polygons-fill', 'fill-opacity', waterFillOpacity);
+    }
+    if (!mlMap.getLayer('city-water-polygons-line')) {
+      mlMap.addLayer(
+        {
           id: 'city-water-polygons-line',
           type: 'line',
           source: 'city-water-polygons-geojson',
+          minzoom: useVectorBase ? 0 : 8.2,
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': isDark ? '#18385E' : '#9EC1DC',
+            'line-color': isDark ? '#18385E' : '#8FB7D6',
             'line-width': 1.2,
+            'line-opacity': waterLineOpacity,
           },
-        });
-      }
+        },
+        beforeWaterTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-water-polygons-line', 'line-color', isDark ? '#18385E' : '#8FB7D6');
+      mlMap.setPaintProperty('city-water-polygons-line', 'line-opacity', waterLineOpacity);
     }
+  }
 
-    if (!mlMap.getSource('city-rivers-geojson')) {
-      const riversData = buildCityRiversGeoJson(cityMap);
-      if (riversData.features.length > 0) {
-        upsertGeoJsonSource(mlMap, 'city-rivers-geojson', riversData, {
-          tolerance: 0,
-          buffer: 128,
-          maxzoom: 19,
-        });
-      }
-    }
-    if (mlMap.getSource('city-rivers-geojson')) {
-      if (!mlMap.getLayer('city-rivers-casing')) {
-        mlMap.addLayer({
+  const rvSig = cityMap.rivers
+    .filter((r) => !r.skipPolylineWaterCheck)
+    .map((r) => r.id)
+    .join(',');
+  if (!mlMap.getSource('city-rivers-geojson') || uploadedRiversSigByMap.get(mlMap) !== rvSig) {
+    const riversData = buildCityRiversGeoJson(cityMap);
+    upsertGeoJsonSource(mlMap, 'city-rivers-geojson', riversData, {
+      tolerance: 0,
+      buffer: 128,
+      maxzoom: 20,
+    });
+    uploadedRiversSigByMap.set(mlMap, rvSig);
+  }
+  if (mlMap.getSource('city-rivers-geojson')) {
+    const riverFillOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 0.96
+      : ['interpolate', ['linear'], ['zoom'], 8.2, 0.0, 9.2, 0.95];
+    const riverLineOpacity: maplibregl.ExpressionSpecification | number = useVectorBase
+      ? 1
+      : ['interpolate', ['linear'], ['zoom'], 8.2, 0.0, 9.2, 0.92];
+
+    if (!mlMap.getLayer('city-rivers-casing')) {
+      mlMap.addLayer(
+        {
           id: 'city-rivers-casing',
           type: 'line',
           source: 'city-rivers-geojson',
+          minzoom: useVectorBase ? 0 : 8.2,
           layout: { 'line-join': 'round', 'line-cap': 'round' },
           paint: {
-            'line-color': isDark ? '#18385E' : '#9EC1DC',
-            'line-width': 2.0,
+            'line-color': isDark ? '#18385E' : '#8FB7D6',
+            'line-width': 1.8,
+            'line-opacity': riverLineOpacity,
           },
-        });
-      }
-      if (!mlMap.getLayer('city-rivers-fill')) {
-        mlMap.addLayer({
+        },
+        beforeWaterTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-rivers-casing', 'line-color', isDark ? '#18385E' : '#8FB7D6');
+      mlMap.setPaintProperty('city-rivers-casing', 'line-opacity', riverLineOpacity);
+    }
+    if (!mlMap.getLayer('city-rivers-fill')) {
+      mlMap.addLayer(
+        {
           id: 'city-rivers-fill',
           type: 'fill',
           source: 'city-rivers-geojson',
+          minzoom: useVectorBase ? 0 : 8.2,
           paint: {
-            'fill-color': isDark ? '#061830' : '#CBE0F0',
-            'fill-opacity': 0.96,
+            'fill-color': isDark ? '#091526' : '#CBE0F0',
+            'fill-opacity': riverFillOpacity,
           },
-        });
-      }
+        },
+        beforeWaterTarget
+      );
+    } else {
+      mlMap.setPaintProperty('city-rivers-fill', 'fill-color', isDark ? '#091526' : '#CBE0F0');
+      mlMap.setPaintProperty('city-rivers-fill', 'fill-opacity', riverFillOpacity);
     }
   }
+
+  // Crisp multi-tier OSM WebGL road vectors positioned above water/seawater so cross-sea & river bridges remain visible
+  syncMapLibreRoadsOnly(mlMap, cityMap, styleId);
 
   const regionsData = buildTieredRegionsGeoJson(
     cityMap,
@@ -1016,7 +1446,7 @@ function syncMapLibreVectorLayers(
     promoteId: 'regionId',
     tolerance: 0,
     buffer: 128,
-    maxzoom: 19,
+    maxzoom: 20,
   });
 
   if (!mlMap.getLayer('city-regions-fill')) {
@@ -1173,9 +1603,9 @@ function syncMapLibreVectorLayers(
   if (!mlMap.getSource('city-buildings-geojson') || uploadedBuildingsSigByMap.get(mlMap) !== bldSig) {
     const bldData = buildBuildingsGeoJson(cityMap);
     upsertGeoJsonSource(mlMap, 'city-buildings-geojson', bldData, {
-      tolerance: 0.15,
+      tolerance: 0,
       buffer: 64,
-      maxzoom: 19,
+      maxzoom: 20,
     });
     uploadedBuildingsSigByMap.set(mlMap, bldSig);
   }
@@ -1497,7 +1927,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           bearing: uiRef.current.is25D ? -14 : 0,
         },
         minZoom: 3.2,
-        maxZoom: 19.5,
+        maxZoom: 20.5,
         maxPitch: 60,
         interactive: false,
         attributionControl: false,
@@ -1555,7 +1985,10 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       mlMap.on('style.load', () => {
         prevHoveredRegionRef.current = null;
         uploadedHeatmapUrlByMap.delete(mlMap);
-        pureLandDistCountByMap.delete(mlMap);
+        pureLandSigByMap.delete(mlMap);
+        uploadedWaterPolysSigByMap.delete(mlMap);
+        uploadedRiversSigByMap.delete(mlMap);
+        uploadedSeaTilesSigByMap.delete(mlMap);
         uploadedRoadCountByMap.delete(mlMap);
         uploadedBuildingsSigByMap.delete(mlMap);
         const hm = ensurePopHeatmap();
@@ -1575,6 +2008,9 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       let movePrefetchTimer: number | null = null;
       let lastMoveRoadKey = '';
       mlMap.on('moveend', () => {
+        if (mlMap.getZoom() >= 7.2) {
+          ensureViewportSeaTiles(mlMap, uiRef.current.openMapStyle, pureVectorFallbackRef.current);
+        }
         if (uiRef.current.selectingSpawn || mlMap.getZoom() < 10.8) return;
         const center = mlMap.getCenter();
         const sim = simDataRef.current;
@@ -1617,7 +2053,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           if (!switchedToFallback && tileErrorCount >= 3) {
             switchedToFallback = true;
             pureVectorFallbackRef.current = true;
-            mlMap.setStyle(getPureCanvasGeoStyle());
+            mlMap.setStyle(getPureCanvasGeoStyle(uiRef.current.openMapStyle === 'esri_dark_gray'));
           }
         }
       });
@@ -1697,7 +2133,8 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
     useEffect(() => {
       const resTag = isWorldPopHiResReady() ? 'hi' : 'sync';
       const cellsSig = getCellsPopulationChecksum(simDataRef.current.map.cells);
-      const key = `${mapSeedKey}_${resTag}_${cellsSig}`;
+      const geoMaskSig = `${simDataRef.current.map.provinces?.length ?? 0}_${simDataRef.current.map.districts.length}_${simDataRef.current.map.districts[16]?.polygons?.[0]?.length ?? 0}_${simDataRef.current.map.waterPolygons?.length ?? 0}`;
+      const key = `${mapSeedKey}_${resTag}_${cellsSig}_${geoMaskSig}`;
       if (!popHeatmapRef.current || popHeatmapRef.current.key !== key) {
         const hmCanvas = buildPopulationHeatmapCanvas(simDataRef.current.map);
         if (hmCanvas) {
@@ -1838,7 +2275,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       zoomBy: (factor: number) => {
         const mlMap = mlMapRef.current;
         if (mlMap && simDataRef.current.map.geoBounds) {
-          const nextZ = Math.min(19.5, Math.max(3.2, mlMap.getZoom() + Math.log2(factor)));
+          const nextZ = Math.min(20.5, Math.max(3.2, mlMap.getZoom() + Math.log2(factor)));
           mlMap.easeTo({ zoom: nextZ, duration: 220 });
           return;
         }
@@ -1862,7 +2299,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
           mlMap.easeTo({
             center: [ll.lon, ll.lat],
             zoom: Math.min(
-              19.5,
+              20.5,
               Math.max(mlMap.getZoom(), targetZoom ? geo.defaultZoom + Math.log2(targetZoom) : 13.5)
             ),
             duration: 500,
@@ -1885,7 +2322,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
         if (mlMap && geo) {
           mlMap.easeTo({
             center: [lon, lat],
-            zoom: Math.min(19.5, Math.max(3.4, zoom)),
+            zoom: Math.min(20.5, Math.max(3.4, zoom)),
             pitch: 0,
             bearing: 0,
             duration: 560,
@@ -4506,7 +4943,7 @@ export const MetroCanvas = React.forwardRef<MetroCanvasHandle, MetroCanvasProps>
       const mlMap = mlMapRef.current;
       if (mlMap && simDataRef.current.map.geoBounds) {
         const around = mlMap.unproject([sx, sy]);
-        const nextZoom = Math.min(19.5, Math.max(3.2, mlMap.getZoom() + (e.deltaY < 0 ? 0.35 : -0.35)));
+        const nextZoom = Math.min(20.5, Math.max(3.2, mlMap.getZoom() + (e.deltaY < 0 ? 0.35 : -0.35)));
         mlMap.zoomTo(nextZoom, { around, duration: 0 });
         return;
       }

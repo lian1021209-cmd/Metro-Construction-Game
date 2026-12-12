@@ -33,6 +33,7 @@ import {
   SHANGHAI_DIANSHAN_LAKE_WGS84,
   SHANGHAI_DISHUI_LAKE_WGS84,
   SHANGHAI_DISTRICTS_WGS84,
+  SHANGHAI_EXACT_WATER_POLYS_WGS84,
   SHANGHAI_HUANGPU_POLY_WGS84,
   SHANGHAI_HUANGPU_WGS84,
   SHANGHAI_SUZHOU_WGS84,
@@ -50,9 +51,13 @@ import {
   NEIGHBOR_URBAN_CENTERS_WGS84,
   QIANDAO_LAKE_POLY_WGS84,
   QIANTANG_RIVER_WGS84,
+  QIANTANG_RIVER_WIDTHS_PX,
   TAIHU_LAKE_POLY_WGS84,
   YANGCHENG_LAKE_POLY_WGS84,
+  YANGTZE_NORTH_BRANCH_WGS84,
+  YANGTZE_NORTH_BRANCH_WIDTHS_PX,
   YANGTZE_RIVER_WGS84,
+  YANGTZE_RIVER_WIDTHS_PX,
 } from './neighborGeoData';
 
 function hash2D(ix: number, iy: number, seed: number): number {
@@ -1733,6 +1738,33 @@ function distToPolyline(px: number, py: number, pts: { x: number; y: number }[])
   return minD;
 }
 
+function isPointInRiverPath(
+  px: number,
+  py: number,
+  pts: { x: number; y: number }[],
+  defaultWidth: number,
+  widths?: number[],
+  widthScale = 1.05
+): boolean {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const x1 = pts[i].x;
+    const y1 = pts[i].y;
+    const x2 = pts[i + 1].x;
+    const y2 = pts[i + 1].y;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    let t = lenSq === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / lenSq;
+    t = Math.max(0, Math.min(1, t));
+    const w1 = widths?.[i] ?? defaultWidth;
+    const w2 = widths?.[i + 1] ?? defaultWidth;
+    const halfW = (w1 + (w2 - w1) * t) * 0.5 * widthScale;
+    const d = Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    if (d <= halfW) return true;
+  }
+  return false;
+}
+
 function isPointInRing(px: number, py: number, ring: { x: number; y: number }[]): boolean {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
@@ -1750,7 +1782,7 @@ function isPointInRing(px: number, py: number, ring: { x: number; y: number }[])
 
 export interface BuildingWaterEnv {
   rivers?: RiverPath[];
-  waterPolygons?: { points: { x: number; y: number }[] }[];
+  waterPolygons?: { points: { x: number; y: number }[]; holes?: { x: number; y: number }[][] }[];
   districts?: DistrictInfo[];
 }
 
@@ -1760,6 +1792,10 @@ interface RingWithBBox {
   maxX: number;
   minY: number;
   maxY: number;
+}
+
+interface WaterPolyBox extends RingWithBBox {
+  holes: RingWithBBox[];
 }
 
 function buildRingsWithBBox(rings: { x: number; y: number }[][]): RingWithBBox[] {
@@ -1793,9 +1829,16 @@ export function generateBuildingsFromCells(
   const buildings: BuildingModel[] = [];
   let bIdx = 0;
 
-  const waterBoxes = waterEnv?.waterPolygons
-    ? buildRingsWithBBox(waterEnv.waterPolygons.map((w) => w.points))
-    : [];
+  const waterBoxes: WaterPolyBox[] = (waterEnv?.waterPolygons ?? [])
+    .map((w) => {
+      const outer = buildRingsWithBBox([w.points])[0];
+      if (!outer) return null;
+      return {
+        ...outer,
+        holes: w.holes && w.holes.length > 0 ? buildRingsWithBBox(w.holes) : [],
+      };
+    })
+    .filter((w): w is WaterPolyBox => w !== null);
 
   const riverBoxes = (waterEnv?.rivers ?? [])
     .filter((rv) => !rv.skipPolylineWaterCheck && rv.points.length >= 2)
@@ -1810,8 +1853,17 @@ export function generateBuildingsFromCells(
         if (p.y < minY) minY = p.y;
         if (p.y > maxY) maxY = p.y;
       }
-      const pad = rv.width * 0.5 + 1.25;
-      return { pts: rv.points, pad, minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad };
+      const maxW = rv.widths && rv.widths.length > 0 ? Math.max(rv.width, ...rv.widths) : rv.width;
+      const pad = maxW * 0.5 + 1.5;
+      return {
+        pts: rv.points,
+        width: rv.width,
+        widths: rv.widths,
+        minX: minX - pad,
+        maxX: maxX + pad,
+        minY: minY - pad,
+        maxY: maxY + pad,
+      };
     });
 
   const districtBoxes = (waterEnv?.districts ?? []).map((d) => {
@@ -1857,12 +1909,18 @@ export function generateBuildingsFromCells(
       ) {
         continue;
       }
+      const checkPt = (cx: number, cy: number): boolean =>
+        isPointInRing(cx, cy, wb.ring) &&
+        !wb.holes.some(
+          (h) =>
+            cx >= h.minX && cx <= h.maxX && cy >= h.minY && cy <= h.maxY && isPointInRing(cx, cy, h.ring)
+        );
       if (
-        isPointInRing(px, py, wb.ring) ||
-        isPointInRing(px - waterfrontPad, py, wb.ring) ||
-        isPointInRing(px + waterfrontPad, py, wb.ring) ||
-        isPointInRing(px, py - waterfrontPad, wb.ring) ||
-        isPointInRing(px, py + waterfrontPad, wb.ring)
+        checkPt(px, py) ||
+        checkPt(px - waterfrontPad, py) ||
+        checkPt(px + waterfrontPad, py) ||
+        checkPt(px, py - waterfrontPad) ||
+        checkPt(px, py + waterfrontPad)
       ) {
         return false;
       }
@@ -1870,7 +1928,7 @@ export function generateBuildingsFromCells(
 
     for (const rv of riverBoxes) {
       if (px < rv.minX || px > rv.maxX || py < rv.minY || py > rv.maxY) continue;
-      if (distToPolyline(px, py, rv.pts) <= rv.pad) {
+      if (isPointInRiverPath(px, py, rv.pts, rv.width, rv.widths, 1.08)) {
         return false;
       }
     }
@@ -2217,6 +2275,7 @@ export function generateCityMap(
   const suzhouPoints = SHANGHAI_SUZHOU_WGS84.map(([la, lo]) => toWorld(la, lo));
   const qiantangPoints = QIANTANG_RIVER_WGS84.map(([la, lo]) => toWorld(la, lo));
   const yangtzePoints = YANGTZE_RIVER_WGS84.map(([la, lo]) => toWorld(la, lo));
+  const yangtzeNorthPoints = YANGTZE_NORTH_BRANCH_WGS84.map(([la, lo]) => toWorld(la, lo));
 
   const rivers: RiverPath[] = [
     {
@@ -2230,39 +2289,63 @@ export function generateCityMap(
       id: 'rv_sz',
       name: '蘇州河',
       width: 1.4,
+      skipPolylineWaterCheck: SHANGHAI_EXACT_WATER_POLYS_WGS84.some((w) => w.id.startsWith('river_suzhou')),
       points: suzhouPoints,
     },
     {
       id: 'rv_qt',
       name: '錢塘江',
-      width: 12,
+      width: 28,
+      widths: QIANTANG_RIVER_WIDTHS_PX,
       points: qiantangPoints,
     },
     {
       id: 'rv_cj',
       name: '長江',
-      width: 16,
+      width: 48,
+      widths: YANGTZE_RIVER_WIDTHS_PX,
       points: yangtzePoints,
+    },
+    {
+      id: 'rv_cj_north',
+      name: '長江北支',
+      width: 36,
+      widths: YANGTZE_NORTH_BRANCH_WIDTHS_PX,
+      points: yangtzeNorthPoints,
     },
   ];
 
-  // 3. Exact inland water bodies (Huangpu bank polygon, Dianshan, Dishui, Taihu, Hongze, Gaoyou, Qiandao)
-  const waterPolygons = [
-    {
-      id: 'river_huangpu_poly',
-      name: '黃浦江',
-      points: SHANGHAI_HUANGPU_POLY_WGS84.map(([la, lo]) => toWorld(la, lo)),
-    },
-    {
-      id: 'lake_dianshan',
-      name: '澱山湖',
-      points: SHANGHAI_DIANSHAN_LAKE_WGS84.map(([la, lo]) => toWorld(la, lo)),
-    },
-    {
-      id: 'lake_dishui',
-      name: '滴水湖',
-      points: SHANGHAI_DISHUI_LAKE_WGS84.map(([la, lo]) => toWorld(la, lo)),
-    },
+  // 3. Exact inland water bodies (sub-meter Shanghai Huangpu/Suzhou/Dianshan/Dishui with island holes + regional lakes)
+  const shanghaiWaterPolygons =
+    SHANGHAI_EXACT_WATER_POLYS_WGS84.length > 0
+      ? SHANGHAI_EXACT_WATER_POLYS_WGS84.map((w) => ({
+          id: w.id,
+          name: w.name,
+          points: w.points.map(([la, lo]) => toWorld(la, lo)),
+          ...(w.holes && w.holes.length > 0
+            ? { holes: w.holes.map((h) => h.map(([la, lo]) => toWorld(la, lo))) }
+            : {}),
+        }))
+      : [
+          {
+            id: 'river_huangpu_poly',
+            name: '黃浦江',
+            points: SHANGHAI_HUANGPU_POLY_WGS84.map(([la, lo]) => toWorld(la, lo)),
+          },
+          {
+            id: 'lake_dianshan',
+            name: '澱山湖',
+            points: SHANGHAI_DIANSHAN_LAKE_WGS84.map(([la, lo]) => toWorld(la, lo)),
+          },
+          {
+            id: 'lake_dishui',
+            name: '滴水湖',
+            points: SHANGHAI_DISHUI_LAKE_WGS84.map(([la, lo]) => toWorld(la, lo)),
+          },
+        ];
+
+  const waterPolygons: NonNullable<CityMap['waterPolygons']> = [
+    ...shanghaiWaterPolygons,
     {
       id: 'lake_taihu',
       name: '太湖',
@@ -2363,16 +2446,19 @@ export function generateCityMap(
 
   const waterChecks = waterPolygons.map((lake) => ({
     ...computeRingBbox(lake.points),
+    holes: (lake.holes ?? []).filter((h) => h.length >= 3).map(computeRingBbox),
   }));
 
   const riverChecks = rivers
     .filter((rv) => !rv.skipPolylineWaterCheck)
     .map((rv) => {
       const bb = computeRingBbox(rv.points);
-      const pad = rv.width * 0.6;
+      const maxW = rv.widths && rv.widths.length > 0 ? Math.max(rv.width, ...rv.widths) : rv.width;
+      const pad = maxW * 0.6;
       return {
         points: rv.points,
-        threshold: rv.width * 0.55,
+        width: rv.width,
+        widths: rv.widths,
         minX: bb.minX - pad,
         maxX: bb.maxX + pad,
         minY: bb.minY - pad,
@@ -2447,14 +2533,25 @@ export function generateCityMap(
       if (!isWater) {
         for (const wc of waterChecks) {
           if (wx >= wc.minX && wx <= wc.maxX && wy >= wc.minY && wy <= wc.maxY && isPointInRing(wx, wy, wc.ring)) {
-            isWater = true;
-            break;
+            const inHole = wc.holes.some(
+              (h) => wx >= h.minX && wx <= h.maxX && wy >= h.minY && wy <= h.maxY && isPointInRing(wx, wy, h.ring)
+            );
+            if (!inHole) {
+              isWater = true;
+              break;
+            }
           }
         }
       }
       if (!isWater) {
         for (const rc of riverChecks) {
-          if (wx >= rc.minX && wx <= rc.maxX && wy >= rc.minY && wy <= rc.maxY && distToPolyline(wx, wy, rc.points) <= rc.threshold) {
+          if (
+            wx >= rc.minX &&
+            wx <= rc.maxX &&
+            wy >= rc.minY &&
+            wy <= rc.maxY &&
+            isPointInRiverPath(wx, wy, rc.points, rc.width, rc.widths, 1.05)
+          ) {
             isWater = true;
             break;
           }
@@ -2764,4 +2861,167 @@ export function applySpawnToMap(
   map.subtitle = `${finalSpawn.provinceName} · ${cityName}${leadDist ? `（${leadDist.name}）` : ''} · 分級聯動解鎖`;
   return finalSpawn;
 }
+
+export function recomputeCoastalCellsPrecision(map: CityMap): boolean {
+  const { cols, rows, cellSize, width: w, height: h, districts, waterPolygons = [], rivers } = map;
+  if (cols <= 0 || rows <= 0 || districts.length === 0) return false;
+
+  const computeRingBbox = (ring: { x: number; y: number }[]) => {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of ring) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { ring, minX, maxX, minY, maxY };
+  };
+
+  const landChecks = districts.map((d) => {
+    const rings = (d.polygons ?? (d.polygon ? [d.polygon] : [])).filter((r) => r.length >= 3).map(computeRingBbox);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const rb of rings) {
+      if (rb.minX < minX) minX = rb.minX;
+      if (rb.maxX > maxX) maxX = rb.maxX;
+      if (rb.minY < minY) minY = rb.minY;
+      if (rb.maxY > maxY) maxY = rb.maxY;
+    }
+    return { rings, minX, maxX, minY, maxY };
+  });
+
+  const waterChecks = waterPolygons.map((lake) => ({
+    ...computeRingBbox(lake.points),
+    holes: (lake.holes ?? []).filter((hr) => hr.length >= 3).map(computeRingBbox),
+  }));
+
+  const riverChecks = rivers
+    .filter((rv) => !rv.skipPolylineWaterCheck && rv.points.length >= 2)
+    .map((rv) => {
+      const bb = computeRingBbox(rv.points);
+      const maxW = rv.widths && rv.widths.length > 0 ? Math.max(rv.width, ...rv.widths) : rv.width;
+      const pad = maxW * 0.6;
+      return {
+        points: rv.points,
+        width: rv.width,
+        widths: rv.widths,
+        minX: bb.minX - pad,
+        maxX: bb.maxX + pad,
+        minY: bb.minY - pad,
+        maxY: bb.maxY + pad,
+      };
+    });
+
+  const BUCKET_X = 16;
+  const BUCKET_Y = 24;
+  const bucketW = w / BUCKET_X;
+  const bucketH = h / BUCKET_Y;
+  const buckets: Array<typeof landChecks> = Array.from({ length: BUCKET_X * BUCKET_Y }, () => []);
+  for (const dc of landChecks) {
+    if (!Number.isFinite(dc.minX)) continue;
+    const x0 = Math.max(0, Math.min(BUCKET_X - 1, Math.floor(dc.minX / bucketW)));
+    const x1 = Math.max(0, Math.min(BUCKET_X - 1, Math.floor(dc.maxX / bucketW)));
+    const y0 = Math.max(0, Math.min(BUCKET_Y - 1, Math.floor(dc.minY / bucketH)));
+    const y1 = Math.max(0, Math.min(BUCKET_Y - 1, Math.floor(dc.maxY / bucketH)));
+    for (let by = y0; by <= y1; by++) {
+      for (let bx = x0; bx <= x1; bx++) buckets[by * BUCKET_X + bx].push(dc);
+    }
+  }
+
+  const isInsideDistrict = (sx: number, sy: number): boolean => {
+    const bx = Math.max(0, Math.min(BUCKET_X - 1, Math.floor(sx / bucketW)));
+    const by = Math.max(0, Math.min(BUCKET_Y - 1, Math.floor(sy / bucketH)));
+    const list = buckets[by * BUCKET_X + bx];
+    for (let i = 0; i < list.length; i++) {
+      const dc = list[i];
+      if (sx < dc.minX || sx > dc.maxX || sy < dc.minY || sy > dc.maxY) continue;
+      for (let j = 0; j < dc.rings.length; j++) {
+        const rb = dc.rings[j];
+        if (sx >= rb.minX && sx <= rb.maxX && sy >= rb.minY && sy <= rb.maxY && isPointInRing(sx, sy, rb.ring)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const wpQGrid = getWorldPopCellQ();
+  const edgeOffsets = [
+    [-0.33, 0], [0.33, 0], [0, -0.33], [0, 0.33],
+    [-0.33, -0.33], [0.33, -0.33], [-0.33, 0.33], [0.33, 0.33],
+  ];
+
+  let flipped = 0;
+  for (let i = 0; i < map.cells.length; i++) {
+    const cell = map.cells[i];
+    const wx = (cell.gx + 0.5) * cellSize;
+    const wy = (cell.gy + 0.5) * cellSize;
+
+    let insideLand = isInsideDistrict(wx, wy);
+    if (!insideLand) {
+      for (let k = 0; k < edgeOffsets.length; k++) {
+        if (isInsideDistrict(wx + edgeOffsets[k][0] * cellSize, wy + edgeOffsets[k][1] * cellSize)) {
+          insideLand = true;
+          break;
+        }
+      }
+    }
+
+    let isWater = !insideLand;
+    if (!isWater) {
+      for (const wc of waterChecks) {
+        if (wx >= wc.minX && wx <= wc.maxX && wy >= wc.minY && wy <= wc.maxY && isPointInRing(wx, wy, wc.ring)) {
+          const inHole = wc.holes.some(
+            (hr) => wx >= hr.minX && wx <= hr.maxX && wy >= hr.minY && wy <= hr.maxY && isPointInRing(wx, wy, hr.ring)
+          );
+          if (!inHole) {
+            isWater = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!isWater) {
+      for (const rc of riverChecks) {
+        if (
+          wx >= rc.minX && wx <= rc.maxX && wy >= rc.minY && wy <= rc.maxY &&
+          isPointInRiverPath(wx, wy, rc.points, rc.width, rc.widths, 1.05)
+        ) {
+          isWater = true;
+          break;
+        }
+      }
+    }
+
+    const nextTerrain: TerrainType = isWater ? 'water' : 'land';
+    if (cell.terrain !== nextTerrain) {
+      cell.terrain = nextTerrain;
+      flipped++;
+      if (isWater) {
+        cell.elevation = 0.12;
+        cell.zone = 'none';
+        cell.population = 0;
+        cell.jobs = 0;
+        cell.densityPerSqKm = 0;
+      } else {
+        const wpQ = wpQGrid[cell.gy * cols + cell.gx] ?? 0;
+        const wpRatio = wpQ / 255;
+        cell.elevation = 0.42;
+        cell.zone = wpRatio > 0.25 ? 'residential' : 'none';
+        cell.densityPerSqKm = Math.round(decodeWorldPopQToDensityKm2(wpQ));
+        const scalar = Math.round(Math.max(45, Math.pow(wpRatio, 1.35) * 2100));
+        cell.population = Math.max(40, Math.round(scalar * 0.78));
+        cell.jobs = Math.max(15, Math.round(scalar * 0.22));
+      }
+    }
+  }
+
+  registerCityCellsBaseline(map.cells);
+  map.buildings = generateBuildingsFromCells(cols, rows, cellSize, map.cells, map.seed, [], {
+    rivers,
+    waterPolygons,
+    districts,
+  });
+  return flipped > 0;
+}
+
 

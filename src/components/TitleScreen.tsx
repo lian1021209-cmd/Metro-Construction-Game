@@ -1,5 +1,8 @@
-import React, { useEffect, useRef } from 'react';
-import { ArrowRight, MapPin, Play, Volume2, VolumeX } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowRight, MapPin, MessageSquare, Play, Volume2, VolumeX } from 'lucide-react';
+import { fetchPublicFeedbackPosts } from '../firebase/feedbackService';
+import { FeedbackModal } from './FeedbackModal';
+import { FirestoreErrorBoundary } from './FirestoreErrorBoundary';
 
 interface TitleScreenProps {
   currentCityLabel: string;
@@ -33,6 +36,22 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onOpenGdd,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackCount, setFeedbackCount] = useState<number | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    fetchPublicFeedbackPosts(60)
+      .then((list) => {
+        if (mounted) setFeedbackCount(list.length);
+      })
+      .catch(() => {
+        // fallback cleanly if offline
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -343,6 +362,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             設計文件
           </button>
           <button
+            onClick={() => setFeedbackOpen(true)}
+            className="hover:text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            意見箱
+          </button>
+          <button
             onClick={onToggleMute}
             className="hover:text-slate-950 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -431,6 +456,18 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               </button>
 
               <button
+                onClick={() => setFeedbackOpen(true)}
+                className="text-xs font-medium text-slate-700 hover:text-slate-950 flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer tabular-nums"
+              >
+                <MessageSquare className="w-3.5 h-3.5 text-slate-500" />
+                <span>
+                  {feedbackCount !== null
+                    ? `玩家意見箱 (${feedbackCount} 則討論)`
+                    : '玩家意見箱與評論'}
+                </span>
+              </button>
+
+              <button
                 onClick={onOpenGdd}
                 className="sm:hidden text-xs font-medium text-slate-600 hover:text-slate-950 transition-colors whitespace-nowrap cursor-pointer"
               >
@@ -440,6 +477,14 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           </div>
         </div>
       </main>
+
+      <FirestoreErrorBoundary>
+        <FeedbackModal
+          open={feedbackOpen}
+          onClose={() => setFeedbackOpen(false)}
+          onPostsCountChange={(count) => setFeedbackCount(count)}
+        />
+      </FirestoreErrorBoundary>
     </div>
   );
 };

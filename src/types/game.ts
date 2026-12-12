@@ -222,7 +222,12 @@ export interface CityMap {
   cities?: CityRegionInfo[];
   roads: RoadSegment[];
   rivers: RiverPath[];
-  waterPolygons?: { id: string; name: string; points: { x: number; y: number }[] }[];
+  waterPolygons?: {
+    id: string;
+    name: string;
+    points: { x: number; y: number }[];
+    holes?: { x: number; y: number }[][];
+  }[];
   hills: HillContour[];
   buildings: BuildingModel[];
   pois: CityPoi[];
@@ -456,7 +461,7 @@ export const STATION_CONFIGS: Record<
   {
     label: string;
     shortLabel: string;
-    cost: number; // 萬元 (e.g. 12000 = 1.20億元)
+    cost: number; // 萬元 (e.g. 7500 = 0.75億元)
     maintenance: number; // 萬元 / 日
     defaultPlatforms: number;
     maxCars: number;
@@ -470,8 +475,8 @@ export const STATION_CONFIGS: Record<
   small: {
     label: '小型站',
     shortLabel: '小',
-    cost: 12000, // 1.20 億元
-    maintenance: 2, // 2 萬元/日
+    cost: 5500, // 0.55 億元
+    maintenance: 0.6, // 0.6 萬元/日
     defaultPlatforms: 2,
     maxCars: 4,
     hourlyCapacity: 15000,
@@ -483,8 +488,8 @@ export const STATION_CONFIGS: Record<
   standard: {
     label: '中型標準站',
     shortLabel: '中',
-    cost: 20000, // 2.00 億元
-    maintenance: 3, // 3 萬元/日
+    cost: 9500, // 0.95 億元
+    maintenance: 1.1, // 1.1 萬元/日
     defaultPlatforms: 2,
     maxCars: 6,
     hourlyCapacity: 35000,
@@ -496,8 +501,8 @@ export const STATION_CONFIGS: Record<
   hub: {
     label: '大型轉運樞紐',
     shortLabel: '大',
-    cost: 32000, // 3.20 億元
-    maintenance: 5, // 5 萬元/日
+    cost: 16500, // 1.65 億元
+    maintenance: 1.8, // 1.8 萬元/日
     defaultPlatforms: 4,
     maxCars: 8,
     hourlyCapacity: 70000,
@@ -509,8 +514,8 @@ export const STATION_CONFIGS: Record<
   mall: {
     label: '超大型樞紐',
     shortLabel: '樞紐',
-    cost: 57600, // 5.76 億元
-    maintenance: 8, // 8 萬元/日
+    cost: 28000, // 2.80 億元
+    maintenance: 2.8, // 2.8 萬元/日
     defaultPlatforms: 6,
     maxCars: 12,
     hourlyCapacity: 150000,
@@ -628,9 +633,9 @@ export const TOD_CONFIGS: Record<
     id: 'retail',
     label: '地鐵商業廣場',
     shortBadge: '商',
-    costWan: 18000, // 1.80 億元
+    costWan: 11000, // 1.10 億元
     presaleRebateWan: 0,
-    baseMonthlyRentWan: 2450,
+    baseMonthlyRentWan: 3100,
     jobsBoost: 650,
     popBoost: 120,
     landValueBoost: 0.35,
@@ -640,9 +645,9 @@ export const TOD_CONFIGS: Record<
     id: 'office',
     label: 'TOD 寫字樓綜合體',
     shortBadge: '辦',
-    costWan: 28000, // 2.80 億元
+    costWan: 17000, // 1.70 億元
     presaleRebateWan: 0,
-    baseMonthlyRentWan: 3850,
+    baseMonthlyRentWan: 4800,
     jobsBoost: 1150,
     popBoost: 80,
     landValueBoost: 0.45,
@@ -652,9 +657,9 @@ export const TOD_CONFIGS: Record<
     id: 'apartment',
     label: '上蓋住宅社區',
     shortBadge: '住',
-    costWan: 22000, // 2.20 億元
-    presaleRebateWan: 6500, // 竣工預售回款 0.65 億元
-    baseMonthlyRentWan: 1950,
+    costWan: 13500, // 1.35 億元
+    presaleRebateWan: 5200, // 竣工預售回款 0.52 億元
+    baseMonthlyRentWan: 2600,
     jobsBoost: 150,
     popBoost: 1450,
     landValueBoost: 0.3,
@@ -684,7 +689,7 @@ export function computeStationTodMonthlyRentWan(
 export function getEffectiveLoanMonthlyRate(baseMonthlyRate: number, todCount: number): number {
   // Each TOD property acts as real-estate collateral, discounting monthly interest up to 0.15% (1.8% APR)
   const discount = Math.min(0.0015, todCount * 0.0003);
-  return Math.max(0.0015, Number((baseMonthlyRate - discount).toFixed(5)));
+  return Math.max(0.0012, Number((baseMonthlyRate - discount).toFixed(5)));
 }
 
 export const LOAN_OFFERS: LoanOffer[] = [
@@ -693,7 +698,7 @@ export const LOAN_OFFERS: LoanOffer[] = [
     name: '營運周轉短貸',
     nameEn: 'Working Capital Loan',
     principalWan: 50000, // 5.00 億元
-    monthlyRate: 0.0035, // 4.2% 年息
+    monthlyRate: 0.0028, // 3.36% 年息
     months: 12,
     note: '低門檻快速調度資金，12 個月本息攤還',
   },
@@ -702,7 +707,7 @@ export const LOAN_OFFERS: LoanOffer[] = [
     name: '軌道基建專案貸',
     nameEn: 'Metro CapEx Facility',
     principalWan: 150000, // 15.00 億元
-    monthlyRate: 0.0045, // 5.4% 年息
+    monthlyRate: 0.0036, // 4.32% 年息
     months: 24,
     note: '適合擴建跨江線路與上蓋商辦物業，24 期償還',
   },
@@ -711,7 +716,7 @@ export const LOAN_OFFERS: LoanOffer[] = [
     name: 'TOD 開發專項債券',
     nameEn: 'TOD Transit Bond',
     principalWan: 350000, // 35.00 億元
-    monthlyRate: 0.005, // 6.0% 年息
+    monthlyRate: 0.0042, // 5.04% 年息
     months: 36,
     note: '大宗站城一體開發融資，36 期長年限低壓分攤',
   },
