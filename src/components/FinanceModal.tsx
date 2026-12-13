@@ -1,0 +1,282 @@
+import React, { useEffect } from 'react';
+import { Coins, Receipt, TrendingDown, TrendingUp, X } from 'lucide-react';
+import type { ConstructionExpenseEntry, EconomyMode } from '../types/metro';
+import type { DailyFinanceReport } from '../utils/economicsEngine';
+
+interface FinanceModalProps {
+  open: boolean;
+  onClose: () => void;
+  economyMode: EconomyMode;
+  onChangeEconomyMode: (mode: EconomyMode) => void;
+  fundsYi: number;
+  dailyFinance: DailyFinanceReport;
+  constructionLedger: ConstructionExpenseEntry[];
+}
+
+const CATEGORY_LABEL: Record<ConstructionExpenseEntry['category'], string> = {
+  station: '建站',
+  segment: '区间',
+  upgrade: '改造',
+};
+
+export const FinanceModal: React.FC<FinanceModalProps> = ({
+  open,
+  onClose,
+  economyMode,
+  onChangeEconomyMode,
+  fundsYi,
+  dailyFinance,
+  constructionLedger,
+}) => {
+  useEffect(() => {
+    if (!open) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [onClose, open]);
+
+  if (!open) return null;
+
+  const isPositiveNet = dailyFinance.dailyNetWan >= 0;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="财务与运营收支明细"
+      className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-700/80 bg-[#131d31] text-slate-100 shadow-2xl">
+        {/* 头部 */}
+        <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-3.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Receipt className="h-4 w-4 text-sky-400 shrink-0" />
+            <h2 className="text-sm font-semibold tracking-wide text-slate-100 truncate">
+              财务与运营收支明细
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="flex items-center gap-1 rounded-md bg-[#0f172a] p-0.5">
+              <button
+                type="button"
+                onClick={() => onChangeEconomyMode('business')}
+                className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  economyMode === 'business'
+                    ? 'bg-sky-500 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                经营模式
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeEconomyMode('sandbox')}
+                className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  economyMode === 'sandbox'
+                    ? 'bg-amber-400 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                无限资金沙盒
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭财务明细"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* 核心指标概览 */}
+        <div className="grid grid-cols-1 gap-3 border-b border-slate-800/90 bg-[#0f172a]/55 px-5 py-4 sm:grid-cols-3">
+          <div className="rounded-md border border-slate-800 bg-[#0f172a] px-3.5 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              <Coins className="h-3.5 w-3.5 text-amber-300" />
+              <span>当前可用资金</span>
+            </div>
+            <div className="font-mono-tabular mt-1 text-base font-semibold text-slate-100">
+              {economyMode === 'sandbox' ? (
+                <span className="text-amber-300">无限（沙盒）</span>
+              ) : (
+                `¥ ${fundsYi.toFixed(2)} 亿元`
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-md border border-slate-800 bg-[#0f172a] px-3.5 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+              {isPositiveNet ? (
+                <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <TrendingDown className="h-3.5 w-3.5 text-rose-400" />
+              )}
+              <span>日运营净收支</span>
+            </div>
+            <div
+              className={`font-mono-tabular mt-1 text-base font-semibold ${
+                isPositiveNet ? 'text-emerald-300' : 'text-rose-300'
+              }`}
+            >
+              {isPositiveNet ? '+' : ''}
+              {dailyFinance.dailyNetWan.toFixed(2)} 万元/日
+            </div>
+          </div>
+
+          <div className="rounded-md border border-slate-800 bg-[#0f172a] px-3.5 py-2.5">
+            <div className="text-[11px] text-slate-400">
+              日均完成 OD 客流 · 均价
+            </div>
+            <div className="font-mono-tabular mt-1 text-base font-semibold text-sky-300">
+              {Math.round(dailyFinance.dailyRidership).toLocaleString('zh-CN')}
+              <span className="ml-1.5 text-xs font-normal text-slate-300">
+                人次 ·{' '}
+                {dailyFinance.avgFareYuan > 0
+                  ? `¥${dailyFinance.avgFareYuan}`
+                  : '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 双栏明细 */}
+        <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto px-5 py-4 md:grid-cols-2">
+          {/* 左：每日运营收支 */}
+          <section className="flex flex-col rounded-md border border-slate-800 bg-[#0f172a]/70 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-slate-200">
+                每日运营收支预算
+              </h3>
+              <span className="text-[11px] text-slate-500">单位：万元 / 日</span>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-slate-200">票务收入</div>
+                  <div className="text-[11px] text-slate-500">
+                    阶梯票价 ¥3–¥7 · 均距 {dailyFinance.avgTripKm.toFixed(1)} km
+                  </div>
+                </div>
+                <span className="font-mono-tabular font-semibold text-emerald-300 shrink-0">
+                  +{dailyFinance.dailyTicketRevenueWan.toFixed(2)}
+                </span>
+              </div>
+
+              <div className="border-t border-slate-800/80 pt-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-slate-200">线路轨道维护费</div>
+                  <div className="font-mono-tabular text-[11px] text-slate-500">
+                    地下 {dailyFinance.undergroundKm.toFixed(1)} · 高架{' '}
+                    {dailyFinance.elevatedKm.toFixed(1)} · 地面{' '}
+                    {dailyFinance.atGradeKm.toFixed(1)} km
+                  </div>
+                </div>
+                <span className="font-mono-tabular font-medium text-rose-300 shrink-0">
+                  -{dailyFinance.dailyTrackMaintWan.toFixed(2)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-slate-200">车站日常运营费</div>
+                  <div className="text-[11px] text-slate-500">
+                    依站体敷设与站台规模计费
+                  </div>
+                </div>
+                <span className="font-mono-tabular font-medium text-rose-300 shrink-0">
+                  -{dailyFinance.dailyStationOpWan.toFixed(2)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-slate-200">列车出车与牵引能耗</div>
+                  <div className="font-mono-tabular text-[11px] text-slate-500">
+                    全网配车共 {dailyFinance.totalActiveTrains} 列
+                  </div>
+                </div>
+                <span className="font-mono-tabular font-medium text-rose-300 shrink-0">
+                  -{dailyFinance.dailyTrainOpWan.toFixed(2)}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-auto border-t border-slate-800 pt-3 flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200">日运营净额</span>
+              <span
+                className={`font-mono-tabular font-semibold ${
+                  isPositiveNet ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+              >
+                {isPositiveNet ? '+' : ''}
+                {dailyFinance.dailyNetWan.toFixed(2)} 万元/日
+              </span>
+            </div>
+          </section>
+
+          {/* 右：近期建设支出 */}
+          <section className="flex flex-col rounded-md border border-slate-800 bg-[#0f172a]/70 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold text-slate-200">
+                近期建设工程支出
+              </h3>
+              <span className="text-[11px] text-slate-500">单位：亿元</span>
+            </div>
+
+            {constructionLedger.length === 0 ? (
+              <div className="flex flex-1 min-h-[140px] items-center justify-center rounded border border-dashed border-slate-800 px-3 text-center text-xs text-slate-500">
+                暂无近期新增建设记录
+                <br />
+                双击地图建站或改建线路后将在此入账
+              </div>
+            ) : (
+              <div className="max-h-[220px] space-y-2 overflow-y-auto pr-1">
+                {constructionLedger.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex items-center justify-between gap-2.5 rounded border border-slate-800/80 bg-[#131d31]/80 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 shrink-0">
+                        {CATEGORY_LABEL[entry.category]}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-slate-200">
+                          {entry.label}
+                        </div>
+                        <div className="font-mono-tabular text-[10px] text-slate-500">
+                          模拟时间 {entry.simTimeHHMM}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="font-mono-tabular font-semibold text-amber-300 shrink-0">
+                      -{entry.amountYi.toFixed(2)} 亿
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* 底部说明 */}
+        <div className="border-t border-slate-800 bg-[#0f172a]/70 px-5 py-2.5 text-[11px] text-slate-400">
+          {economyMode === 'business'
+            ? '经营模式已启用：穿江隧道（+45%）与跨河高架（+35%）将触发造价加成，资金不足时无法强行新建超长工程。'
+            : '无限资金沙盒模式：资金不设限制，仍实时统计建设造价、每日票务收入与运维收支。'}
+        </div>
+      </div>
+    </div>
+  );
+};

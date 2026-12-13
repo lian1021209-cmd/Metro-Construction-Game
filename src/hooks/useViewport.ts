@@ -1,0 +1,64 @@
+import { useCallback, useRef, useState } from 'react';
+import L from 'leaflet';
+import { CITY_BOUNDS_DELTA, CITY_PRESETS } from '../data/defaultBlueprint';
+import type { CityPresetId, GeoPoint, MapViewportState } from '../types/metro';
+import { wgs84ToGcj02 } from '../utils/geometry';
+
+export function useViewport(initialCity: CityPresetId = 'shanghai') {
+  const preset = CITY_PRESETS[initialCity];
+  const mapRef = useRef<L.Map | null>(null);
+
+  const [viewport, setViewport] = useState<MapViewportState>({
+    center: preset.center,
+    zoom: preset.zoom,
+  });
+
+  const attachMap = useCallback((map: L.Map | null) => {
+    mapRef.current = map;
+  }, []);
+
+  const syncFromMap = useCallback((center: GeoPoint, zoom: number) => {
+    setViewport({ center, zoom });
+  }, []);
+
+  const zoomIn = useCallback(() => {
+    mapRef.current?.zoomIn();
+  }, []);
+
+  const zoomOut = useCallback(() => {
+    mapRef.current?.zoomOut();
+  }, []);
+
+  const flyToCity = useCallback((cityId: CityPresetId, useGcj02 = false) => {
+    const target = CITY_PRESETS[cityId];
+    const displayCenter = useGcj02 ? wgs84ToGcj02(target.center) : target.center;
+    const swWgs: GeoPoint = {
+      lat: target.center.lat - CITY_BOUNDS_DELTA.lat,
+      lng: target.center.lng - CITY_BOUNDS_DELTA.lng,
+    };
+    const neWgs: GeoPoint = {
+      lat: target.center.lat + CITY_BOUNDS_DELTA.lat,
+      lng: target.center.lng + CITY_BOUNDS_DELTA.lng,
+    };
+    const sw = useGcj02 ? wgs84ToGcj02(swWgs) : swWgs;
+    const ne = useGcj02 ? wgs84ToGcj02(neWgs) : neWgs;
+
+    setViewport({ center: target.center, zoom: target.zoom });
+    if (mapRef.current) {
+      mapRef.current.setMaxBounds(L.latLngBounds([sw.lat, sw.lng], [ne.lat, ne.lng]));
+      mapRef.current.setView([displayCenter.lat, displayCenter.lng], target.zoom, {
+        animate: false,
+      });
+    }
+  }, []);
+
+  return {
+    viewport,
+    mapRef,
+    attachMap,
+    syncFromMap,
+    zoomIn,
+    zoomOut,
+    flyToCity,
+  };
+}

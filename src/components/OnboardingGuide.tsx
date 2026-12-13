@@ -1,0 +1,94 @@
+import React from 'react';
+import { Camera, Clock, MapPin, Plus, X } from 'lucide-react';
+
+interface OnboardingGuideProps {
+  visible: boolean;
+  shiftLeft?: boolean;
+  onDismiss: () => void;
+}
+
+const GUIDE_STEPS = [
+  {
+    step: '1',
+    icon: Plus,
+    title: '新增线路',
+    desc: '点击左上角「新增线路」切换或新建地铁线路。',
+  },
+  {
+    step: '2',
+    icon: MapPin,
+    title: '双击建站',
+    desc: '地图双击新增车站，线段双击插站，拖拽调整站位。',
+  },
+  {
+    step: '3',
+    icon: Clock,
+    title: '切换时间倍速',
+    desc: '通过顶部「1x / 2x / 4x」观察早晚高峰客流与列车运行。',
+  },
+  {
+    step: '4',
+    icon: Camera,
+    title: '导出蓝图',
+    desc: '右上角支持本地存档、JSON 分享及高清 PNG 截图。',
+  },
+] as const;
+
+export const OnboardingGuide: React.FC<OnboardingGuideProps> = ({
+  visible,
+  shiftLeft = false,
+  onDismiss,
+}) => {
+  if (!visible) return null;
+
+  return (
+    <aside
+      aria-label="新手快速上手引导"
+      className={`pointer-events-auto fixed bottom-4 z-[840] w-[296px] rounded-lg border border-slate-700/80 bg-[#131d31]/95 p-3.5 text-xs text-slate-200 shadow-2xl backdrop-blur-md transition-all duration-150 ${
+        shiftLeft ? 'right-[364px]' : 'right-4'
+      }`}
+    >
+      <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+        <span className="font-semibold tracking-wide text-slate-100">
+          快速上手 · 4 步规划路网
+        </span>
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="关闭引导卡片"
+          title="关闭并记住，不再弹出"
+          className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <ol className="space-y-2">
+        {GUIDE_STEPS.map(({ step, icon: Icon, title, desc }) => (
+          <li key={step} className="flex items-start gap-2.5">
+            <span className="font-mono-tabular mt-0.5 inline-flex h-4.5 w-4.5 items-center justify-center rounded bg-sky-500/20 text-[10px] font-semibold text-sky-300 shrink-0">
+              {step}
+            </span>
+            <div className="min-w-0 leading-relaxed">
+              <div className="flex items-center gap-1 font-medium text-slate-100">
+                <Icon className="h-3 w-3 text-sky-400 shrink-0" />
+                <span>{title}</span>
+              </div>
+              <p className="text-[11px] text-slate-400">{desc}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+
+      <div className="mt-3 pt-2.5 border-t border-slate-800/90 flex justify-end">
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="inline-flex h-7 items-center rounded bg-sky-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 cursor-pointer"
+        >
+          我知道了
+        </button>
+      </div>
+    </aside>
+  );
+};
