@@ -1,5 +1,9 @@
 import type { GeoPoint, MetroLine, MetroStation } from '../types/metro';
-import { haversineDistanceMeters } from './geometry';
+import {
+  polylineLengthMeters,
+  samplePolylinePointAndBearing,
+  sampleSegmentCurve,
+} from './geometry';
 import type { NetworkOdEvaluation } from './odFlowEngine';
 
 export interface TimePeriodInfo {
@@ -15,6 +19,7 @@ export interface LineSegmentSchedule {
   toId: string;
   fromPos: GeoPoint;
   toPos: GeoPoint;
+  curvePoints: GeoPoint[];
   rideMinutes: number;
   dwellAtEndMinutes: number;
 }
@@ -149,10 +154,16 @@ export function computeLineOperationTiming(
     const toId = validIds[i + 1];
     const stA = stations[fromId];
     const stB = stations[toId];
-    const distMeters = haversineDistanceMeters(stA.position, stB.position);
-    const meta =
-      line.segmentMeta[`${fromId}->${toId}`] ??
-      line.segmentMeta[`${toId}->${fromId}`];
+    const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
+    const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
+    const meta = forwardMeta ?? reverseMeta;
+    const waypoints = forwardMeta?.waypoints
+      ? forwardMeta.waypoints
+      : reverseMeta?.waypoints
+      ? [...reverseMeta.waypoints].reverse()
+      : undefined;
+    const curvePoints = sampleSegmentCurve(stA.position, stB.position, waypoints);
+    const distMeters = polylineLengthMeters(curvePoints);
     const speedKmh = meta?.designSpeedKmh ?? 80;
     const effectiveMPerMin = (speedKmh * 0.56 * 1000) / 60;
     const rideMinutes = Math.max(
@@ -167,6 +178,7 @@ export function computeLineOperationTiming(
       toId,
       fromPos: stA.position,
       toPos: stB.position,
+      curvePoints,
       rideMinutes,
       dwellAtEndMinutes,
     });
@@ -179,10 +191,16 @@ export function computeLineOperationTiming(
     const toId = validIds[i - 1];
     const stA = stations[fromId];
     const stB = stations[toId];
-    const distMeters = haversineDistanceMeters(stA.position, stB.position);
-    const meta =
-      line.segmentMeta[`${fromId}->${toId}`] ??
-      line.segmentMeta[`${toId}->${fromId}`];
+    const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
+    const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
+    const meta = forwardMeta ?? reverseMeta;
+    const waypoints = forwardMeta?.waypoints
+      ? forwardMeta.waypoints
+      : reverseMeta?.waypoints
+      ? [...reverseMeta.waypoints].reverse()
+      : undefined;
+    const curvePoints = sampleSegmentCurve(stA.position, stB.position, waypoints);
+    const distMeters = polylineLengthMeters(curvePoints);
     const speedKmh = meta?.designSpeedKmh ?? 80;
     const effectiveMPerMin = (speedKmh * 0.56 * 1000) / 60;
     const rideMinutes = Math.max(
@@ -197,6 +215,7 @@ export function computeLineOperationTiming(
       toId,
       fromPos: stA.position,
       toPos: stB.position,
+      curvePoints,
       rideMinutes,
       dwellAtEndMinutes,
     });
@@ -233,13 +252,6 @@ export function computeLineOperationTiming(
   };
 }
 
-function computeScreenBearingDeg(from: GeoPoint, to: GeoPoint): number {
-  const avgLatRad = (((from.lat + to.lat) * 0.5) * Math.PI) / 180;
-  const dx = (to.lng - from.lng) * Math.cos(avgLatRad);
-  const dy = -(to.lat - from.lat);
-  return (Math.atan2(dy, dx) * 180) / Math.PI;
-}
-
 /**
  * 采样指定模拟时刻下全网各条线路上的向量小列车实时位置与朝向
  */
@@ -263,27 +275,25 @@ export function sampleTrainsOnNetwork(
       for (const leg of timing.legs) {
         const legTotal = leg.rideMinutes + leg.dwellAtEndMinutes;
         if (phase <= legTotal) {
-          const bearingDeg = computeScreenBearingDeg(leg.fromPos, leg.toPos);
           if (phase <= leg.rideMinutes) {
             const t = phase / Math.max(0.01, leg.rideMinutes);
+            const sampled = samplePolylinePointAndBearing(leg.curvePoints, t);
             samples.push({
               trainId: `${line.id}-t${k}`,
               lineId: line.id,
               color: line.color,
-              position: {
-                lat: leg.fromPos.lat + (leg.toPos.lat - leg.fromPos.lat) * t,
-                lng: leg.fromPos.lng + (leg.toPos.lng - leg.fromPos.lng) * t,
-              },
-              bearingDeg,
+              position: sampled.position,
+              bearingDeg: sampled.bearingDeg,
               isDwelling: false,
             });
           } else {
+            const endSample = samplePolylinePointAndBearing(leg.curvePoints, 1);
             samples.push({
               trainId: `${line.id}-t${k}`,
               lineId: line.id,
               color: line.color,
               position: leg.toPos,
-              bearingDeg,
+              bearingDeg: endSample.bearingDeg,
               isDwelling: true,
             });
           }

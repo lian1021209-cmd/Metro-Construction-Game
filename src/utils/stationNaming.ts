@@ -78,6 +78,37 @@ const GENERIC_BLACKLIST = new Set([
   '中国',
 ]);
 
+const BARE_CITY_NAMES = new Set([
+  '北京',
+  '上海',
+  '天津',
+  '重庆',
+  '沈阳',
+  '哈尔滨',
+  '长春',
+  '大连',
+  '广州',
+  '深圳',
+  '成都',
+  '杭州',
+  '南京',
+  '武汉',
+  '西安',
+  '苏州',
+  '郑州',
+  '长沙',
+  '青岛',
+  '宁波',
+  '无锡',
+  '佛山',
+  '东莞',
+  '合肥',
+  '昆明',
+  '济南',
+  '厦门',
+  '福州',
+]);
+
 const CITY_PREFIX_RE =
   /^(?:北京|上海|天津|重庆|沈阳|哈尔滨|长春|大连|广州|深圳|成都|杭州|南京|武汉|西安|苏州|郑州|长沙|青岛|宁波|无锡|佛山|东莞|合肥|昆明|济南|厦门|福州)(?:市(?!政府|广场|公园|医院|大学|中学|小学|图书馆|博物馆|体育))?/;
 
@@ -101,7 +132,12 @@ export function normalizeStationName(raw: string): string {
     .replace(/[（(][^）)]*[）)]/g, '')
     .replace(/\s+/g, '');
 
-  if (/(火车站|高铁站|动车站|北京站|上海站|广州站|沈阳站|[东南西北]站)$/.test(trimmed)) {
+  if (
+    /(?:火车站|高铁站|动车站|[东南西北]站)$/.test(trimmed) ||
+    /^(?:北京|上海|天津|重庆|广州|深圳|成都|杭州|南京|武汉|西安|沈阳|郑州|长沙|苏州)站$/.test(
+      trimmed
+    )
+  ) {
     return trimmed.length <= 5 ? trimmed : trimmed.slice(0, 5);
   }
   const cleaned = trimmed.replace(/(?:地铁站|轻轨站|公交站|车站|站)$/g, '');
@@ -113,8 +149,14 @@ function isValidMetroName(name: string): boolean {
   if (!name || name.length < 2 || name.length > 5) return false;
   if (!hasCjk(name)) return false;
   if (GENERIC_BLACKLIST.has(name.toLowerCase())) return false;
+  if (BARE_CITY_NAMES.has(name) || BARE_CITY_NAMES.has(name.replace(/市$/, ''))) {
+    return false;
+  }
   if (/^[A-Za-z0-9-]+$/.test(name)) return false;
   if (/^\d+(?:号|号楼|号院|栋|单元|室|层|幢|座)/.test(name)) return false;
+  if (/(?:教学楼|实验楼|办公楼|综合楼|宿舍楼|公寓楼|食堂|餐厅|门卫室|传达室|配电房|垃圾房)$/.test(name)) {
+    return false;
+  }
   if (/^(?:无名|未命名|未知|新建|第?[一二三四五六七八九十0-9]+出?口)$/.test(name)) {
     return false;
   }
@@ -165,9 +207,12 @@ function refineOsmNames(
     return results;
   }
 
-  // 街道办 / 社区 / 居委会 / 村委会提炼核心片区词根（若已提炼出词根则不再重复输出“XX街道”）
+  // 街道办 / 社区 / 居委会 / 村委会 / 开发区提炼核心片区词根
   if (category === 'area') {
-    const stripped = base.replace(/(?:街道办事处|街道|地区办事处|社区|居委会|村委会|镇|乡)$/g, '');
+    const stripped = base.replace(
+      /(?:街道办事处|街道|地区办事处|社区居委会|居委会|村委会|社区|高新技术产业开发区|经济技术开发区|新技术开发区|风景区|旅游区|开发区|高新区|镇|乡)$/g,
+      ''
+    );
     if (stripped.length >= 2 && stripped.length <= 5) {
       push(stripped);
       return results;
@@ -178,12 +223,18 @@ function refineOsmNames(
     return results;
   }
 
-  // POI 名称：先剥离省市行政前缀，再检查是否为路口公交站牌或机构简称
+  // POI 名称：若原始名称本身已精炼（2~5字，如“深圳大学”“广州塔”“深圳北站”），直接保留不剥离城市前缀
   let shortPoi = base
-    .replace(CITY_PREFIX_RE, '')
-    .replace(DISTRICT_PREFIX_RE, '')
-    .replace(/(?:有限公司|股份有限公司|旗舰店|专卖店|大药房|分院|门诊部|总站|首末站)$/g, '')
+    .replace(/(?:有限公司|股份有限公司|旗舰店|专卖店|大药房|分院|门诊部|总站|首末站|校区|分校|院区)$/g, '')
     .trim();
+
+  if (shortPoi.length > 5) {
+    shortPoi = shortPoi
+      .replace(CITY_PREFIX_RE, '')
+      .replace(DISTRICT_PREFIX_RE, '')
+      .replace(/步行街$/g, '')
+      .trim();
+  }
 
   // 若看起来是双路名拼接（如公交站牌 "仓场路嘉罗公路"），拆分为独立道路名而非截断
   const roadSplit = extractRoadTokens(shortPoi);
@@ -195,9 +246,9 @@ function refineOsmNames(
   if (shortPoi.length > 5) {
     for (const r of roadSplit) push(r);
 
-    // 尝试截取公园 / 广场 / 医院 / 大学 / 中学 / 小学 / 体育馆 / 博物馆核心段
+    // 尝试截取公园 / 广场 / 医院 / 大学 / 中学 / 小学 / 体育馆 / 博物馆 / 大桥等核心地标段
     const landmarkMatch = shortPoi.match(
-      /[\u4e00-\u9fff]{2,4}(?:公园|广场|医院|大学|学院|中学|小学|大厦|中心|体育场|体育馆|美术馆|博物馆|植物园|动物园)/
+      /[\u4e00-\u9fff]{2,4}(?:体育中心|会展中心|市民中心|植物园|动物园|纪念馆|图书馆|美术馆|博物馆|科技馆|大剧院|公园|广场|医院|大学|学院|中学|小学|大厦|中心|体育场|体育馆|剧院|大桥|码头|古镇|枢纽)/
     );
     if (landmarkMatch) {
       shortPoi = landmarkMatch[0];
@@ -320,10 +371,20 @@ async function fetchOsmGeoPool(
     const nominatimUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1&accept-language=zh-CN,zh`;
     const photonUrl = `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}&limit=18&radius=2.5`;
 
-    const [nomRes, photonRes] = await Promise.all([
-      fetchJsonWithTimeout<NominatimResponse>(nominatimUrl, 3000, signal),
-      fetchJsonWithTimeout<PhotonResponse>(photonUrl, 3000, signal),
+    const [nomRes, firstPhotonRes] = await Promise.all([
+      fetchJsonWithTimeout<NominatimResponse>(nominatimUrl, 5000, signal),
+      fetchJsonWithTimeout<PhotonResponse>(photonUrl, 5000, signal),
     ]);
+
+    let photonRes = firstPhotonRes;
+    if (nomRes === null && photonRes === null && !signal?.aborted) {
+      await new Promise((r) => globalThis.setTimeout(r, 350));
+      photonRes = await fetchJsonWithTimeout<PhotonResponse>(
+        `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}&limit=18&radius=4.0`,
+        5000,
+        signal
+      );
+    }
 
     const items: OsmCandidateItem[] = [];
     const seenNames = new Set<string>();
@@ -383,27 +444,61 @@ async function fetchOsmGeoPool(
             ? haversineDistanceMeters(position, { lat: coords[1], lng: coords[0] })
             : 400;
 
-        if (!districtName && props.city && /区|县|市/.test(props.city)) {
-          districtName = props.city;
-        }
         if (!districtName && props.district) {
           districtName = props.district;
+        }
+        if (
+          !districtName &&
+          props.city &&
+          /区|县/.test(props.city)
+        ) {
+          districtName = props.city;
         }
         if (!fallbackCityOrArea) {
           fallbackCityOrArea = props.locality || props.district || props.city;
         }
 
         const key = props.osm_key;
-        const isRoad = key === 'highway';
-        const isPoi =
-          key === 'leisure' ||
-          key === 'amenity' ||
-          key === 'tourism' ||
+        const val = props.osm_value ?? '';
+        const isTransitStop = key === 'railway' || val === 'bus_stop';
+        const isRoad = key === 'highway' && val !== 'bus_stop';
+        const isGenericBuilding =
+          key === 'building' &&
+          val !== 'public' &&
+          val !== 'civic' &&
+          val !== 'train_station' &&
+          val !== 'transportation' &&
+          val !== 'stadium' &&
+          val !== 'hospital' &&
+          val !== 'museum';
+        const isNoisyShopOrFood =
           key === 'shop' ||
-          key === 'railway';
+          val === 'restaurant' ||
+          val === 'cafe' ||
+          val === 'fast_food' ||
+          val === 'bank' ||
+          val === 'atm' ||
+          val === 'pharmacy' ||
+          val === 'parking' ||
+          val === 'bicycle_parking' ||
+          val === 'toilets' ||
+          val === 'clinic' ||
+          val === 'dentist' ||
+          val === 'hairdresser' ||
+          val === 'fuel';
+        const isPoi =
+          isTransitStop ||
+          key === 'leisure' ||
+          (key === 'amenity' && !isNoisyShopOrFood) ||
+          key === 'tourism';
 
-        if (props.name) {
-          addItem(props.name, isRoad ? 'road' : isPoi ? 'poi' : 'area', dist);
+        if (props.name && !isGenericBuilding && !isNoisyShopOrFood) {
+          if (isTransitStop) {
+            addItem(props.name, 'poi', dist);
+            addItem(props.name, 'road', dist + 15);
+          } else {
+            addItem(props.name, isRoad ? 'road' : isPoi ? 'poi' : 'area', dist);
+          }
         }
         if (props.street) {
           addItem(props.street, 'road', dist + 25);

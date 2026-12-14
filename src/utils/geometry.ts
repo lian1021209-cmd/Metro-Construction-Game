@@ -80,6 +80,229 @@ export function isPointInGeoPolygon(point: GeoPoint, polygon: GeoPoint[]): boole
 }
 
 // ---------------------------------------------------------------------------
+// 平滑曲线轨迹采样（向心 Catmull-Rom 样条，永不自交回环）
+// ---------------------------------------------------------------------------
+
+function centripetalDt(a: GeoPoint, b: GeoPoint, cosLat: number): number {
+  const dx = (b.lng - a.lng) * cosLat;
+  const dy = b.lat - a.lat;
+  const distSq = dx * dx + dy * dy;
+  return Math.max(1e-6, Math.pow(distSq, 0.25));
+}
+
+function evalCatmullSpan(
+  p0: GeoPoint,
+  p1: GeoPoint,
+  p2: GeoPoint,
+  p3: GeoPoint,
+  u: number,
+  cosLat: number
+): GeoPoint {
+  const t0 = 0;
+  const t1 = t0 + centripetalDt(p0, p1, cosLat);
+  const t2 = t1 + centripetalDt(p1, p2, cosLat);
+  const t3 = t2 + centripetalDt(p2, p3, cosLat);
+  const t = t1 + u * (t2 - t1);
+
+  const lerpPt = (a: GeoPoint, b: GeoPoint, ta: number, tb: number): GeoPoint => {
+    const denom = tb - ta;
+    if (Math.abs(denom) < 1e-9) return a;
+    const w1 = (tb - t) / denom;
+    const w2 = (t - ta) / denom;
+    return {
+      lat: w1 * a.lat + w2 * b.lat,
+      lng: w1 * a.lng + w2 * b.lng,
+    };
+  };
+
+  const a1 = lerpPt(p0, p1, t0, t1);
+  const a2 = lerpPt(p1, p2, t1, t2);
+  const a3 = lerpPt(p2, p3, t2, t3);
+  const b1 = lerpPt(a1, a2, t0, t2);
+  const b2 = lerpPt(a2, a3, t1, t3);
+  return lerpPt(b1, b2, t1, t2);
+}
+
+/**
+ * 根据区间起讫点与可选弯曲控制点采样平滑轨迹折线
+ */
+export function sampleSegmentCurve(
+  from: GeoPoint,
+  to: GeoPoint,
+  waypoints?: GeoPoint[],
+  stepsPerSpan = 14
+): GeoPoint[] {
+  if (!waypoints || waypoints.length === 0) {
+    return [from, to];
+  }
+
+  const ctrl = [from, ...waypoints, to];
+  const n = ctrl.length;
+  const avgLatRad = (((from.lat + to.lat) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.2, Math.cos(avgLatRad));
+
+  const phantomStart: GeoPoint = {
+    lat: 2 * ctrl[0].lat - ctrl[1].lat,
+    lng: 2 * ctrl[0].lng - ctrl[1].lng,
+  };
+  const phantomEnd: GeoPoint = {
+    lat: 2 * ctrl[n - 1].lat - ctrl[n - 2].lat,
+    lng: 2 * ctrl[n - 1].lng - ctrl[n - 2].lng,
+  };
+
+  const padded = [phantomStart, ...ctrl, phantomEnd];
+  const out: GeoPoint[] = [from];
+
+  for (let i = 1; i < padded.length - 2; i += 1) {
+    const p0 = padded[i - 1];
+    const p1 = padded[i];
+    const p2 = padded[i + 1];
+    const p3 = padded[i + 2];
+    for (let s = 1; s <= stepsPerSpan; s += 1) {
+      out.push(evalCatmullSpan(p0, p1, p2, p3, s / stepsPerSpan, cosLat));
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 计算平滑曲线在第 spanIndex 段跨度（0..waypoints.length）上的中点坐标
+ */
+export function computeCurveSpanMidpoint(
+  from: GeoPoint,
+  to: GeoPoint,
+  waypoints: GeoPoint[] | undefined,
+  spanIndex: number
+): GeoPoint {
+  const pts = waypoints ?? [];
+  const ctrl = [from, ...pts, to];
+  const idx = Math.max(0, Math.min(ctrl.length - 2, spanIndex));
+  if (pts.length === 0) {
+    return {
+      lat: (from.lat + to.lat) * 0.5,
+      lng: (from.lng + to.lng) * 0.5,
+    };
+  }
+  const avgLatRad = (((from.lat + to.lat) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.2, Math.cos(avgLatRad));
+  const phantomStart: GeoPoint = {
+    lat: 2 * ctrl[0].lat - ctrl[1].lat,
+    lng: 2 * ctrl[0].lng - ctrl[1].lng,
+  };
+  const phantomEnd: GeoPoint = {
+    lat: 2 * ctrl[ctrl.length - 1].lat - ctrl[ctrl.length - 2].lat,
+    lng: 2 * ctrl[ctrl.length - 1].lng - ctrl[ctrl.length - 2].lng,
+  };
+  const padded = [phantomStart, ...ctrl, phantomEnd];
+  return evalCatmullSpan(
+    padded[idx],
+    padded[idx + 1],
+    padded[idx + 2],
+    padded[idx + 3],
+    0.5,
+    cosLat
+  );
+}
+
+/**
+ * 基于起讫点生成垂直偏移的快捷弯道控制点（用于一键左弯/右弯）
+ */
+export function createOffsetBendPoint(
+  from: GeoPoint,
+  to: GeoPoint,
+  side: 'left' | 'right',
+  ratio = 0.18
+): GeoPoint {
+  const avgLatRad = (((from.lat + to.lat) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.2, Math.cos(avgLatRad));
+  const dx = (to.lng - from.lng) * cosLat;
+  const dy = to.lat - from.lat;
+  const sign = side === 'left' ? 1 : -1;
+  const perpX = -dy * sign;
+  const perpY = dx * sign;
+  return roundGeoPoint({
+    lat: (from.lat + to.lat) * 0.5 + perpY * ratio,
+    lng: (from.lng + to.lng) * 0.5 + (perpX / cosLat) * ratio,
+  });
+}
+
+export function polylineLengthMeters(points: GeoPoint[]): number {
+  if (points.length < 2) return 0;
+  let sum = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    sum += haversineDistanceMeters(points[i], points[i + 1]);
+  }
+  return sum;
+}
+
+export function getOrientedWaypoints(
+  waypoints: GeoPoint[] | undefined,
+  storedForward: boolean
+): GeoPoint[] | undefined {
+  if (!waypoints || waypoints.length === 0) return undefined;
+  return storedForward ? waypoints : [...waypoints].reverse();
+}
+
+export function samplePolylinePointAndBearing(
+  points: GeoPoint[],
+  tRaw: number
+): { position: GeoPoint; bearingDeg: number } {
+  if (points.length === 0) {
+    return { position: { lat: 0, lng: 0 }, bearingDeg: 0 };
+  }
+  if (points.length === 1) {
+    return { position: points[0], bearingDeg: 0 };
+  }
+
+  const t = Math.max(0, Math.min(1, tRaw));
+  const segLens: number[] = [];
+  let total = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const len = haversineDistanceMeters(points[i], points[i + 1]);
+    segLens.push(len);
+    total += len;
+  }
+
+  const calcBearing = (a: GeoPoint, b: GeoPoint): number => {
+    const avgLatRad = (((a.lat + b.lat) * 0.5) * Math.PI) / 180;
+    const dx = (b.lng - a.lng) * Math.cos(avgLatRad);
+    const dy = -(b.lat - a.lat);
+    return (Math.atan2(dy, dx) * 180) / Math.PI;
+  };
+
+  if (total <= 1e-6) {
+    return {
+      position: points[0],
+      bearingDeg: calcBearing(points[0], points[points.length - 1]),
+    };
+  }
+
+  let targetDist = t * total;
+  for (let i = 0; i < segLens.length; i += 1) {
+    const len = segLens[i];
+    if (targetDist <= len || i === segLens.length - 1) {
+      const localT = len > 1e-6 ? Math.max(0, Math.min(1, targetDist / len)) : 0;
+      const a = points[i];
+      const b = points[i + 1];
+      return {
+        position: {
+          lat: a.lat + (b.lat - a.lat) * localT,
+          lng: a.lng + (b.lng - a.lng) * localT,
+        },
+        bearingDeg: calcBearing(a, b),
+      };
+    }
+    targetDist -= len;
+  }
+
+  return {
+    position: points[points.length - 1],
+    bearingDeg: calcBearing(points[points.length - 2], points[points.length - 1]),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // WGS-84 <-> GCJ-02（用于切换高德大陆路网时与标准 WGS-84 坐标无偏对齐）
 // ---------------------------------------------------------------------------
 

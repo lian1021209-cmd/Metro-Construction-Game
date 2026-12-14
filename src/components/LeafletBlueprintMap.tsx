@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
+import { Map as MapLibreMap, setWorkerUrl } from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import {
   BASEMAP_SOURCES,
   CITY_BOUNDS_DELTA,
@@ -8,27 +10,36 @@ import {
   MIN_CITY_ZOOM,
   RESERVED_DISTRICT_OVERLAYS,
 } from '../data/defaultBlueprint';
-import { segmentKey } from '../hooks/useMetroStore';
+import { resolveOrientedSegmentMeta } from '../hooks/useMetroStore';
 import type {
   CityPresetId,
   GeoPoint,
   LayerVisibility,
   MetroLine,
   MetroStation,
+  SegmentMeta,
   SelectionTarget,
   SimSpeed,
   TileBasemapId,
 } from '../types/metro';
-import { gcj02ToWgs84, wgs84ToGcj02 } from '../utils/geometry';
+import {
+  computeCurveSpanMidpoint,
+  createOffsetBendPoint,
+  roundGeoPoint,
+  sampleSegmentCurve,
+} from '../utils/geometry';
+import { loadTerrainFirstOsmStyle } from '../utils/osmVectorStyle';
 import {
   sampleTrainsOnNetwork,
   type StationWaitingMetrics,
 } from '../utils/trainSimulation';
 
-const DARK_FALLBACK_TILE_URL =
+setWorkerUrl(maplibreWorkerUrl);
+
+const WHITE_FALLBACK_TILE_URL =
   'data:image/svg+xml;charset=utf-8,' +
   encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#0f172a"/></svg>'
+    '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#ffffff"/></svg>'
   );
 
 function escapeHtml(text: string): string {
@@ -47,30 +58,30 @@ function buildStationIcon(
   waiting?: StationWaitingMetrics
 ): L.DivIcon {
   const isInterchange = lineColors.length > 1;
-  const ringColor = lineColors[0] ?? '#94a3b8';
+  const ringColor = lineColors[0] ?? '#64748b';
   const dotSize = isInterchange ? 16 : 13;
 
   let outerRing = isInterchange
-    ? 'box-shadow: 0 0 0 2px #f8fafc, 0 0 0 4px #0f172a;'
-    : 'box-shadow: 0 1px 4px rgba(15,23,42,0.85);';
+    ? 'box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px #334155, 0 2px 5px rgba(15,23,42,0.18);'
+    : 'box-shadow: 0 0 0 1.5px rgba(255,255,255,0.92), 0 1.5px 4px rgba(15,23,42,0.22);';
 
   if (waiting?.status === 'overloaded') {
     outerRing =
-      'box-shadow: 0 0 0 2px #0f172a, 0 0 0 4.5px rgba(244,63,94,0.9), 0 0 10px rgba(244,63,94,0.45);';
+      'box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px rgba(225,29,72,0.85), 0 0 8px rgba(225,29,72,0.28);';
   } else if (waiting?.status === 'busy') {
     outerRing =
-      'box-shadow: 0 0 0 2px #0f172a, 0 0 0 3.5px rgba(251,191,36,0.75);';
+      'box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px rgba(217,119,6,0.72);';
   }
 
   if (isSelected) {
     outerRing =
-      'box-shadow: 0 0 0 3px rgba(56,189,248,0.88), 0 0 10px rgba(15,23,42,0.9);';
+      'box-shadow: 0 0 0 3px rgba(2,132,199,0.85), 0 2px 8px rgba(15,23,42,0.24);';
   }
 
   const safeName = escapeHtml(station.name);
   const crowdBadge =
     waiting?.status === 'overloaded'
-      ? `<div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(136,19,55,0.9);border:1px solid rgba(251,113,133,0.65);font-size:9px;line-height:1.3;font-weight:600;color:#fecdd3;white-space:nowrap;pointer-events:none;">候车拥挤</div>`
+      ? `<div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(255,241,242,0.95);border:1px solid rgba(251,113,133,0.75);font-size:9px;line-height:1.3;font-weight:600;color:#be123c;white-space:nowrap;pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.08);">候车拥挤</div>`
       : '';
 
   return L.divIcon({
@@ -81,12 +92,16 @@ function buildStationIcon(
       <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
         <div style="
           margin-bottom:4px;
-          padding:1px 4px;
+          padding:1px 5px;
+          border-radius:4px;
+          background:${isSelected ? 'rgba(224,242,254,0.92)' : 'rgba(255,255,255,0.86)'};
+          border:1px solid ${isSelected ? 'rgba(14,165,233,0.45)' : 'rgba(203,213,225,0.7)'};
+          box-shadow:0 1px 2px rgba(15,23,42,0.08);
           font-size:11px;
           line-height:1.2;
           font-weight:600;
-          color:${isSelected ? '#7dd3fc' : '#f1f5f9'};
-          text-shadow:0 1px 3px #0f172a, 0 0 4px #0f172a, 1px 0 2px #0f172a, -1px 0 2px #0f172a;
+          color:${isSelected ? '#0369a1' : '#0f172a'};
+          text-shadow:0 0 3px #ffffff, 0 0 6px #ffffff;
           white-space:nowrap;
           pointer-events:none;
         ">${safeName}</div>
@@ -94,7 +109,7 @@ function buildStationIcon(
           width:${dotSize}px;
           height:${dotSize}px;
           border-radius:9999px;
-          background:#f8fafc;
+          background:#ffffff;
           border:3px solid ${ringColor};
           ${outerRing}
           cursor:grab;
@@ -110,16 +125,16 @@ function buildTrainIconHtml(
   bearingDeg: number,
   isDwelling: boolean
 ): string {
-  const fill = isDwelling ? '#ffffff' : '#f8fafc';
+  const fill = '#ffffff';
   const ring = isDwelling
-    ? `filter: drop-shadow(0 0 4px ${color}) drop-shadow(0 1px 2px rgba(15,23,42,0.95));`
-    : 'filter: drop-shadow(0 1px 3px rgba(15,23,42,0.95));';
+    ? `filter: drop-shadow(0 0 4px ${color}) drop-shadow(0 1px 2px rgba(15,23,42,0.32));`
+    : 'filter: drop-shadow(0 1px 2.5px rgba(15,23,42,0.28));';
   return `
     <div data-train-rot style="width:20px;height:12px;display:flex;align-items:center;justify-content:center;transform:rotate(${bearingDeg.toFixed(
       1
     )}deg);transform-origin:center center;${ring}">
       <svg width="20" height="10" viewBox="0 0 20 10" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <rect x="1" y="1" width="18" height="8" rx="3.5" fill="${fill}" stroke="#0f172a" stroke-width="1.4"/>
+        <rect x="1" y="1" width="18" height="8" rx="3.5" fill="${fill}" stroke="#334155" stroke-width="1.35"/>
         <rect x="3.5" y="3.2" width="10" height="3.6" rx="1.2" fill="${color}"/>
         <path d="M15 2.6L17.6 5L15 7.4V2.6Z" fill="${color}"/>
       </svg>
@@ -148,6 +163,7 @@ interface LeafletBlueprintMapProps {
   initialZoom: number;
   zoomLevel: number;
   onAttachMap: (map: L.Map | null) => void;
+  onAttachVectorCanvas?: (getter: (() => HTMLCanvasElement | null) | null) => void;
   onSyncFromMap: (center: GeoPoint, zoom: number) => void;
   stations: Record<string, MetroStation>;
   lines: MetroLine[];
@@ -160,6 +176,12 @@ interface LeafletBlueprintMapProps {
   ) => void;
   onMoveStation: (stationId: string, pos: GeoPoint) => void;
   onDeleteStation: (stationId: string) => void;
+  onUpdateSegmentMeta: (
+    lineId: string,
+    fromId: string,
+    toId: string,
+    patch: Partial<SegmentMeta>
+  ) => void;
   layerVisibility: LayerVisibility;
   simSpeed: SimSpeed;
   simMinutesRef: React.RefObject<number>;
@@ -175,6 +197,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   initialZoom,
   zoomLevel,
   onAttachMap,
+  onAttachVectorCanvas,
   onSyncFromMap,
   stations,
   lines,
@@ -184,6 +207,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   onAddOrInsertStation,
   onMoveStation,
   onDeleteStation,
+  onUpdateSegmentMeta,
   layerVisibility,
   simSpeed,
   simMinutesRef,
@@ -191,11 +215,14 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   hideUiForScreenshot = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const mlContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const mlMapRef = useRef<MapLibreMap | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const districtsLayerRef = useRef<L.LayerGroup | null>(null);
   const graticuleLayerRef = useRef<L.LayerGroup | null>(null);
   const linesLayerRef = useRef<L.LayerGroup | null>(null);
+  const handlesLayerRef = useRef<L.LayerGroup | null>(null);
   const trainsLayerRef = useRef<L.LayerGroup | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
   const markerByIdRef = useRef<Map<string, L.Marker>>(new Map());
@@ -203,6 +230,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     Map<string, { marker: L.Marker; color: string; isDwelling: boolean }>
   >(new Map());
   const draggingRef = useRef<{ stationId: string; latLng: L.LatLng } | null>(null);
+  const draggingWaypointRef = useRef<{
+    lineId: string;
+    fromId: string;
+    toId: string;
+    waypoints: GeoPoint[];
+  } | null>(null);
 
   const [cursorGeo, setCursorGeo] = useState<GeoPoint>(initialCenter);
   const [scaleInfo, setScaleInfo] = useState<{ barPx: number; label: string }>({
@@ -218,20 +251,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   );
 
   const toDisplay = useCallback(
-    (pt: GeoPoint): L.LatLngExpression => {
-      const converted =
-        basemapMeta.coordinateSystem === 'gcj02' ? wgs84ToGcj02(pt) : pt;
-      return [converted.lat, converted.lng];
-    },
-    [basemapMeta.coordinateSystem]
+    (pt: GeoPoint): L.LatLngExpression => [pt.lat, pt.lng],
+    []
   );
 
   const fromDisplay = useCallback(
-    (latLng: L.LatLng): GeoPoint => {
-      const raw = { lat: latLng.lat, lng: latLng.lng };
-      return basemapMeta.coordinateSystem === 'gcj02' ? gcj02ToWgs84(raw) : raw;
-    },
-    [basemapMeta.coordinateSystem]
+    (latLng: L.LatLng): GeoPoint => ({ lat: latLng.lat, lng: latLng.lng }),
+    []
   );
 
   // 用 ref 保存最新状态与回调，避免 Leaflet 原生事件监听读到过期闭包
@@ -240,14 +266,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     lines,
     activeLineId,
     selection,
-    basemapMeta,
     toDisplay,
     fromDisplay,
     onSelect,
     onAddOrInsertStation,
     onMoveStation,
     onDeleteStation,
+    onUpdateSegmentMeta,
     onSyncFromMap,
+    onAttachVectorCanvas,
     layerVisibility,
   });
 
@@ -256,16 +283,27 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     lines,
     activeLineId,
     selection,
-    basemapMeta,
     toDisplay,
     fromDisplay,
     onSelect,
     onAddOrInsertStation,
     onMoveStation,
     onDeleteStation,
+    onUpdateSegmentMeta,
     onSyncFromMap,
+    onAttachVectorCanvas,
     layerVisibility,
   };
+
+  const syncVectorCamera = useCallback((map: L.Map) => {
+    const mlMap = mlMapRef.current;
+    if (!mlMap) return;
+    const c = map.getCenter();
+    mlMap.jumpTo({
+      center: [c.lng, c.lat],
+      zoom: Math.max(0, map.getZoom() - 1),
+    });
+  }, []);
 
   const stationLineMembership = useMemo(() => {
     const map: Record<string, string[]> = {};
@@ -323,9 +361,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         ],
         {
           pane: 'metro-graticule-pane',
-          color: '#1e293b',
+          color: '#cbd5e1',
           weight: 1,
-          opacity: 0.55,
+          opacity: 0.65,
           interactive: false,
         }
       ).addTo(gratGroup);
@@ -338,9 +376,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         ],
         {
           pane: 'metro-graticule-pane',
-          color: '#1e293b',
+          color: '#cbd5e1',
           weight: 1,
-          opacity: 0.55,
+          opacity: 0.65,
           interactive: false,
         }
       ).addTo(gratGroup);
@@ -358,14 +396,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       activeLineId: curActiveLineId,
       selection: curSelection,
       toDisplay: convertDisplay,
+      fromDisplay: convertCanonical,
       onSelect: selectFn,
     } = latestRef.current;
 
-    const getDisplayPos = (st: MetroStation): L.LatLngExpression => {
+    const getStationGeoPos = (st: MetroStation): GeoPoint => {
       if (draggingRef.current?.stationId === st.id) {
-        return draggingRef.current.latLng;
+        return convertCanonical(draggingRef.current.latLng);
       }
-      return convertDisplay(st.position);
+      return st.position;
     };
 
     for (const line of curLines) {
@@ -377,12 +416,25 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         const toSt = curStations[toId];
         if (!fromSt || !toSt) continue;
 
-        const pts: L.LatLngExpression[] = [
-          getDisplayPos(fromSt),
-          getDisplayPos(toSt),
-        ];
+        const segMeta = resolveOrientedSegmentMeta(line.segmentMeta, fromId, toId);
+        const dragWp = draggingWaypointRef.current;
+        const activeWaypoints =
+          dragWp &&
+          dragWp.lineId === line.id &&
+          dragWp.fromId === fromId &&
+          dragWp.toId === toId
+            ? dragWp.waypoints
+            : segMeta.waypoints;
 
-        const segMeta = line.segmentMeta[segmentKey(fromId, toId)];
+        const curveGeoPts = sampleSegmentCurve(
+          getStationGeoPos(fromSt),
+          getStationGeoPos(toSt),
+          activeWaypoints
+        );
+        const pts: L.LatLngExpression[] = curveGeoPts.map((pt) =>
+          convertDisplay(pt)
+        );
+
         const isSelected =
           curSelection?.kind === 'segment' &&
           curSelection.lineId === line.id &&
@@ -399,21 +451,23 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         if (isSelected) {
           L.polyline(pts, {
             pane: 'metro-lines-pane',
-            color: '#38bdf8',
+            color: '#0284c7',
             weight: baseWeight + 8,
-            opacity: 0.75,
+            opacity: 0.45,
             lineCap: 'round',
+            lineJoin: 'round',
             interactive: false,
           }).addTo(group);
         }
 
-        // 深色套管描边
+        // 浅色底图白色套管描边，增强线路对比度
         L.polyline(pts, {
           pane: 'metro-lines-pane',
-          color: '#0f172a',
-          weight: baseWeight + 3,
-          opacity: 0.95,
+          color: '#ffffff',
+          weight: baseWeight + 3.2,
+          opacity: 0.94,
           lineCap: 'round',
+          lineJoin: 'round',
           interactive: false,
         }).addTo(group);
 
@@ -425,6 +479,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           opacity: isActive || isSelected ? 1 : 0.88,
           dashArray,
           lineCap: 'round',
+          lineJoin: 'round',
           interactive: false,
         }).addTo(group);
 
@@ -462,7 +517,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   }, []);
 
   const computeCityBounds = useCallback(
-    (targetCity: CityPresetId, isGcj02: boolean): L.LatLngBounds => {
+    (targetCity: CityPresetId): L.LatLngBounds => {
       const center = CITY_PRESETS[targetCity].center;
       const swWgs: GeoPoint = {
         lat: center.lat - CITY_BOUNDS_DELTA.lat,
@@ -472,9 +527,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         lat: center.lat + CITY_BOUNDS_DELTA.lat,
         lng: center.lng + CITY_BOUNDS_DELTA.lng,
       };
-      const sw = isGcj02 ? wgs84ToGcj02(swWgs) : swWgs;
-      const ne = isGcj02 ? wgs84ToGcj02(neWgs) : neWgs;
-      return L.latLngBounds([sw.lat, sw.lng], [ne.lat, ne.lng]);
+      return L.latLngBounds([swWgs.lat, swWgs.lng], [neWgs.lat, neWgs.lng]);
     },
     []
   );
@@ -483,10 +536,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     cityPreset,
     center: initialCenter,
     zoom: Math.max(MIN_CITY_ZOOM, Math.min(MAX_CITY_ZOOM, initialZoom)),
-    coordinateSystem: basemapMeta.coordinateSystem,
   });
 
-  // 初始化 Leaflet 地图实例（仅挂载时创建一次，锁定单一城市尺度与初始市区视角）
+  // 初始化纯白底图画布实例（仅挂载时创建一次，锁定单一城市尺度与初始视角）
   useEffect(() => {
     const el = containerRef.current;
     if (!el || mapRef.current) return;
@@ -495,21 +547,20 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       cityPreset: startCity,
       center: startCenter,
       zoom: startZoom,
-      coordinateSystem: startSys,
     } = initConfigRef.current;
-    const isGcj = startSys === 'gcj02';
-    const displayStart = isGcj ? wgs84ToGcj02(startCenter) : startCenter;
-    const initialBounds = computeCityBounds(startCity, isGcj);
+    const initialBounds = computeCityBounds(startCity);
 
     const map = L.map(el, {
-      center: [displayStart.lat, displayStart.lng],
+      center: [startCenter.lat, startCenter.lng],
       zoom: startZoom,
       minZoom: MIN_CITY_ZOOM,
       maxZoom: MAX_CITY_ZOOM,
       maxBounds: initialBounds,
-      maxBoundsViscosity: 0.9,
+      maxBoundsViscosity: 0.75,
       zoomControl: false,
       doubleClickZoom: false,
+      zoomAnimation: false,
+      fadeAnimation: false,
       attributionControl: true,
     });
 
@@ -528,10 +579,14 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     trainsPane.style.zIndex = '450';
     trainsPane.style.pointerEvents = 'none';
 
+    const handlesPane = map.createPane('metro-handles-pane');
+    handlesPane.style.zIndex = '470';
+
     districtsLayerRef.current = L.layerGroup().addTo(map);
     graticuleLayerRef.current = L.layerGroup().addTo(map);
     linesLayerRef.current = L.layerGroup().addTo(map);
     trainsLayerRef.current = L.layerGroup().addTo(map);
+    handlesLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
 
     mapRef.current = map;
@@ -541,18 +596,26 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       if (mapRef.current) {
         mapRef.current.invalidateSize();
         updateScaleAndGraticule(mapRef.current);
+        syncVectorCamera(mapRef.current);
       }
     });
 
     const resizeObserver = new ResizeObserver(() => {
       if (mapRef.current) {
         mapRef.current.invalidateSize();
+        mlMapRef.current?.resize();
+        syncVectorCamera(mapRef.current);
         updateScaleAndGraticule(mapRef.current);
       }
     });
     resizeObserver.observe(el);
 
+    map.on('move zoom viewreset', () => {
+      syncVectorCamera(map);
+    });
+
     map.on('moveend zoomend', () => {
+      syncVectorCamera(map);
       const c = map.getCenter();
       latestRef.current.onSyncFromMap(
         latestRef.current.fromDisplay(c),
@@ -605,22 +668,45 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
       for (const line of curLines) {
         for (let idx = 0; idx < line.stationIds.length - 1; idx += 1) {
-          const fromSt = curStations[line.stationIds[idx]];
-          const toSt = curStations[line.stationIds[idx + 1]];
+          const fromId = line.stationIds[idx];
+          const toId = line.stationIds[idx + 1];
+          const fromSt = curStations[fromId];
+          const toSt = curStations[toId];
           if (!fromSt || !toSt) continue;
 
-          const pA = map.latLngToContainerPoint(L.latLng(convertDisplay(fromSt.position)));
-          const pB = map.latLngToContainerPoint(L.latLng(convertDisplay(toSt.position)));
-          const dist = L.LineUtil.pointToSegmentDistance(clickPt, pA, pB);
+          const segMeta = resolveOrientedSegmentMeta(
+            line.segmentMeta,
+            fromId,
+            toId
+          );
+          const curveGeoPts = sampleSegmentCurve(
+            fromSt.position,
+            toSt.position,
+            segMeta.waypoints
+          );
 
-          if (dist <= 14 && (!bestSegment || dist < bestSegment.dist)) {
-            const projectedPt = L.LineUtil.closestPointOnSegment(clickPt, pA, pB);
-            bestSegment = {
-              lineId: line.id,
-              segmentIndex: idx,
-              dist,
-              projectedLatLng: map.containerPointToLatLng(projectedPt),
-            };
+          for (let k = 0; k < curveGeoPts.length - 1; k += 1) {
+            const pA = map.latLngToContainerPoint(
+              L.latLng(convertDisplay(curveGeoPts[k]))
+            );
+            const pB = map.latLngToContainerPoint(
+              L.latLng(convertDisplay(curveGeoPts[k + 1]))
+            );
+            const dist = L.LineUtil.pointToSegmentDistance(clickPt, pA, pB);
+
+            if (dist <= 14 && (!bestSegment || dist < bestSegment.dist)) {
+              const projectedPt = L.LineUtil.closestPointOnSegment(
+                clickPt,
+                pA,
+                pB
+              );
+              bestSegment = {
+                lineId: line.id,
+                segmentIndex: idx,
+                dist,
+                projectedLatLng: map.containerPointToLatLng(projectedPt),
+              };
+            }
           }
         }
       }
@@ -640,95 +726,192 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     return () => {
       resizeObserver.disconnect();
       onAttachMap(null);
+      latestRef.current.onAttachVectorCanvas?.(null);
+      if (mlMapRef.current) {
+        mlMapRef.current.remove();
+        mlMapRef.current = null;
+      }
       markersMap.clear();
       trainsMap.clear();
       map.remove();
       mapRef.current = null;
     };
-  }, [computeCityBounds, onAttachMap, updateScaleAndGraticule]);
+  }, [computeCityBounds, onAttachMap, syncVectorCamera, updateScaleAndGraticule]);
 
-  const prevCoordSystemRef = useRef<'wgs84' | 'gcj02'>(basemapMeta.coordinateSystem);
-
-  // 同步当前城市的单城规划边界（随城市预设及坐标系切换实时更新）
+  // 同步当前城市的单城规划边界
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    const nextBounds = computeCityBounds(
-      cityPreset,
-      basemapMeta.coordinateSystem === 'gcj02'
-    );
-    map.setMaxBounds(nextBounds);
-  }, [basemapMeta.coordinateSystem, cityPreset, computeCityBounds]);
+    map.setMaxBounds(computeCityBounds(cityPreset));
+  }, [cityPreset, computeCityBounds]);
 
-  // 切换底图图砖来源（含加载失败时的暗色备援底色）
+  // 切换底图样式：默认启用免费开源 OSM 矢量地形图（山地绿/海洋水系蓝/平地白/灰调道路），并支持切换纯白离线画布
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-
-    if (prevCoordSystemRef.current !== basemapMeta.coordinateSystem) {
-      const prevSystem = prevCoordSystemRef.current;
-      const rawCenter = map.getCenter();
-      const canonicalCenter =
-        prevSystem === 'gcj02'
-          ? gcj02ToWgs84({ lat: rawCenter.lat, lng: rawCenter.lng })
-          : { lat: rawCenter.lat, lng: rawCenter.lng };
-      const nextCenter =
-        basemapMeta.coordinateSystem === 'gcj02'
-          ? wgs84ToGcj02(canonicalCenter)
-          : canonicalCenter;
-      prevCoordSystemRef.current = basemapMeta.coordinateSystem;
-      map.setView([nextCenter.lat, nextCenter.lng], map.getZoom(), { animate: false });
-    }
 
     if (tileLayerRef.current) {
       map.removeLayer(tileLayerRef.current);
       tileLayerRef.current = null;
     }
 
+    if (mlMapRef.current) {
+      mlMapRef.current.remove();
+      mlMapRef.current = null;
+    }
+    map.getContainer().classList.remove('metroforge-vector-host');
+    map.attributionControl?.removeAttribution(basemapMeta.attribution);
+    latestRef.current.onAttachVectorCanvas?.(null);
+
     setTileIssueCount(0);
     setTileSlowFallback(false);
 
-    if (!basemapMeta.url) {
+    const tileUrl = basemapMeta.url;
+    if (!tileUrl) {
       return;
     }
 
-    let anyTileLoaded = false;
-    const slowTimer = window.setTimeout(() => {
-      if (!anyTileLoaded) {
+    let cancelled = false;
+    let slowTimer = 0;
+
+    const mountRasterFallback = () => {
+      if (cancelled || !mapRef.current) return;
+      let anyTileLoaded = false;
+      window.clearTimeout(slowTimer);
+      slowTimer = window.setTimeout(() => {
+        if (!anyTileLoaded) {
+          setTileSlowFallback(true);
+        }
+      }, 4500);
+
+      const layer = L.tileLayer(tileUrl, {
+        maxNativeZoom: basemapMeta.maxNativeZoom,
+        maxZoom: MAX_CITY_ZOOM,
+        attribution: basemapMeta.attribution,
+        errorTileUrl: WHITE_FALLBACK_TILE_URL,
+        className: basemapMeta.tileClassName ?? '',
+      });
+
+      layer.on('tileerror', () => {
+        setTileIssueCount((c) => c + 1);
+      });
+      layer.on('tileload', () => {
+        anyTileLoaded = true;
+        window.clearTimeout(slowTimer);
+        setTileIssueCount(0);
+        setTileSlowFallback(false);
+      });
+
+      layer.addTo(mapRef.current);
+      tileLayerRef.current = layer;
+    };
+
+    let vectorLoaded = false;
+    let fallbackTriggered = false;
+    let preLoadErrors = 0;
+
+    slowTimer = window.setTimeout(() => {
+      if (!vectorLoaded && !cancelled) {
         setTileSlowFallback(true);
       }
-    }, 4500);
+    }, 6000);
 
-    const tileOptions: L.TileLayerOptions = {
-      maxNativeZoom: basemapMeta.maxNativeZoom,
-      maxZoom: MAX_CITY_ZOOM,
-      attribution: basemapMeta.attribution,
-      errorTileUrl: DARK_FALLBACK_TILE_URL,
-      className: basemapMeta.tileClassName ?? '',
-    };
-    if (basemapMeta.subdomains && basemapMeta.subdomains.length > 0) {
-      tileOptions.subdomains = basemapMeta.subdomains;
-    }
-
-    const layer = L.tileLayer(basemapMeta.url, tileOptions);
-
-    layer.on('tileerror', () => {
-      setTileIssueCount((c) => c + 1);
-    });
-    layer.on('tileload', () => {
-      anyTileLoaded = true;
+    const triggerRasterFallback = () => {
+      if (cancelled || fallbackTriggered || vectorLoaded) return;
+      fallbackTriggered = true;
       window.clearTimeout(slowTimer);
-      setTileIssueCount(0);
-      setTileSlowFallback(false);
-    });
+      if (mlMapRef.current) {
+        mlMapRef.current.remove();
+        mlMapRef.current = null;
+      }
+      mapRef.current?.getContainer().classList.remove('metroforge-vector-host');
+      mapRef.current?.attributionControl?.removeAttribution(
+        basemapMeta.attribution
+      );
+      latestRef.current.onAttachVectorCanvas?.(null);
+      mountRasterFallback();
+    };
 
-    layer.addTo(map);
-    tileLayerRef.current = layer;
+    void (async () => {
+      try {
+        const style = await loadTerrainFirstOsmStyle();
+        if (cancelled || !mlContainerRef.current || !mapRef.current) return;
+
+        const currentCenter = mapRef.current.getCenter();
+        const currentZoom = Math.max(0, mapRef.current.getZoom() - 1);
+
+        const mlMap = new MapLibreMap({
+          container: mlContainerRef.current,
+          style,
+          center: [currentCenter.lng, currentCenter.lat],
+          zoom: currentZoom,
+          interactive: false,
+          attributionControl: false,
+          canvasContextAttributes: {
+            preserveDrawingBuffer: true,
+            antialias: true,
+          },
+        });
+
+        mlMap.on('load', () => {
+          if (cancelled) return;
+          vectorLoaded = true;
+          window.clearTimeout(slowTimer);
+          setTileIssueCount(0);
+          setTileSlowFallback(false);
+          mlMap.resize();
+          if (mapRef.current) {
+            syncVectorCamera(mapRef.current);
+          }
+        });
+
+        mlMap.on('error', (ev: unknown) => {
+          if (vectorLoaded || cancelled) return;
+          preLoadErrors += 1;
+          const errMsg =
+            ev &&
+            typeof ev === 'object' &&
+            'error' in ev &&
+            ev.error instanceof Error
+              ? ev.error.message.toLowerCase()
+              : '';
+          if (
+            errMsg.includes('webgl') ||
+            errMsg.includes('worker') ||
+            errMsg.includes('style') ||
+            preLoadErrors >= 2
+          ) {
+            triggerRasterFallback();
+          }
+        });
+
+        mlMapRef.current = mlMap;
+        mapRef.current.getContainer().classList.add('metroforge-vector-host');
+        mapRef.current.attributionControl?.addAttribution(
+          basemapMeta.attribution
+        );
+        latestRef.current.onAttachVectorCanvas?.(() =>
+          mlMapRef.current ? mlMapRef.current.getCanvas() : null
+        );
+        mlMap.resize();
+        syncVectorCamera(mapRef.current);
+      } catch {
+        triggerRasterFallback();
+      }
+    })();
 
     return () => {
+      cancelled = true;
       window.clearTimeout(slowTimer);
+      if (mlMapRef.current) {
+        mlMapRef.current.remove();
+        mlMapRef.current = null;
+      }
+      map.getContainer().classList.remove('metroforge-vector-host');
+      map.attributionControl?.removeAttribution(basemapMeta.attribution);
+      latestRef.current.onAttachVectorCanvas?.(null);
     };
-  }, [basemapMeta]);
+  }, [basemapMeta, syncVectorCamera]);
 
   // 同步经纬辅助网格开关
   useEffect(() => {
@@ -752,11 +935,11 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       const latLngs = district.coordinates.map((pt) => toDisplay(pt));
       L.polygon(latLngs, {
         pane: 'metro-districts-pane',
-        color: '#334155',
-        weight: 1.2,
-        dashArray: '6 5',
-        fillColor: '#1e293b',
-        fillOpacity: 0.1,
+        color: '#94a3b8',
+        weight: 1.5,
+        dashArray: '8 6',
+        opacity: 0.75,
+        fill: false,
         interactive: false,
       }).addTo(group);
     }
@@ -765,7 +948,185 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   // 同步轨道线路线段图层
   useEffect(() => {
     renderLinesLayer();
-  }, [lines, stations, activeLineId, selection, basemapId, renderLinesLayer]);
+  }, [lines, stations, activeLineId, selection, renderLinesLayer]);
+
+  // 选中区间时渲染可拖拽弯曲控制点（● 拖动/右键删除）与新增弯点（+ 拖动或点击弯曲）
+  useEffect(() => {
+    const handlesGroup = handlesLayerRef.current;
+    if (!handlesGroup) return;
+    handlesGroup.clearLayers();
+    draggingWaypointRef.current = null;
+
+    if (hideUiForScreenshot || selection?.kind !== 'segment') return;
+
+    const line = lines.find((l) => l.id === selection.lineId);
+    if (!line) return;
+    const fromId = line.stationIds[selection.segmentIndex];
+    const toId = line.stationIds[selection.segmentIndex + 1];
+    const fromSt = fromId ? stations[fromId] : undefined;
+    const toSt = toId ? stations[toId] : undefined;
+    if (!fromSt || !toSt) return;
+
+    const segMeta = resolveOrientedSegmentMeta(line.segmentMeta, fromId, toId);
+    const waypoints = segMeta.waypoints ? [...segMeta.waypoints] : [];
+
+    // 1. 已有弯曲控制点
+    waypoints.forEach((wp, wpIdx) => {
+      const icon = L.divIcon({
+        className: 'metro-curve-handle-icon',
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
+        html: `<div title="拖拽调整弯道 · 右键删除弯点" style="width:14px;height:14px;border-radius:9999px;background:#ffffff;border:3px solid #0284c7;box-shadow:0 1px 4px rgba(15,23,42,0.32);cursor:grab;"></div>`,
+      });
+
+      const handle = L.marker(toDisplay(wp), {
+        pane: 'metro-handles-pane',
+        icon,
+        draggable: true,
+        zIndexOffset: 650,
+      });
+
+      handle.on('click', (e: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(e);
+      });
+
+      handle.on('contextmenu', (e: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(e);
+        L.DomEvent.preventDefault(e.originalEvent);
+        const remaining = waypoints.filter((_, i) => i !== wpIdx);
+        latestRef.current.onUpdateSegmentMeta(line.id, fromId, toId, {
+          waypoints: remaining.length > 0 ? remaining : undefined,
+        });
+      });
+
+      handle.on('dragstart', () => {
+        const nextWps = [...waypoints];
+        nextWps[wpIdx] = roundGeoPoint(
+          latestRef.current.fromDisplay(handle.getLatLng())
+        );
+        draggingWaypointRef.current = {
+          lineId: line.id,
+          fromId,
+          toId,
+          waypoints: nextWps,
+        };
+      });
+
+      handle.on('drag', () => {
+        const nextWps = [...waypoints];
+        nextWps[wpIdx] = roundGeoPoint(
+          latestRef.current.fromDisplay(handle.getLatLng())
+        );
+        draggingWaypointRef.current = {
+          lineId: line.id,
+          fromId,
+          toId,
+          waypoints: nextWps,
+        };
+        renderLinesLayer();
+      });
+
+      handle.on('dragend', () => {
+        const nextWps = [...waypoints];
+        nextWps[wpIdx] = roundGeoPoint(
+          latestRef.current.fromDisplay(handle.getLatLng())
+        );
+        draggingWaypointRef.current = null;
+        latestRef.current.onUpdateSegmentMeta(line.id, fromId, toId, {
+          waypoints: nextWps,
+        });
+      });
+
+      handle.addTo(handlesGroup);
+    });
+
+    // 2. 每段跨度上的 + 新增弯点手柄（最多支持 8 个控制点）
+    if (waypoints.length < 8) {
+      for (let spanIdx = 0; spanIdx <= waypoints.length; spanIdx += 1) {
+        const midPt = computeCurveSpanMidpoint(
+          fromSt.position,
+          toSt.position,
+          waypoints,
+          spanIdx
+        );
+
+        const plusIcon = L.divIcon({
+          className: 'metro-curve-add-icon',
+          iconSize: [16, 16],
+          iconAnchor: [8, 8],
+          html: `<div title="拖拽拉出弯道（或点击微弯）" style="width:16px;height:16px;border-radius:9999px;background:rgba(255,255,255,0.92);border:1.5px dashed #0284c7;color:#0284c7;font-size:12px;line-height:13px;font-weight:700;text-align:center;box-shadow:0 1px 3px rgba(15,23,42,0.18);cursor:grab;">+</div>`,
+        });
+
+        const addHandle = L.marker(toDisplay(midPt), {
+          pane: 'metro-handles-pane',
+          icon: plusIcon,
+          draggable: true,
+          zIndexOffset: 620,
+        });
+
+        addHandle.on('click', (e: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(e);
+          const nextWps = [...waypoints];
+          if (nextWps.length === 0) {
+            nextWps.push(
+              createOffsetBendPoint(fromSt.position, toSt.position, 'left', 0.14)
+            );
+          } else {
+            nextWps.splice(spanIdx, 0, roundGeoPoint(midPt));
+          }
+          latestRef.current.onUpdateSegmentMeta(line.id, fromId, toId, {
+            waypoints: nextWps,
+          });
+        });
+
+        addHandle.on('dragstart', () => {
+          const nextWps = [...waypoints];
+          nextWps.splice(
+            spanIdx,
+            0,
+            roundGeoPoint(latestRef.current.fromDisplay(addHandle.getLatLng()))
+          );
+          draggingWaypointRef.current = {
+            lineId: line.id,
+            fromId,
+            toId,
+            waypoints: nextWps,
+          };
+        });
+
+        addHandle.on('drag', () => {
+          const nextWps = [...waypoints];
+          nextWps.splice(
+            spanIdx,
+            0,
+            roundGeoPoint(latestRef.current.fromDisplay(addHandle.getLatLng()))
+          );
+          draggingWaypointRef.current = {
+            lineId: line.id,
+            fromId,
+            toId,
+            waypoints: nextWps,
+          };
+          renderLinesLayer();
+        });
+
+        addHandle.on('dragend', () => {
+          const nextWps = [...waypoints];
+          nextWps.splice(
+            spanIdx,
+            0,
+            roundGeoPoint(latestRef.current.fromDisplay(addHandle.getLatLng()))
+          );
+          draggingWaypointRef.current = null;
+          latestRef.current.onUpdateSegmentMeta(line.id, fromId, toId, {
+            waypoints: nextWps,
+          });
+        });
+
+        addHandle.addTo(handlesGroup);
+      }
+    }
+  }, [selection, lines, stations, hideUiForScreenshot, toDisplay, renderLinesLayer]);
 
   // 同步向量小列车位置与朝向（支持 60fps 平滑行进与停站提示）
   const syncTrainsLayer = useCallback(() => {
@@ -840,13 +1201,18 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     if (trainsPane) {
       trainsPane.style.display = hideUiForScreenshot ? 'none' : '';
     }
+    const handlesPane = map.getPane('metro-handles-pane');
+    if (handlesPane) {
+      handlesPane.style.display = hideUiForScreenshot ? 'none' : '';
+    }
     const attrEl = map
       .getContainer()
       .querySelector<HTMLElement>('.leaflet-control-attribution');
     if (attrEl) {
-      attrEl.style.display = hideUiForScreenshot ? 'none' : '';
+      attrEl.style.display =
+        hideUiForScreenshot || basemapId === 'offline-blueprint' ? 'none' : '';
     }
-  }, [hideUiForScreenshot]);
+  }, [basemapId, hideUiForScreenshot]);
 
   useEffect(() => {
     syncTrainsLayer();
@@ -879,7 +1245,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     // 新增或更新站点
     for (const station of Object.values(stations)) {
-      const colors = stationLineMembership[station.id] ?? ['#94a3b8'];
+      const colors = stationLineMembership[station.id] ?? ['#64748b'];
       const isSelected =
         selection?.kind === 'station' && selection.stationId === station.id;
       const waiting = stationWaiting[station.id];
@@ -950,63 +1316,59 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   ]);
 
   return (
-    <div className="relative h-full w-full bg-[#0f172a]">
+    <div className="relative h-full w-full bg-white">
+      <div
+        ref={mlContainerRef}
+        className="metroforge-ml-host"
+        aria-hidden="true"
+      />
       <div
         ref={containerRef}
-        className="h-full w-full"
-        aria-label="轨道交通开源底图工作台"
+        className="relative z-10 h-full w-full"
+        aria-label="轨道交通免费开源地形画布"
       />
 
       {/* 左下角：真实地面比例尺、经纬度坐标与操作说明 */}
       {!hideUiForScreenshot && (
-        <div className="pointer-events-none fixed bottom-4 left-4 z-[800] flex flex-col gap-1.5 text-xs text-slate-400">
+        <div className="pointer-events-none fixed bottom-4 left-4 z-[800] flex flex-col gap-1.5 text-xs text-slate-600">
           {(tileIssueCount >= 3 || tileSlowFallback) &&
             basemapId !== 'offline-blueprint' && (
-              <div className="pointer-events-auto inline-flex items-center gap-2 rounded-md border border-slate-700/80 bg-[#131d31]/95 px-2.5 py-1 text-[11px] text-slate-300 shadow">
-                <span>部分图砖加载较慢或受限，已启用深色备援底色</span>
-              {basemapId !== 'amap-dark' && (
+              <div className="pointer-events-auto inline-flex items-center gap-2 rounded-md border border-slate-200/90 bg-white/92 px-2.5 py-1 text-[11px] text-slate-700 shadow-sm backdrop-blur-md">
+                <span>部分开源底图加载较慢，已自动保底白色画布</span>
                 <button
                   type="button"
-                  onClick={() => onChangeBasemap('amap-dark')}
-                  className="text-sky-400 hover:text-sky-300 underline cursor-pointer"
+                  onClick={() => onChangeBasemap('offline-blueprint')}
+                  className="text-sky-600 hover:text-sky-700 underline cursor-pointer"
                 >
-                  切换高德大陆路网
+                  切换纯白底图
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onChangeBasemap('offline-blueprint')}
-                className="text-slate-400 hover:text-slate-200 underline cursor-pointer"
-              >
-                纯暗色底板
-              </button>
-            </div>
-          )}
+              </div>
+            )}
 
-          <div className="flex items-center gap-3 rounded-md bg-[#0f172a]/75 px-2.5 py-1 backdrop-blur-xs">
+          <div className="flex items-center gap-3 rounded-md border border-slate-200/90 bg-white/88 px-2.5 py-1 text-slate-700 shadow-sm backdrop-blur-md">
             <div className="flex items-center gap-2">
               <span
-                className="inline-block h-1.5 border-b border-l border-r border-slate-300"
+                className="inline-block h-1.5 border-b border-l border-r border-slate-700"
                 style={{ width: `${scaleInfo.barPx}px` }}
               />
-              <span className="font-mono-tabular text-slate-200">
+              <span className="font-mono-tabular text-slate-800">
                 {scaleInfo.label}
               </span>
             </div>
-            <span aria-hidden="true" className="text-slate-600">
+            <span aria-hidden="true" className="text-slate-300">
               ·
             </span>
-            <span className="font-mono-tabular text-slate-300">
+            <span className="font-mono-tabular text-slate-600">
               {cursorGeo.lat.toFixed(4)}°N, {cursorGeo.lng.toFixed(4)}°E
             </span>
-            <span aria-hidden="true" className="text-slate-600">
+            <span aria-hidden="true" className="text-slate-300">
               ·
             </span>
-            <span className="font-mono-tabular text-slate-400">Z{zoomLevel}</span>
+            <span className="font-mono-tabular text-slate-500">Z{zoomLevel}</span>
           </div>
 
-          <p className="rounded-md bg-[#0f172a]/65 px-2.5 py-0.5 text-[11px] text-slate-400/95 backdrop-blur-xs">
-            左键双击增点 · 拖拽节点移位 · 右键删点 · 点击线段或站点查看属性 · 滚轮缩放 · 拖拽平移
+          <p className="rounded-md border border-slate-200/80 bg-white/84 px-2.5 py-0.5 text-[11px] text-slate-500 shadow-xs backdrop-blur-md">
+            左键双击增点 · 点击线段拖拽“+”或圆点可弯曲（右键删弯点） · 拖拽站点移位 · 滚轮缩放
           </p>
         </div>
       )}

@@ -1,4 +1,8 @@
-import { CHINA_METRO_PALETTE } from '../data/defaultBlueprint';
+import {
+  CHINA_METRO_PALETTE,
+  CITY_PRESETS,
+  normalizeBasemapId,
+} from '../data/defaultBlueprint';
 import type {
   CityPresetId,
   EconomyMode,
@@ -16,12 +20,18 @@ import { INITIAL_BUSINESS_FUNDS_YI } from './economicsEngine';
 export const SAVE_SLOTS_STORAGE_KEY = 'metroforge_save_slots_v1';
 export const BLUEPRINT_SCHEMA_ID = 'metroforge-blueprint-v1';
 
-const VALID_CITIES = new Set<CityPresetId>(['shanghai', 'beijing']);
-const VALID_BASEMAPS = new Set<TileBasemapId>([
+const VALID_CITIES = new Set<CityPresetId>(
+  Object.keys(CITY_PRESETS) as CityPresetId[]
+);
+const VALID_BASEMAPS = new Set<string>([
+  'osm-standard',
+  'carto-voyager',
+  'carto-positron',
+  'amap-light',
+  'offline-blueprint',
   'esri-dark',
   'amap-dark',
   'carto-dark',
-  'offline-blueprint',
 ]);
 const VALID_ALIGNMENTS = new Set<TrackAlignmentType>([
   'underground',
@@ -121,7 +131,7 @@ export type ParseBlueprintResult =
 
 export function parseAndValidateBlueprintJson(
   rawText: string,
-  fallbackBasemap: TileBasemapId = 'esri-dark'
+  fallbackBasemap: TileBasemapId = 'osm-standard'
 ): ParseBlueprintResult {
   const trimmed = rawText.trim();
   if (!trimmed) {
@@ -280,7 +290,31 @@ export function parseAndValidateBlueprintJson(
           Number.isFinite(mv.designSpeedKmh)
             ? Math.max(40, Math.min(160, mv.designSpeedKmh))
             : 80;
-        cleanMeta[mKey] = { alignment: align, designSpeedKmh: speed };
+        const rawWaypoints = Array.isArray(mv.waypoints) ? mv.waypoints : [];
+        const waypoints = rawWaypoints
+          .filter(
+            (wp): wp is { lat: number; lng: number } =>
+              Boolean(wp) &&
+              typeof wp === 'object' &&
+              typeof (wp as { lat?: unknown }).lat === 'number' &&
+              typeof (wp as { lng?: unknown }).lng === 'number' &&
+              Number.isFinite((wp as { lat: number }).lat) &&
+              Number.isFinite((wp as { lng: number }).lng) &&
+              (wp as { lat: number }).lat >= -90 &&
+              (wp as { lat: number }).lat <= 90 &&
+              (wp as { lng: number }).lng >= -180 &&
+              (wp as { lng: number }).lng <= 180
+          )
+          .slice(0, 12)
+          .map((wp) => ({
+            lat: Number(wp.lat.toFixed(6)),
+            lng: Number(wp.lng.toFixed(6)),
+          }));
+        cleanMeta[mKey] = {
+          alignment: align,
+          designSpeedKmh: speed,
+          ...(waypoints.length > 0 ? { waypoints } : {}),
+        };
       }
     }
 
@@ -325,19 +359,29 @@ export function parseAndValidateBlueprintJson(
     ? (obj.cityPreset as CityPresetId)
     : 'shanghai';
 
-  // 若未声明合法城市 preset，根据首座站点纬度自动判别上海/北京
+  // 若未声明合法城市 preset，根据首座站点经纬度匹配最近城市预设
   if (!VALID_CITIES.has(obj.cityPreset as CityPresetId)) {
     const firstSt = Object.values(sanitizedStations)[0];
-    if (firstSt && firstSt.position.lat > 36) {
-      cityPreset = 'beijing';
+    if (firstSt) {
+      let bestCity: CityPresetId = 'shanghai';
+      let bestDistSq = Infinity;
+      for (const cfg of Object.values(CITY_PRESETS)) {
+        const dLat = firstSt.position.lat - cfg.center.lat;
+        const dLng = firstSt.position.lng - cfg.center.lng;
+        const distSq = dLat * dLat + dLng * dLng;
+        if (distSq < bestDistSq) {
+          bestDistSq = distSq;
+          bestCity = cfg.id;
+        }
+      }
+      cityPreset = bestCity;
     }
   }
 
-  const basemapId: TileBasemapId = VALID_BASEMAPS.has(
-    obj.basemapId as TileBasemapId
-  )
-    ? (obj.basemapId as TileBasemapId)
-    : fallbackBasemap;
+  const basemapId: TileBasemapId =
+    typeof obj.basemapId === 'string' && VALID_BASEMAPS.has(obj.basemapId)
+      ? normalizeBasemapId(obj.basemapId)
+      : fallbackBasemap;
 
   const requestedActive =
     typeof obj.activeLineId === 'string' ? obj.activeLineId : null;

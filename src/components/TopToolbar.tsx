@@ -5,6 +5,7 @@ import {
   FolderKanban,
   Grid,
   Layers,
+  MapPin,
   Minus,
   Pause,
   Plus,
@@ -63,7 +64,7 @@ const SPEED_OPTIONS: ReadonlyArray<{ value: SimSpeed; label: string }> = [
 ];
 
 const OVERLAY_LABELS: ReadonlyArray<{ key: keyof LayerVisibility; label: string }> = [
-  { key: 'districts', label: '预留分区边界容器' },
+  { key: 'districts', label: '城市规划范围方框' },
   { key: 'graticule', label: '经纬坐标网格' },
 ];
 
@@ -120,31 +121,33 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   return (
     <header className="pointer-events-none fixed top-3 left-3 right-3 z-[900] flex flex-wrap items-center justify-between gap-3">
       {/* 左侧：品牌、城市切换、当前编辑线路与新增线路 */}
-      <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-slate-700/80 bg-[#131d31]/95 px-3.5 py-2 shadow-lg backdrop-blur-sm">
-        <span className="text-sm font-semibold tracking-wide text-slate-100 whitespace-nowrap shrink-0">
+      <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-slate-200/90 bg-white/88 px-3.5 py-2 shadow-sm backdrop-blur-md">
+        <span className="text-sm font-semibold tracking-wide text-slate-900 whitespace-nowrap shrink-0">
           MetroForge
         </span>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
-        <div className="flex items-center gap-1 rounded-md bg-[#0f172a] p-0.5">
-          {(Object.keys(CITY_PRESETS) as CityPresetId[]).map((cid) => (
-            <button
-              key={cid}
-              type="button"
-              onClick={() => onSelectCity(cid)}
-              className={`h-7 rounded px-2.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                cityPreset === cid
-                  ? 'bg-slate-700 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {CITY_PRESETS[cid].name}
-            </button>
-          ))}
+        <div className="flex items-center gap-1.5">
+          <label htmlFor="city-preset-select" className="sr-only">
+            切换规划城市
+          </label>
+          <MapPin className="h-3.5 w-3.5 text-sky-600 shrink-0" aria-hidden="true" />
+          <select
+            id="city-preset-select"
+            value={cityPreset}
+            onChange={(e) => onSelectCity(e.target.value as CityPresetId)}
+            className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none cursor-pointer"
+          >
+            {(Object.keys(CITY_PRESETS) as CityPresetId[]).map((cid) => (
+              <option key={cid} value={cid}>
+                {CITY_PRESETS[cid].name}
+              </option>
+            ))}
+          </select>
         </div>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
         <div className="flex items-center gap-2">
           <label htmlFor="active-line-select" className="sr-only">
@@ -160,7 +163,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             value={activeLineId ?? ''}
             onChange={(e) => onSelectActiveLine(e.target.value)}
             disabled={lines.length === 0}
-            className="h-8 rounded-md border border-slate-700 bg-[#0f172a] px-2.5 text-xs font-medium text-slate-100 focus:border-sky-400 focus:outline-none disabled:opacity-50"
+            className="h-8 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none disabled:opacity-50"
           >
             {lines.length === 0 ? (
               <option value="">暂无线路</option>
@@ -176,16 +179,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <button
             type="button"
             onClick={onAddLine}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-300 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-sky-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-sky-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
             新增线路
           </button>
         </div>
 
-        <span className="hidden xl:inline-block h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="hidden xl:inline-block h-4 w-px bg-slate-200" aria-hidden="true" />
 
-        <div className="hidden xl:flex items-center gap-2 text-xs text-slate-400 whitespace-nowrap shrink-0">
+        <div className="hidden xl:flex items-center gap-2 text-xs text-slate-500 whitespace-nowrap shrink-0">
           <span className="font-mono-tabular">{lines.length} 条线路</span>
           <span aria-hidden="true">·</span>
           <span className="font-mono-tabular">{stationCount} 座车站</span>
@@ -195,27 +198,27 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       {/* 中间：极简模拟时间与倍速控制器 */}
       <div
         aria-label="模拟时间控制器"
-        className="pointer-events-auto flex items-center gap-2.5 rounded-lg border border-slate-700/80 bg-[#131d31]/95 px-3 py-1.5 shadow-lg backdrop-blur-sm"
+        className="pointer-events-auto flex items-center gap-2.5 rounded-lg border border-slate-200/90 bg-white/88 px-3 py-1.5 shadow-sm backdrop-blur-md"
       >
         <div className="flex items-center gap-2 whitespace-nowrap">
-          <span className="font-mono-tabular text-sm font-semibold tracking-tight text-slate-100">
+          <span className="font-mono-tabular text-sm font-semibold tracking-tight text-slate-900">
             {timePeriod.hhmm}
           </span>
           <span
             title={`当前时段客流系数：${timePeriod.demandMultiplier.toFixed(2)}x`}
             className={`rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${
               timePeriod.isPeak
-                ? 'bg-amber-500/20 text-amber-300'
-                : 'bg-slate-800 text-slate-300'
+                ? 'bg-amber-100 text-amber-800'
+                : 'bg-slate-100 text-slate-700'
             }`}
           >
             {timePeriod.periodLabel} · {timePeriod.demandMultiplier.toFixed(1)}x
           </span>
         </div>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
-        <div className="flex items-center gap-0.5 rounded-md bg-[#0f172a] p-0.5">
+        <div className="flex items-center gap-0.5 rounded-md border border-slate-200/70 bg-slate-100/90 p-0.5">
           {SPEED_OPTIONS.map((opt) => {
             const active = simSpeed === opt.value;
             return (
@@ -227,9 +230,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 className={`inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
                     ? opt.value === 0
-                      ? 'bg-slate-600 text-white'
-                      : 'bg-sky-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
+                      ? 'bg-slate-700 text-white shadow-xs'
+                      : 'bg-sky-600 text-white font-semibold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {opt.value === 0 && <Pause className="h-3 w-3" />}
@@ -239,9 +242,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           })}
         </div>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
-        <div className="flex items-center gap-0.5 rounded-md bg-[#0f172a] p-0.5">
+        <div className="flex items-center gap-0.5 rounded-md border border-slate-200/70 bg-slate-100/90 p-0.5">
           <button
             type="button"
             onClick={() => onChangeEconomyMode('business')}
@@ -249,8 +252,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="经营模式：新建工程受当前可用资金限制"
             className={`h-7 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               economyMode === 'business'
-                ? 'bg-slate-700 text-white'
-                : 'text-slate-400 hover:text-slate-200'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             经营
@@ -262,8 +265,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title="沙盒模式：无限资金自由画线"
             className={`h-7 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               economyMode === 'sandbox'
-                ? 'bg-amber-400 text-slate-950 font-semibold'
-                : 'text-slate-400 hover:text-slate-200'
+                ? 'bg-amber-500 text-white font-semibold shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             沙盒
@@ -274,17 +277,17 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           type="button"
           onClick={onOpenFinanceModal}
           title="查看票务收入、运维支出与近期建设明细"
-          className="inline-flex h-8 items-center gap-2 rounded-md border border-slate-700/80 bg-[#0f172a] px-2.5 text-xs transition-colors hover:border-sky-400/60 hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+          className="inline-flex h-8 items-center gap-2 rounded-md border border-slate-200/90 bg-white/95 px-2.5 text-xs transition-colors hover:border-sky-400 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
         >
-          <Wallet className="h-3.5 w-3.5 text-amber-300 shrink-0" />
-          <span className="font-mono-tabular font-semibold text-slate-100">
+          <Wallet className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+          <span className="font-mono-tabular font-semibold text-slate-900">
             {economyMode === 'sandbox'
               ? '无限资金'
               : `¥${fundsYi.toFixed(2)}亿`}
           </span>
           <span
             className={`font-mono-tabular text-[11px] font-medium ${
-              dailyNetWan >= 0 ? 'text-emerald-300' : 'text-rose-300'
+              dailyNetWan >= 0 ? 'text-emerald-700' : 'text-rose-600'
             }`}
           >
             {dailyNetWan >= 0 ? '+' : ''}
@@ -294,7 +297,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* 右侧：坐标吸附、底图/图层选择、缩放与重置 */}
-      <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-slate-700/80 bg-[#131d31]/95 px-2.5 py-1.5 shadow-lg backdrop-blur-sm">
+      <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-slate-200/90 bg-white/88 px-2.5 py-1.5 shadow-sm backdrop-blur-md">
         <button
           type="button"
           onClick={onToggleSnapToGrid}
@@ -302,8 +305,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           title="开启后新建与拖动站点按约 50 米网格对齐"
           className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
             snapToGrid
-              ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-              : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100 border border-transparent'
+              ? 'bg-sky-50 text-sky-700 border border-sky-300'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent'
           }`}
         >
           <Grid className="h-3.5 w-3.5" />
@@ -317,8 +320,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             aria-expanded={layersOpen}
             className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               layersOpen
-                ? 'bg-slate-800 text-slate-100'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                ? 'bg-slate-100 text-slate-900'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
@@ -326,10 +329,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </button>
 
           {layersOpen && (
-            <div className="absolute right-0 mt-2 w-72 rounded-lg border border-slate-700 bg-[#131d31] p-3.5 shadow-xl space-y-3.5">
+            <div className="absolute right-0 mt-2 w-72 rounded-lg border border-slate-200 bg-white/95 p-3.5 text-slate-800 shadow-xl backdrop-blur-md space-y-3.5">
               <div>
-                <div className="mb-2 text-xs font-semibold text-slate-200">
-                  开源底图图砖来源
+                <div className="mb-2 text-xs font-semibold text-slate-900">
+                  开源免费底图样式
                 </div>
                 <div className="space-y-1.5">
                   {BASEMAP_SOURCES.map((src) => {
@@ -341,12 +344,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                         onClick={() => onSelectBasemap(src.id)}
                         className={`w-full rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                           active
-                            ? 'border-sky-500/60 bg-sky-500/15 text-slate-100'
-                            : 'border-slate-800 bg-[#0f172a]/70 text-slate-300 hover:border-slate-700 hover:text-white'
+                            ? 'border-sky-300 bg-sky-50/90 text-slate-900'
+                            : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:border-slate-300 hover:bg-slate-100/70'
                         }`}
                       >
                         <div className="text-xs font-medium">{src.label}</div>
-                        <div className="mt-0.5 text-[11px] text-slate-400">
+                        <div className="mt-0.5 text-[11px] text-slate-500">
                           {src.description}
                         </div>
                       </button>
@@ -355,22 +358,22 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 </div>
               </div>
 
-              <div className="border-t border-slate-800 pt-3">
-                <div className="mb-2 text-xs font-semibold text-slate-200">
+              <div className="border-t border-slate-200 pt-3">
+                <div className="mb-2 text-xs font-semibold text-slate-900">
                   叠加图层开关
                 </div>
                 <div className="space-y-2">
                   {OVERLAY_LABELS.map(({ key, label }) => (
                     <label
                       key={key}
-                      className="flex items-center justify-between gap-2 text-xs text-slate-300 cursor-pointer hover:text-slate-100"
+                      className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer hover:text-slate-900"
                     >
                       <span>{label}</span>
                       <input
                         type="checkbox"
                         checked={layerVisibility[key]}
                         onChange={() => onToggleLayer(key)}
-                        className="h-3.5 w-3.5 accent-sky-400 cursor-pointer"
+                        className="h-3.5 w-3.5 accent-sky-600 cursor-pointer"
                       />
                     </label>
                   ))}
@@ -380,7 +383,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           )}
         </div>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
         <div className="flex items-center gap-1">
           <button
@@ -388,7 +391,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onZoomOut}
             aria-label="缩小地图"
             title="缩小"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
@@ -397,7 +400,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onZoomIn}
             aria-label="放大地图"
             title="放大"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
@@ -406,22 +409,22 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             onClick={onResetView}
             aria-label="回到城市中心"
             title="回到城市中心"
-            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Compass className="h-3.5 w-3.5" />
             居中
           </button>
         </div>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
         <button
           type="button"
           onClick={onOpenSaveShareModal}
           title="本地存档槽位与 JSON 蓝图导入/导出"
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0f172a] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white/95 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-sky-400 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <FolderKanban className="h-3.5 w-3.5 text-sky-400" />
+          <FolderKanban className="h-3.5 w-3.5 text-sky-600" />
           存档/分享
         </button>
 
@@ -430,19 +433,19 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           disabled={isExportingScreenshot}
           onClick={onExportScreenshot}
           title="隐藏四周 UI 并导出高清 PNG 蓝图截图"
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0f172a] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/60 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white/95 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-emerald-400 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
         >
-          <Camera className="h-3.5 w-3.5 text-emerald-400" />
+          <Camera className="h-3.5 w-3.5 text-emerald-600" />
           {isExportingScreenshot ? '导出中…' : '导出截图'}
         </button>
 
-        <span className="h-4 w-px bg-slate-700" aria-hidden="true" />
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
         <button
           type="button"
           onClick={onResetStarter}
           title="恢复示例线网"
-          className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <RotateCcw className="h-3.5 w-3.5" />
           示例
@@ -452,7 +455,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           type="button"
           onClick={onClearNetwork}
           title="清空全部线路与站点"
-          className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-rose-300/90 transition-colors hover:bg-rose-500/15 hover:text-rose-200 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 hover:text-rose-700 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Trash2 className="h-3.5 w-3.5" />
           清空

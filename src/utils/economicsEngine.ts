@@ -6,7 +6,12 @@ import type {
   PlatformLayoutType,
   TrackAlignmentType,
 } from '../types/metro';
-import { estimateSegmentCostYi, haversineDistanceMeters } from './geometry';
+import {
+  estimateSegmentCostYi,
+  haversineDistanceMeters,
+  polylineLengthMeters,
+  sampleSegmentCurve,
+} from './geometry';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
 import {
   computeLineOperationTiming,
@@ -111,6 +116,112 @@ const CITY_WATERWAYS: Record<CityPresetId, GeoPoint[][]> = {
       { lat: 39.88, lng: 116.71 },
     ],
   ],
+  guangzhou: [
+    // 珠江前航道
+    [
+      { lat: 23.128, lng: 113.19 },
+      { lat: 23.112, lng: 113.245 },
+      { lat: 23.112, lng: 113.285 },
+      { lat: 23.115, lng: 113.32 },
+      { lat: 23.105, lng: 113.365 },
+      { lat: 23.092, lng: 113.43 },
+    ],
+    // 珠江后航道
+    [
+      { lat: 23.095, lng: 113.23 },
+      { lat: 23.072, lng: 113.265 },
+      { lat: 23.058, lng: 113.315 },
+      { lat: 23.068, lng: 113.37 },
+    ],
+  ],
+  shenzhen: [
+    // 深圳河—深圳湾边界水系
+    [
+      { lat: 22.548, lng: 114.15 },
+      { lat: 22.531, lng: 114.11 },
+      { lat: 22.515, lng: 114.065 },
+      { lat: 22.505, lng: 114.01 },
+      { lat: 22.495, lng: 113.945 },
+    ],
+    // 茅洲河—前海湾水系
+    [
+      { lat: 22.79, lng: 113.86 },
+      { lat: 22.74, lng: 113.81 },
+      { lat: 22.53, lng: 113.885 },
+    ],
+  ],
+  chengdu: [
+    // 锦江（府河—南河）
+    [
+      { lat: 30.71, lng: 104.01 },
+      { lat: 30.678, lng: 104.055 },
+      { lat: 30.654, lng: 104.088 },
+      { lat: 30.625, lng: 104.09 },
+      { lat: 30.57, lng: 104.075 },
+      { lat: 30.5, lng: 104.06 },
+    ],
+    // 沙河
+    [
+      { lat: 30.705, lng: 104.09 },
+      { lat: 30.668, lng: 104.122 },
+      { lat: 30.625, lng: 104.115 },
+    ],
+  ],
+  chongqing: [
+    // 长江重庆段
+    [
+      { lat: 29.42, lng: 106.47 },
+      { lat: 29.495, lng: 106.515 },
+      { lat: 29.546, lng: 106.556 },
+      { lat: 29.566, lng: 106.59 },
+      { lat: 29.602, lng: 106.64 },
+      { lat: 29.64, lng: 106.71 },
+    ],
+    // 嘉陵江重庆段
+    [
+      { lat: 29.68, lng: 106.42 },
+      { lat: 29.605, lng: 106.465 },
+      { lat: 29.566, lng: 106.515 },
+      { lat: 29.568, lng: 106.565 },
+      { lat: 29.566, lng: 106.59 },
+    ],
+  ],
+  hangzhou: [
+    // 钱塘江
+    [
+      { lat: 30.15, lng: 120.08 },
+      { lat: 30.195, lng: 120.145 },
+      { lat: 30.228, lng: 120.195 },
+      { lat: 30.258, lng: 120.245 },
+      { lat: 30.295, lng: 120.305 },
+      { lat: 30.33, lng: 120.38 },
+    ],
+    // 京杭大运河杭州段
+    [
+      { lat: 30.38, lng: 120.13 },
+      { lat: 30.32, lng: 120.145 },
+      { lat: 30.28, lng: 120.17 },
+      { lat: 30.268, lng: 120.21 },
+    ],
+  ],
+  wuhan: [
+    // 长江武汉段
+    [
+      { lat: 30.46, lng: 114.21 },
+      { lat: 30.525, lng: 114.265 },
+      { lat: 30.562, lng: 114.296 },
+      { lat: 30.596, lng: 114.325 },
+      { lat: 30.642, lng: 114.375 },
+      { lat: 30.68, lng: 114.44 },
+    ],
+    // 汉江武汉段
+    [
+      { lat: 30.605, lng: 114.12 },
+      { lat: 30.585, lng: 114.21 },
+      { lat: 30.57, lng: 114.265 },
+      { lat: 30.562, lng: 114.296 },
+    ],
+  ],
 };
 
 function ccw(a: GeoPoint, b: GeoPoint, c: GeoPoint): number {
@@ -151,13 +262,24 @@ function segmentsIntersect(
 export function detectWaterwayCrossing(
   from: GeoPoint,
   to: GeoPoint,
-  cityPreset: CityPresetId
+  cityPreset: CityPresetId,
+  waypoints?: GeoPoint[]
 ): boolean {
   const waterways = CITY_WATERWAYS[cityPreset] ?? [];
+  const curvePts = sampleSegmentCurve(from, to, waypoints);
   for (const river of waterways) {
-    for (let i = 0; i < river.length - 1; i += 1) {
-      if (segmentsIntersect(from, to, river[i], river[i + 1])) {
-        return true;
+    for (let j = 0; j < curvePts.length - 1; j += 1) {
+      for (let i = 0; i < river.length - 1; i += 1) {
+        if (
+          segmentsIntersect(
+            curvePts[j],
+            curvePts[j + 1],
+            river[i],
+            river[i + 1]
+          )
+        ) {
+          return true;
+        }
       }
     }
   }
@@ -178,11 +300,16 @@ export function estimateSegmentConstructionCost(
   from: GeoPoint,
   to: GeoPoint,
   alignment: TrackAlignmentType,
-  cityPreset: CityPresetId
+  cityPreset: CityPresetId,
+  waypoints?: GeoPoint[]
 ): SegmentBuildCostDetail {
-  const meters = haversineDistanceMeters(from, to);
+  const curvePts = sampleSegmentCurve(from, to, waypoints);
+  const meters =
+    curvePts.length > 2
+      ? polylineLengthMeters(curvePts)
+      : haversineDistanceMeters(from, to);
   const { totalYi: baseYi, unitRateYi } = estimateSegmentCostYi(meters, alignment);
-  const crossesWater = detectWaterwayCrossing(from, to, cityPreset);
+  const crossesWater = detectWaterwayCrossing(from, to, cityPreset, waypoints);
   const surchargeRate = crossesWater ? WATER_SURCHARGE_RATE[alignment] : 0;
   const waterSurchargeYi = baseYi * surchargeRate;
   return {
@@ -274,10 +401,18 @@ export function computeDailyFinanceReport(
       const stB = stations[toId];
       if (!stA || !stB) continue;
 
-      const km = haversineDistanceMeters(stA.position, stB.position) / 1000;
-      const meta =
-        line.segmentMeta[`${fromId}->${toId}`] ??
-        line.segmentMeta[`${toId}->${fromId}`];
+      const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
+      const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
+      const meta = forwardMeta ?? reverseMeta;
+      const waypoints = forwardMeta?.waypoints
+        ? forwardMeta.waypoints
+        : reverseMeta?.waypoints
+        ? [...reverseMeta.waypoints].reverse()
+        : undefined;
+      const km =
+        polylineLengthMeters(
+          sampleSegmentCurve(stA.position, stB.position, waypoints)
+        ) / 1000;
       const align = meta?.alignment ?? 'underground';
 
       totalTrackKm += km;

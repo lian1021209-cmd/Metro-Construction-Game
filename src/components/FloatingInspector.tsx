@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { CHINA_METRO_PALETTE } from '../data/defaultBlueprint';
-import { segmentKey } from '../hooks/useMetroStore';
+import { resolveOrientedSegmentMeta } from '../hooks/useMetroStore';
 import type {
   CityPresetId,
   GeoPoint,
@@ -24,7 +24,12 @@ import {
   estimateSegmentConstructionCost,
   estimateStationConstructionCostYi,
 } from '../utils/economicsEngine';
-import { formatTrackLengthMeters } from '../utils/geometry';
+import {
+  computeCurveSpanMidpoint,
+  createOffsetBendPoint,
+  formatTrackLengthMeters,
+  roundGeoPoint,
+} from '../utils/geometry';
 import {
   LAND_USE_LABELS,
   type NetworkOdEvaluation,
@@ -135,9 +140,9 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-700/80 bg-[#131d31]/95 px-3.5 text-xs font-medium text-slate-200 shadow-lg backdrop-blur-sm transition-colors hover:bg-slate-800 hover:text-white cursor-pointer whitespace-nowrap"
+          className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200/90 bg-white/88 px-3.5 text-xs font-medium text-slate-800 shadow-md backdrop-blur-md transition-colors hover:bg-white cursor-pointer whitespace-nowrap"
         >
-          <ChevronLeft className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+          <ChevronLeft className="h-3.5 w-3.5 text-sky-600 shrink-0" />
           <span className="max-w-[200px] truncate">{collapsedSummary}</span>
         </button>
       </div>
@@ -147,10 +152,10 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   return (
     <aside
       aria-label="悬浮属性面板"
-      className="fixed top-20 right-3 z-[900] flex max-h-[calc(100vh-6.5rem)] w-[340px] flex-col rounded-lg border border-slate-700/80 bg-[#131d31]/95 shadow-2xl backdrop-blur-md transition-transform duration-150 ease-out"
+      className="fixed top-20 right-3 z-[900] flex max-h-[calc(100vh-6.5rem)] w-[340px] flex-col rounded-lg border border-slate-200/90 bg-white/88 text-slate-800 shadow-xl backdrop-blur-md transition-transform duration-150 ease-out"
     >
-      <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-3.5">
-        <h2 className="text-sm font-semibold tracking-wide text-slate-100 truncate">
+      <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 px-5 py-3.5">
+        <h2 className="text-sm font-semibold tracking-wide text-slate-900 truncate">
           {selection.kind === 'station' ? '车站属性' : '区间/线段属性'}
         </h2>
 
@@ -160,7 +165,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             onClick={onToggleCollapse}
             title="收起属性栏"
             aria-label="收起属性栏"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
           >
             <ChevronRight className="h-4 w-4" />
           </button>
@@ -169,7 +174,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             onClick={onClose}
             title="关闭属性栏"
             aria-label="关闭属性栏"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -228,8 +233,8 @@ interface InfoRowProps {
 
 const InfoRow: React.FC<InfoRowProps> = ({ label, value }) => (
   <div className="grid grid-cols-[96px_1fr] items-center gap-3 min-h-[24px]">
-    <span className="text-slate-400 whitespace-nowrap">{label}</span>
-    <div className="text-right text-slate-200 min-w-0 truncate">{value}</div>
+    <span className="text-slate-500 whitespace-nowrap">{label}</span>
+    <div className="text-right text-slate-800 min-w-0 truncate">{value}</div>
   </div>
 );
 
@@ -272,7 +277,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <div>
           <label
             htmlFor="station-name-input"
-            className="mb-1.5 block text-xs font-medium text-slate-400"
+            className="mb-1.5 block text-xs font-medium text-slate-500"
           >
             站名
           </label>
@@ -283,20 +288,20 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
             maxLength={32}
             placeholder="输入自定义站名（建议2–5字）"
             onChange={(e) => onUpdateStation(station.id, { name: e.target.value })}
-            className="h-9 w-full rounded-md border border-slate-700 bg-[#0f172a] px-3 text-xs font-medium text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+            className="h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
           />
         </div>
 
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-400">
+            <span className="text-xs font-medium text-slate-500">
               候选站名（2–5字）
             </span>
             <button
               type="button"
               disabled={isNamingLoading}
               onClick={() => onRegenerateCandidates(station.id)}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-[#0f172a] px-2 py-1 text-[11px] font-medium text-sky-300 transition-colors hover:border-sky-400/60 hover:bg-slate-800 hover:text-sky-200 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-sky-700 transition-colors hover:border-sky-400 hover:bg-sky-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
             >
               <RefreshCw
                 className={`h-3 w-3 ${isNamingLoading ? 'animate-spin' : ''}`}
@@ -306,7 +311,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
           </div>
 
           {candidateNames.length === 0 ? (
-            <div className="flex h-8 items-center justify-center rounded-md border border-slate-800 bg-[#0f172a]/70 px-3 text-[11px] text-slate-400">
+            <div className="flex h-8 items-center justify-center rounded-md border border-slate-200 bg-slate-50 px-3 text-[11px] text-slate-500">
               {isNamingLoading
                 ? '正在从地图查询周边街道与地标…'
                 : '暂未匹配周边地名，请点击重新生成或手动输入'}
@@ -335,8 +340,8 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                     title={`套用站名：${candidate}`}
                     className={`h-8 truncate rounded-md border px-2 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       isCurrent
-                        ? 'border-sky-400/80 bg-sky-500/20 text-sky-200'
-                        : 'border-slate-700/80 bg-[#0f172a] text-slate-200 hover:border-slate-500 hover:bg-slate-800'
+                        ? 'border-sky-500 bg-sky-50 text-sky-800'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                     }`}
                   >
                     {candidate}
@@ -351,7 +356,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
           <div>
             <label
               htmlFor="station-code-input"
-              className="mb-1.5 block text-xs font-medium text-slate-400"
+              className="mb-1.5 block text-xs font-medium text-slate-500"
             >
               车站编号
             </label>
@@ -361,25 +366,25 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
               value={station.code}
               maxLength={12}
               onChange={(e) => onUpdateStation(station.id, { code: e.target.value })}
-              className="font-mono-tabular h-8 w-full rounded-md border border-slate-700 bg-[#0f172a] px-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+              className="font-mono-tabular h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
             />
           </div>
 
           <div>
-            <span className="mb-1.5 block text-xs font-medium text-slate-400">
+            <span className="mb-1.5 block text-xs font-medium text-slate-500">
               WGS-84 经纬度
             </span>
-            <div className="font-mono-tabular flex h-8 items-center justify-end rounded-md border border-slate-800 bg-[#0f172a]/70 px-2.5 text-[11px] text-slate-300">
+            <div className="font-mono-tabular flex h-8 items-center justify-end rounded-md border border-slate-200 bg-slate-50 px-2.5 text-[11px] text-slate-700">
               {station.position.lat.toFixed(4)}, {station.position.lng.toFixed(4)}
             </div>
           </div>
         </div>
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-slate-400">
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
             站体敷设方式
           </span>
-          <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0f172a] p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {ALIGNMENT_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -389,8 +394,8 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                 }
                 className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                   station.alignment === opt.value
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {opt.label}
@@ -400,10 +405,10 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         </div>
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-slate-400">
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
             站台型式
           </span>
-          <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0f172a] p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {PLATFORM_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -413,8 +418,8 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                 }
                 className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                   station.platformType === opt.value
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {opt.label}
@@ -426,7 +431,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <InfoRow
           label="站体建站造价"
           value={
-            <span className="font-mono-tabular font-semibold text-amber-300">
+            <span className="font-mono-tabular font-semibold text-amber-700">
               ¥{' '}
               {estimateStationConstructionCostYi(
                 station.alignment,
@@ -438,8 +443,8 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         />
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-2.5">
-        <div className="text-xs font-semibold text-slate-200">所属线路</div>
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
+        <div className="text-xs font-semibold text-slate-900">所属线路</div>
         {servingLines.length === 0 ? (
           <p className="text-slate-500">暂无关联线路</p>
         ) : (
@@ -454,9 +459,9 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                     className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
                     style={{ backgroundColor: line.color }}
                   />
-                  <span className="text-slate-200 truncate">{line.name}</span>
+                  <span className="text-slate-800 truncate">{line.name}</span>
                 </div>
-                <span className="font-mono-tabular text-slate-400 shrink-0">
+                <span className="font-mono-tabular text-slate-500 shrink-0">
                   共 {line.stationIds.length} 站
                 </span>
               </div>
@@ -465,16 +470,16 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         )}
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-2.5">
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-200">候车 / 进出站</span>
-          <span className="text-[11px] text-sky-400/90">实时 OD 模型</span>
+          <span className="text-xs font-semibold text-slate-900">候车 / 进出站</span>
+          <span className="text-[11px] text-sky-600">实时 OD 模型</span>
         </div>
 
         <InfoRow
           label="日均进站客流"
           value={
-            <span className="font-mono-tabular font-medium text-slate-100">
+            <span className="font-mono-tabular font-medium text-slate-900">
               {formatPax(stationFlow?.dailyBoardings ?? 0)} 人次
             </span>
           }
@@ -482,7 +487,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <InfoRow
           label="日均出站客流"
           value={
-            <span className="font-mono-tabular font-medium text-slate-100">
+            <span className="font-mono-tabular font-medium text-slate-900">
               {formatPax(stationFlow?.dailyAlightings ?? 0)} 人次
             </span>
           }
@@ -493,7 +498,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
             <span
               className={`font-mono-tabular font-medium ${
                 (stationFlow?.transferShare ?? 0) > 0
-                  ? 'text-sky-300'
+                  ? 'text-sky-700'
                   : 'text-slate-400'
               }`}
             >
@@ -507,10 +512,10 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
             <span
               className={`font-mono-tabular font-medium ${
                 waitingMetrics?.status === 'overloaded'
-                  ? 'text-rose-300'
+                  ? 'text-rose-600'
                   : waitingMetrics?.status === 'busy'
-                  ? 'text-amber-300'
-                  : 'text-emerald-300'
+                  ? 'text-amber-700'
+                  : 'text-emerald-700'
               }`}
             >
               约 {formatPax(waitingMetrics?.waitingPax ?? 0)} 人 ·{' '}
@@ -524,9 +529,9 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         />
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-2.5">
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-200">周边覆盖</span>
+          <span className="text-xs font-semibold text-slate-900">周边覆盖</span>
           <span className="text-[11px] text-slate-500">
             {isNamingLoading ? '地理反查中…' : '实景反向地理编码'}
           </span>
@@ -539,7 +544,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <InfoRow
           label="主导用地属性"
           value={
-            <span className="text-slate-200">
+            <span className="text-slate-800">
               {stationFlow
                 ? LAND_USE_LABELS[stationFlow.landUse.primaryType]
                 : '—'}
@@ -549,7 +554,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <InfoRow
           label="邻近地标/路网"
           value={
-            <span className="text-slate-300" title={resolvedNearby}>
+            <span className="text-slate-700" title={resolvedNearby}>
               {resolvedNearby ?? (isNamingLoading ? '查询中…' : '待匹配周边路网')}
             </span>
           }
@@ -557,7 +562,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         <InfoRow
           label="800m 覆盖人口"
           value={
-            <span className="font-mono-tabular text-slate-200">
+            <span className="font-mono-tabular text-slate-800">
               {stationFlow
                 ? `${formatPax(stationFlow.landUse.catchmentPop)} 人`
                 : '— 人'}
@@ -566,11 +571,11 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
         />
       </section>
 
-      <div className="border-t border-slate-800/90 pt-4">
+      <div className="border-t border-slate-200/80 pt-4">
         <button
           type="button"
           onClick={() => onDeleteStation(station.id)}
-          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-rose-500/30 bg-rose-500/10 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20 cursor-pointer"
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100 cursor-pointer"
         >
           <Trash2 className="h-3.5 w-3.5" />
           删除此车站
@@ -617,26 +622,81 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   onUpdateSegmentMeta,
   onInsertStationAt,
 }) => {
-  const key = segmentKey(fromStation.id, toStation.id);
-  const segMeta: SegmentMeta = line.segmentMeta[key] ?? {
-    alignment: 'underground',
-    designSpeedKmh: 80,
-  };
+  const segMeta = resolveOrientedSegmentMeta(
+    line.segmentMeta,
+    fromStation.id,
+    toStation.id
+  );
+  const waypoints = segMeta.waypoints ?? [];
 
   const costDetail = estimateSegmentConstructionCost(
     fromStation.position,
     toStation.position,
     segMeta.alignment,
-    cityPreset
+    cityPreset,
+    waypoints
   );
   const meters = costDetail.meters;
 
   const handleInsertMidpoint = () => {
-    const mid: GeoPoint = {
-      lat: (fromStation.position.lat + toStation.position.lat) / 2,
-      lng: (fromStation.position.lng + toStation.position.lng) / 2,
-    };
-    onInsertStationAt(mid, { lineId: line.id, segmentIndex });
+    const mid = computeCurveSpanMidpoint(
+      fromStation.position,
+      toStation.position,
+      waypoints,
+      Math.floor(waypoints.length / 2)
+    );
+    onInsertStationAt(roundGeoPoint(mid), { lineId: line.id, segmentIndex });
+  };
+
+  const handleQuickBend = (side: 'left' | 'right') => {
+    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+      waypoints: [
+        createOffsetBendPoint(
+          fromStation.position,
+          toStation.position,
+          side,
+          0.16
+        ),
+      ],
+    });
+  };
+
+  const handleAddWaypoint = () => {
+    if (waypoints.length >= 8) return;
+    if (waypoints.length === 0) {
+      onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+        waypoints: [
+          createOffsetBendPoint(
+            fromStation.position,
+            toStation.position,
+            'left',
+            0.14
+          ),
+        ],
+      });
+      return;
+    }
+    const insertIdx = Math.floor(waypoints.length / 2);
+    const pt = roundGeoPoint(
+      computeCurveSpanMidpoint(
+        fromStation.position,
+        toStation.position,
+        waypoints,
+        insertIdx
+      )
+    );
+    const next = [...waypoints];
+    next.splice(insertIdx, 0, pt);
+    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+      waypoints: next,
+    });
+  };
+
+  const handleStraighten = () => {
+    if (waypoints.length === 0) return;
+    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+      waypoints: undefined,
+    });
   };
 
   return (
@@ -650,7 +710,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                 className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
                 style={{ backgroundColor: line.color }}
               />
-              <span className="font-medium text-slate-100">{line.name}</span>
+              <span className="font-medium text-slate-900">{line.name}</span>
             </span>
           }
         />
@@ -663,7 +723,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         <InfoRow
           label="区间长度"
           value={
-            <span className="font-mono-tabular font-semibold text-sky-300">
+            <span className="font-mono-tabular font-semibold text-sky-700">
               {formatTrackLengthMeters(meters)}
             </span>
           }
@@ -672,7 +732,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         <InfoRow
           label="估算造价"
           value={
-            <span className="font-mono-tabular font-semibold text-amber-300">
+            <span className="font-mono-tabular font-semibold text-amber-700">
               ¥ {costDetail.totalYi.toFixed(2)} 亿元
             </span>
           }
@@ -680,7 +740,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
 
         <div className="flex items-center justify-end gap-2 text-[11px] text-slate-500">
           {costDetail.crossesWater && (
-            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+            <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
               跨水系加成 +{Math.round(costDetail.surchargeRate * 100)}%
             </span>
           )}
@@ -690,12 +750,12 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         </div>
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-3.5">
+      <section className="border-t border-slate-200/80 pt-4 space-y-3.5">
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-slate-400">
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
             敷设方式
           </span>
-          <div className="grid grid-cols-3 gap-1 rounded-md bg-[#0f172a] p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {ALIGNMENT_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -707,8 +767,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                 }
                 className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                   segMeta.alignment === opt.value
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {opt.label}
@@ -718,10 +778,10 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         </div>
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-slate-400">
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
             设计最高时速 (km/h)
           </span>
-          <div className="grid grid-cols-4 gap-1 rounded-md bg-[#0f172a] p-1">
+          <div className="grid grid-cols-4 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {SPEED_OPTIONS.map((speed) => (
               <button
                 key={speed}
@@ -733,8 +793,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                 }
                 className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                   segMeta.designSpeedKmh === speed
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {speed}
@@ -743,21 +803,67 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           </div>
         </div>
 
+        <div>
+          <div className="mb-1.5 flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-500">区间走线弯曲</span>
+            <span className="font-mono-tabular text-[11px] font-medium text-sky-700">
+              {waypoints.length === 0
+                ? '直线'
+                : `平滑弯道 · ${waypoints.length} 控点`}
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => handleQuickBend('left')}
+              className="h-7 rounded bg-white text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-sky-50 hover:text-sky-700 cursor-pointer"
+            >
+              左弯弧
+            </button>
+            <button
+              type="button"
+              onClick={() => handleQuickBend('right')}
+              className="h-7 rounded bg-white text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-sky-50 hover:text-sky-700 cursor-pointer"
+            >
+              右弯弧
+            </button>
+            <button
+              type="button"
+              disabled={waypoints.length >= 8}
+              onClick={handleAddWaypoint}
+              className="h-7 rounded bg-white text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-sky-50 hover:text-sky-700 disabled:opacity-40 cursor-pointer"
+            >
+              加弯点
+            </button>
+            <button
+              type="button"
+              disabled={waypoints.length === 0}
+              onClick={handleStraighten}
+              className="h-7 rounded bg-white text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+            >
+              拉直
+            </button>
+          </div>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+            可在地图上直接拖拽线段上的“+”或蓝色圆点调弯，右键圆点删除。
+          </p>
+        </div>
+
         <button
           type="button"
           onClick={handleInsertMidpoint}
-          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-[#0f172a] text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:text-sky-300 cursor-pointer"
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-700 transition-colors hover:border-sky-400 hover:bg-sky-50/60 hover:text-sky-700 cursor-pointer"
         >
           <Plus className="h-3.5 w-3.5" />
           在区间中点新增车站
         </button>
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-3.5">
+      <section className="border-t border-slate-200/80 pt-4 space-y-3.5">
         <div>
           <label
             htmlFor="line-name-input"
-            className="mb-1.5 block text-xs font-medium text-slate-400"
+            className="mb-1.5 block text-xs font-medium text-slate-500"
           >
             线路名称
           </label>
@@ -767,12 +873,12 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             value={line.name}
             maxLength={24}
             onChange={(e) => onUpdateLine(line.id, { name: e.target.value })}
-            className="h-8 w-full rounded-md border border-slate-700 bg-[#0f172a] px-2.5 text-xs text-slate-100 focus:border-sky-400 focus:outline-none"
+            className="h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
           />
         </div>
 
         <div>
-          <span className="mb-1.5 block text-xs font-medium text-slate-400">
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
             线路标识色
           </span>
           <div className="grid grid-cols-5 gap-2">
@@ -788,8 +894,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                   onClick={() => onUpdateLine(line.id, { color: item.color })}
                   className={`h-6 rounded-sm transition-transform cursor-pointer ${
                     selected
-                      ? 'ring-2 ring-white ring-offset-2 ring-offset-[#131d31]'
-                      : 'opacity-85 hover:opacity-100'
+                      ? 'ring-2 ring-slate-900 ring-offset-2 ring-offset-white'
+                      : 'opacity-90 hover:opacity-100'
                   }`}
                   style={{ backgroundColor: item.color }}
                 />
@@ -799,16 +905,16 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         </div>
       </section>
 
-      <section className="border-t border-slate-800/90 pt-4 space-y-2.5">
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-slate-200">运营与断面指标</span>
-          <span className="text-[11px] text-sky-400/90">实时 OD 分配</span>
+          <span className="text-xs font-semibold text-slate-900">运营与断面指标</span>
+          <span className="text-[11px] text-sky-600">实时 OD 分配</span>
         </div>
 
         <InfoRow
           label="区间断面客流"
           value={
-            <span className="font-mono-tabular font-medium text-slate-100">
+            <span className="font-mono-tabular font-medium text-slate-900">
               {formatPax(segmentFlow?.dailySectionFlow ?? 0)} 人次/日
             </span>
           }
@@ -816,7 +922,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         <InfoRow
           label="高峰小时断面"
           value={
-            <span className="font-mono-tabular text-sky-300">
+            <span className="font-mono-tabular text-sky-700">
               {formatPax(segmentFlow?.peakHourFlow ?? 0)} 人次/h
             </span>
           }
@@ -824,7 +930,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         <InfoRow
           label="高峰满载率"
           value={
-            <span className="font-mono-tabular text-slate-200">
+            <span className="font-mono-tabular text-slate-800">
               {((segmentFlow?.loadFactor ?? 0) * 100).toFixed(1)}%
             </span>
           }
@@ -869,17 +975,17 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           };
 
           return (
-            <div className="pt-2 space-y-3 border-t border-slate-800/70">
+            <div className="pt-2 space-y-3 border-t border-slate-200/70">
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-xs">
-                  <span className="font-medium text-slate-400">
+                  <span className="font-medium text-slate-500">
                     发车间隔（全线）
                   </span>
-                  <span className="font-mono-tabular font-medium text-sky-300">
+                  <span className="font-mono-tabular font-medium text-sky-700">
                     {currentHeadway} 分钟
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1 rounded-md bg-[#0f172a] p-1">
+                <div className="grid grid-cols-5 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
                   {HEADWAY_PRESETS.map((min) => {
                     const active = Math.abs(currentHeadway - min) < 0.6;
                     return (
@@ -889,8 +995,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                         onClick={() => applyHeadway(min)}
                         className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                           active
-                            ? 'bg-slate-700 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
                         {min}分
@@ -902,24 +1008,24 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-xs">
-                  <span className="font-medium text-slate-400">上线配车数</span>
-                  <span className="font-mono-tabular text-[11px] text-slate-400">
+                  <span className="font-medium text-slate-500">上线配车数</span>
+                  <span className="font-mono-tabular text-[11px] text-slate-500">
                     运力 {formatPax(hourlyCapacity)} 人/h
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#0f172a] px-2 py-1">
+                <div className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-2 py-1">
                   <button
                     type="button"
                     disabled={fleetCount <= 1}
                     onClick={() => applyFleet(fleetCount - 1)}
                     aria-label="减少配车"
-                    className="inline-flex h-7 w-8 items-center justify-center rounded text-slate-300 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+                    className="inline-flex h-7 w-8 items-center justify-center rounded text-slate-600 transition-colors hover:bg-white hover:text-slate-900 disabled:opacity-40 cursor-pointer"
                   >
                     <Minus className="h-3.5 w-3.5" />
                   </button>
-                  <span className="font-mono-tabular text-xs font-semibold text-slate-100">
+                  <span className="font-mono-tabular text-xs font-semibold text-slate-900">
                     {fleetCount} 列
-                    <span className="ml-1.5 font-normal text-slate-400">
+                    <span className="ml-1.5 font-normal text-slate-500">
                       （周转 {Math.round(cycleMinutes)} 分）
                     </span>
                   </span>
@@ -928,7 +1034,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                     disabled={fleetCount >= 40}
                     onClick={() => applyFleet(fleetCount + 1)}
                     aria-label="增加配车"
-                    className="inline-flex h-7 w-8 items-center justify-center rounded text-slate-300 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+                    className="inline-flex h-7 w-8 items-center justify-center rounded text-slate-600 transition-colors hover:bg-white hover:text-slate-900 disabled:opacity-40 cursor-pointer"
                   >
                     <Plus className="h-3.5 w-3.5" />
                   </button>
@@ -939,11 +1045,11 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         })()}
       </section>
 
-      <div className="border-t border-slate-800/90 pt-4">
+      <div className="border-t border-slate-200/80 pt-4">
         <button
           type="button"
           onClick={() => onDeleteLine(line.id)}
-          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-rose-500/30 bg-rose-500/10 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/20 cursor-pointer"
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100 cursor-pointer"
         >
           <Trash2 className="h-3.5 w-3.5" />
           删除整条线路

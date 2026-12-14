@@ -165,23 +165,23 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="本地存档与蓝图分享"
-      className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-700/80 bg-[#131d31] text-slate-100 shadow-2xl">
+      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-200 bg-white/95 text-slate-900 shadow-2xl backdrop-blur-md">
         {/* 头部与标签切换 */}
-        <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-3.5">
+        <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-3.5">
           <div className="flex items-center gap-3 min-w-0">
-            <Share2 className="h-4 w-4 text-sky-400 shrink-0" />
-            <h2 className="text-sm font-semibold tracking-wide text-slate-100 truncate">
+            <Share2 className="h-4 w-4 text-sky-600 shrink-0" />
+            <h2 className="text-sm font-semibold tracking-wide text-slate-900 truncate">
               本地存档与蓝图分享
             </h2>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <div className="flex items-center gap-1 rounded-md bg-[#0f172a] p-0.5">
+            <div className="flex items-center gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-0.5">
               <button
                 type="button"
                 onClick={() => {
@@ -190,8 +190,8 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                 }}
                 className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   activeTab === 'slots'
-                    ? 'bg-slate-700 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 本地存档槽位
@@ -204,8 +204,8 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                 }}
                 className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   activeTab === 'json'
-                    ? 'bg-sky-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-sky-600 text-white font-semibold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 JSON 蓝图导入 / 导出
@@ -216,7 +216,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="关闭存档与分享窗口"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -228,8 +228,8 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
           <div
             className={`border-b px-5 py-2 text-xs ${
               statusMsg.kind === 'ok'
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-rose-200 bg-rose-50 text-rose-800'
             }`}
           >
             {statusMsg.text}
@@ -240,12 +240,12 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {activeTab === 'slots' ? (
             <>
-              <div className="flex items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#0f172a]/80 px-3.5 py-2.5 text-xs">
-                <div className="flex items-center gap-2 text-slate-300">
-                  <HardDrive className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <div className="flex items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2 text-slate-700">
+                  <HardDrive className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
                   <span>浏览器自动暂存已开启（刷新页面自动恢复进度）</span>
                 </div>
-                <span className="font-mono-tabular text-[11px] text-slate-400 shrink-0">
+                <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0">
                   最近同步 {formatTimestamp(lastAutoSavedAt)}
                 </span>
               </div>
@@ -257,11 +257,11 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                   maxLength={32}
                   onChange={(e) => setSlotNameInput(e.target.value)}
                   placeholder="输入存档名称（如：上海规划一版、环线测试）"
-                  className="h-9 flex-1 rounded-md border border-slate-700 bg-[#0f172a] px-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  className="h-9 flex-1 rounded-md border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
                 />
                 <button
                   type="submit"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-md bg-sky-500 px-3.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 cursor-pointer whitespace-nowrap shrink-0"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-md bg-sky-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-sky-500 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Save className="h-3.5 w-3.5" />
                   新建存档
@@ -269,13 +269,13 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
               </form>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs text-slate-400">
+                <div className="flex items-center justify-between text-xs text-slate-500">
                   <span>已保存方案（{saveSlots.length} / 24）</span>
                   <span>存储于本地 LocalStorage</span>
                 </div>
 
                 {saveSlots.length === 0 ? (
-                  <div className="flex h-36 items-center justify-center rounded-md border border-dashed border-slate-800 bg-[#0f172a]/50 text-xs text-slate-500">
+                  <div className="flex h-36 items-center justify-center rounded-md border border-dashed border-slate-300 bg-slate-50/70 text-xs text-slate-500">
                     暂无手动命名存档，可在上方输入方案名后点击「新建存档」
                   </div>
                 ) : (
@@ -283,18 +283,18 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                     {saveSlots.map((slot) => (
                       <div
                         key={slot.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-800 bg-[#0f172a]/75 px-3.5 py-2.5"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50/75 px-3.5 py-2.5"
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
-                            <span className="text-xs font-semibold text-slate-100 truncate">
+                            <span className="text-xs font-semibold text-slate-900 truncate">
                               {slot.name}
                             </span>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 shrink-0">
+                            <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 shrink-0">
                               {CITY_PRESETS[slot.cityPreset]?.name ?? '自定义'}
                             </span>
                           </div>
-                          <div className="font-mono-tabular mt-1 text-[11px] text-slate-400">
+                          <div className="font-mono-tabular mt-1 text-[11px] text-slate-500">
                             {slot.lineCount} 条线路 · {slot.stationCount} 座车站
                             <span className="mx-1.5">·</span>
                             保存于 {formatTimestamp(slot.savedAt)}
@@ -308,7 +308,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                               onLoadSlot(slot.id);
                               onClose();
                             }}
-                            className="inline-flex h-7 items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2.5 text-xs font-medium text-sky-300 transition-colors hover:bg-sky-500/25 cursor-pointer"
+                            className="inline-flex h-7 items-center gap-1 rounded border border-sky-300 bg-sky-50 px-2.5 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100 cursor-pointer"
                           >
                             <FolderOpen className="h-3 w-3" />
                             读取
@@ -322,7 +322,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                                 text: `已用当前路网覆盖「${slot.name}」。`,
                               });
                             }}
-                            className="inline-flex h-7 items-center rounded border border-slate-700 bg-slate-800/80 px-2.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-700 cursor-pointer"
+                            className="inline-flex h-7 items-center rounded border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 cursor-pointer"
                           >
                             覆盖
                           </button>
@@ -330,7 +330,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                             type="button"
                             onClick={() => onDeleteSlot(slot.id)}
                             aria-label={`删除存档 ${slot.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-rose-500/30 bg-rose-500/10 text-rose-300 transition-colors hover:bg-rose-500/20 cursor-pointer"
+                            className="inline-flex h-7 w-7 items-center justify-center rounded border border-rose-200 bg-rose-50 text-rose-600 transition-colors hover:bg-rose-100 cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -344,9 +344,9 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {/* 导出当前路网 */}
-              <section className="flex flex-col rounded-md border border-slate-800 bg-[#0f172a]/70 p-3.5 space-y-3">
+              <section className="flex flex-col rounded-md border border-slate-200 bg-slate-50/75 p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-slate-200">
+                  <h3 className="text-xs font-semibold text-slate-900">
                     导出当前蓝图 JSON
                   </h3>
                   <span className="text-[11px] text-slate-500">
@@ -358,7 +358,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                   <button
                     type="button"
                     onClick={handleCopyJson}
-                    className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md bg-sky-500 px-3 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 cursor-pointer whitespace-nowrap"
+                    className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md bg-sky-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-sky-500 cursor-pointer whitespace-nowrap"
                   >
                     {copied ? (
                       <Check className="h-3.5 w-3.5" />
@@ -370,7 +370,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                   <button
                     type="button"
                     onClick={handleDownloadJson}
-                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-700 cursor-pointer whitespace-nowrap"
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 cursor-pointer whitespace-nowrap"
                   >
                     <Download className="h-3.5 w-3.5" />
                     下载文件
@@ -382,20 +382,20 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                   value={currentBlueprintJson}
                   aria-label="当前蓝图 JSON 预览"
                   onFocus={(e) => e.currentTarget.select()}
-                  className="font-mono-tabular h-48 w-full resize-none rounded border border-slate-800 bg-[#0b1222] p-2.5 text-[11px] leading-relaxed text-slate-300 focus:border-sky-400 focus:outline-none"
+                  className="font-mono-tabular h-48 w-full resize-none rounded border border-slate-200 bg-white p-2.5 text-[11px] leading-relaxed text-slate-700 focus:border-sky-500 focus:outline-none"
                 />
               </section>
 
               {/* 导入他人分享的蓝图 */}
-              <section className="flex flex-col rounded-md border border-slate-800 bg-[#0f172a]/70 p-3.5 space-y-3">
+              <section className="flex flex-col rounded-md border border-slate-200 bg-slate-50/75 p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold text-slate-200">
+                  <h3 className="text-xs font-semibold text-slate-900">
                     导入分享蓝图
                   </h3>
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 hover:text-sky-700 cursor-pointer"
                   >
                     <Upload className="h-3 w-3" />
                     选择 .json 文件
@@ -414,13 +414,13 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
                   onChange={(e) => setImportText(e.target.value)}
                   placeholder="在此粘贴他人分享的 MetroForge 蓝图 JSON 代码（含线路配色、站点经纬度、敷设方式与发车间隔）…"
                   aria-label="粘贴导入的蓝图 JSON"
-                  className="font-mono-tabular h-48 w-full resize-none rounded border border-slate-700 bg-[#0b1222] p-2.5 text-[11px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  className="font-mono-tabular h-48 w-full resize-none rounded border border-slate-300 bg-white p-2.5 text-[11px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
                 />
 
                 <button
                   type="button"
                   onClick={handleImportSubmit}
-                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 cursor-pointer"
+                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 cursor-pointer"
                 >
                   <Upload className="h-3.5 w-3.5" />
                   校验并导入路网

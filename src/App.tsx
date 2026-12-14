@@ -67,6 +67,8 @@ export default function App() {
     viewport,
     mapRef,
     attachMap,
+    vectorCanvasGetterRef,
+    attachVectorCanvas,
     syncFromMap,
     zoomIn,
     zoomOut,
@@ -126,22 +128,20 @@ export default function App() {
     [displayMinute, lines, odEvaluation, stations]
   );
 
-  const isGcj02 = basemapId === 'amap-dark';
-
   const handleSelectCity = (targetCity: CityPresetId) => {
     switchCityPreset(targetCity);
-    flyToCity(targetCity, isGcj02);
+    flyToCity(targetCity, false);
   };
 
   const handleResetStarter = () => {
     resetToStarter();
-    flyToCity(cityPreset, isGcj02);
+    flyToCity(cityPreset, false);
   };
 
   const handleLoadSlot = (slotId: string) => {
     const snap = loadSaveSlot(slotId);
     if (snap) {
-      flyToCity(snap.cityPreset, snap.basemapId === 'amap-dark');
+      flyToCity(snap.cityPreset, false);
       setStatusToast('已读取本地存档并恢复路网进度');
     }
   };
@@ -149,7 +149,7 @@ export default function App() {
   const handleImportJson = (rawText: string) => {
     const res = importBlueprintJson(rawText);
     if (res.ok && res.snapshot) {
-      flyToCity(res.snapshot.cityPreset, res.snapshot.basemapId === 'amap-dark');
+      flyToCity(res.snapshot.cityPreset, false);
       setStatusToast('已成功导入共享 JSON 蓝图');
     }
     return { ok: res.ok, error: res.error };
@@ -176,17 +176,11 @@ export default function App() {
         lines,
         stations,
         layerVisibility,
+        getVectorCanvas: vectorCanvasGetterRef.current ?? undefined,
       });
 
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
-
-      if (result.usedTileFallback && basemapId === 'amap-dark') {
-        setStatusToast(
-          `已导出 ${result.fileName}（高德图砖受跨域限制，已使用深色蓝图网格导出；切换 Esri / Carto 底图可带路网导出）`
-        );
-      } else {
-        setStatusToast(`已导出高清蓝图截图：${result.fileName}`);
-      }
+      setStatusToast(`已导出高清蓝图截图：${result.fileName}`);
     } catch {
       setStatusToast('蓝图截图导出失败，请稍后重试');
     } finally {
@@ -195,7 +189,7 @@ export default function App() {
   };
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#0f172a] text-slate-100">
+    <div className="relative h-screen w-screen overflow-hidden bg-white text-slate-900">
       {!screenshotMode && (
         <TopToolbar
           cityPreset={cityPreset}
@@ -213,7 +207,7 @@ export default function App() {
           onToggleSnapToGrid={() => setSnapToGrid((v) => !v)}
           onZoomIn={zoomIn}
           onZoomOut={zoomOut}
-          onResetView={() => flyToCity(cityPreset, isGcj02)}
+          onResetView={() => flyToCity(cityPreset, false)}
           onResetStarter={handleResetStarter}
           onClearNetwork={clearNetwork}
           simSpeed={simSpeed}
@@ -233,15 +227,15 @@ export default function App() {
       {!screenshotMode && budgetAlert && (
         <div
           role="alert"
-          className="fixed top-16 left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2.5 rounded-lg border border-rose-500/50 bg-[#1e1526]/95 px-4 py-2.5 text-xs text-rose-200 shadow-2xl backdrop-blur-md"
+          className="fixed top-16 left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2.5 rounded-lg border border-rose-200 bg-white/95 px-4 py-2.5 text-xs text-rose-800 shadow-lg backdrop-blur-md"
         >
-          <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
           <span className="leading-relaxed">{budgetAlert}</span>
           <button
             type="button"
             onClick={dismissBudgetAlert}
             aria-label="关闭资金提示"
-            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-rose-300 hover:bg-rose-500/20 cursor-pointer shrink-0"
+            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-rose-500 hover:bg-rose-50 cursor-pointer shrink-0"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -251,15 +245,15 @@ export default function App() {
       {!screenshotMode && statusToast && !budgetAlert && (
         <div
           role="status"
-          className="fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-[#10212b]/95 px-4 py-2 text-xs text-emerald-200 shadow-2xl backdrop-blur-md"
+          className="fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2.5 rounded-lg border border-emerald-200 bg-white/95 px-4 py-2 text-xs text-emerald-800 shadow-lg backdrop-blur-md"
         >
-          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+          <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
           <span className="leading-relaxed">{statusToast}</span>
           <button
             type="button"
             onClick={() => setStatusToast(null)}
             aria-label="关闭提示"
-            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer shrink-0"
+            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-emerald-500 hover:bg-emerald-50 cursor-pointer shrink-0"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -275,6 +269,7 @@ export default function App() {
           initialZoom={viewport.zoom}
           zoomLevel={viewport.zoom}
           onAttachMap={attachMap}
+          onAttachVectorCanvas={attachVectorCanvas}
           onSyncFromMap={syncFromMap}
           stations={stations}
           lines={lines}
@@ -284,6 +279,7 @@ export default function App() {
           onAddOrInsertStation={addOrInsertStation}
           onMoveStation={moveStation}
           onDeleteStation={deleteStation}
+          onUpdateSegmentMeta={updateSegmentMeta}
           layerVisibility={layerVisibility}
           simSpeed={simSpeed}
           simMinutesRef={simMinutesRef}

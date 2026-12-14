@@ -5,8 +5,11 @@ import type { CityPresetId, GeoPoint, MapViewportState } from '../types/metro';
 import { wgs84ToGcj02 } from '../utils/geometry';
 
 export function useViewport(initialCity: CityPresetId = 'shanghai') {
-  const preset = CITY_PRESETS[initialCity];
+  const preset = CITY_PRESETS[initialCity] ?? CITY_PRESETS.shanghai;
   const mapRef = useRef<L.Map | null>(null);
+  const vectorCanvasGetterRef = useRef<(() => HTMLCanvasElement | null) | null>(
+    null
+  );
 
   const [viewport, setViewport] = useState<MapViewportState>({
     center: preset.center,
@@ -16,6 +19,13 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
   const attachMap = useCallback((map: L.Map | null) => {
     mapRef.current = map;
   }, []);
+
+  const attachVectorCanvas = useCallback(
+    (getter: (() => HTMLCanvasElement | null) | null) => {
+      vectorCanvasGetterRef.current = getter;
+    },
+    []
+  );
 
   const syncFromMap = useCallback((center: GeoPoint, zoom: number) => {
     setViewport({ center, zoom });
@@ -56,6 +66,8 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
     viewport,
     mapRef,
     attachMap,
+    vectorCanvasGetterRef,
+    attachVectorCanvas,
     syncFromMap,
     zoomIn,
     zoomOut,

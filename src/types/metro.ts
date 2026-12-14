@@ -8,12 +8,21 @@ export type TrackAlignmentType = 'underground' | 'elevated' | 'at-grade';
 export type PlatformLayoutType = 'island' | 'side' | 'stacked';
 
 export type TileBasemapId =
-  | 'esri-dark'
-  | 'amap-dark'
-  | 'carto-dark'
+  | 'osm-standard'
+  | 'carto-voyager'
+  | 'carto-positron'
+  | 'amap-light'
   | 'offline-blueprint';
 
-export type CityPresetId = 'shanghai' | 'beijing';
+export type CityPresetId =
+  | 'shanghai'
+  | 'beijing'
+  | 'guangzhou'
+  | 'shenzhen'
+  | 'chengdu'
+  | 'chongqing'
+  | 'hangzhou'
+  | 'wuhan';
 
 export interface MetroStation {
   id: string;
@@ -48,6 +57,8 @@ export interface SegmentMeta {
   alignment: TrackAlignmentType;
   /** 设计最高行车速度 (km/h) */
   designSpeedKmh: number;
+  /** 区间弯曲控制点（WGS-84 途经曲线控制点，空或未定义表示直线） */
+  waypoints?: GeoPoint[];
   /** 预留扩展字段：后续接入区间断面客流 */
   flowMetrics?: {
     sectionFlow: number | null;

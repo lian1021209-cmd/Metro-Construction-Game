@@ -1,6 +1,10 @@
 import type { CityPresetId, MetroLine, MetroStation } from '../types/metro';
 import { CITY_PRESETS } from '../data/defaultBlueprint';
-import { haversineDistanceMeters } from './geometry';
+import {
+  haversineDistanceMeters,
+  polylineLengthMeters,
+  sampleSegmentCurve,
+} from './geometry';
 
 export type LandUseCategory = 'residential' | 'business' | 'hub' | 'civic';
 
@@ -92,7 +96,7 @@ export function inferStationLandUse(
   const text = `${station.name} ${station.namingContext?.nearbyContext ?? ''}`;
 
   if (
-    /(?:火车站|高铁站|动车站|南站|北站|西站|东站|北京站|上海站|沈阳站|枢纽|机场|虹桥|航站楼|码头|客运)/.test(
+    /(?:火车站|高铁站|动车站|南站|北站|西站|东站|北京站|上海站|广州站|深圳站|成都站|重庆站|杭州站|武汉站|汉口|武昌|罗湖|沈阳站|枢纽|机场|虹桥|白云|宝安|双流|天府机场|江北机场|萧山|航站楼|码头|客运)/.test(
       text
     )
   ) {
@@ -101,7 +105,7 @@ export function inferStationLandUse(
   }
 
   if (
-    /(?:国贸|金融|陆家嘴|世纪大道|建国门|西单|王府井|外滩|南京|淮海|徐家汇|中关村|张江|高科|科技|软件|大厦|写字楼|商务|中心|CBD|广场)/.test(
+    /(?:国贸|金融|陆家嘴|世纪大道|建国门|西单|王府井|外滩|南京|淮海|徐家汇|中关村|张江|高科|科技|软件|珠江新城|体育西|市民中心|会展中心|天府|春熙|解放碑|观音桥|武林|钱江|光谷|江汉路|大厦|写字楼|商务|中心|CBD|广场)/.test(
       text
     )
   ) {
@@ -109,7 +113,7 @@ export function inferStationLandUse(
   }
 
   if (
-    /(?:大学|学院|中学|小学|学校|附中|医院|公园|植物园|动物园|体育|博物|美术|剧院|图书馆|新天地|豫园|大世界|天安门|三里屯|商场|购物|大悦城)/.test(
+    /(?:大学|学院|中学|小学|学校|附中|医院|公园|植物园|动物园|体育|博物|美术|剧院|图书馆|新天地|豫园|大世界|天安门|三里屯|广州塔|世界之窗|西湖|龙翔桥|洪山|黄鹤楼|宽窄巷|商场|购物|大悦城|太古里)/.test(
       text
     )
   ) {
@@ -253,10 +257,17 @@ export function evaluateOdNetworkFlow(
       const stB = stations[toId];
       if (!stA || !stB) continue;
 
-      const distMeters = haversineDistanceMeters(stA.position, stB.position);
-      const meta =
-        line.segmentMeta[`${fromId}->${toId}`] ??
-        line.segmentMeta[`${toId}->${fromId}`];
+      const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
+      const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
+      const meta = forwardMeta ?? reverseMeta;
+      const waypoints = forwardMeta?.waypoints
+        ? forwardMeta.waypoints
+        : reverseMeta?.waypoints
+        ? [...reverseMeta.waypoints].reverse()
+        : undefined;
+      const distMeters = polylineLengthMeters(
+        sampleSegmentCurve(stA.position, stB.position, waypoints)
+      );
       const speedKmh = meta?.designSpeedKmh ?? 80;
       const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
       const rideMin =

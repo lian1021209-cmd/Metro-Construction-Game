@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CHINA_METRO_PALETTE,
   CITY_PRESETS,
+  normalizeBasemapId,
 } from '../data/defaultBlueprint';
 import type {
   CityPresetId,
@@ -87,13 +88,79 @@ export function segmentKey(fromId: string, toId: string): string {
   return `${fromId}->${toId}`;
 }
 
+export function resolveOrientedSegmentMeta(
+  segmentMeta: Record<string, SegmentMeta>,
+  fromId: string,
+  toId: string
+): SegmentMeta {
+  const forward = segmentMeta[segmentKey(fromId, toId)];
+  if (forward) return forward;
+  const reverse = segmentMeta[segmentKey(toId, fromId)];
+  if (reverse) {
+    return {
+      ...reverse,
+      waypoints: reverse.waypoints ? [...reverse.waypoints].reverse() : undefined,
+    };
+  }
+  return { alignment: 'underground', designSpeedKmh: 80 };
+}
+
+function splitWaypointsAtStation(
+  fromPos: GeoPoint,
+  toPos: GeoPoint,
+  waypoints: GeoPoint[] | undefined,
+  insertPos: GeoPoint
+): { firstWaypoints: GeoPoint[]; secondWaypoints: GeoPoint[] } {
+  if (!waypoints || waypoints.length === 0) {
+    return { firstWaypoints: [], secondWaypoints: [] };
+  }
+  const ctrl = [fromPos, ...waypoints, toPos];
+  let bestSpan = 0;
+  let bestDistSq = Infinity;
+  for (let i = 0; i < ctrl.length - 1; i += 1) {
+    const a = ctrl[i];
+    const b = ctrl[i + 1];
+    const vx = b.lng - a.lng;
+    const vy = b.lat - a.lat;
+    const wx = insertPos.lng - a.lng;
+    const wy = insertPos.lat - a.lat;
+    const lenSq = vx * vx + vy * vy;
+    const proj = lenSq > 1e-12 ? Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq)) : 0;
+    const px = a.lng + proj * vx;
+    const py = a.lat + proj * vy;
+    const dx = insertPos.lng - px;
+    const dy = insertPos.lat - py;
+    const dSq = dx * dx + dy * dy;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestSpan = i;
+    }
+  }
+  return {
+    firstWaypoints: waypoints.slice(0, bestSpan),
+    secondWaypoints: waypoints.slice(bestSpan),
+  };
+}
+
 export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const [cityPreset, setCityPreset] = useState<CityPresetId>(() => {
-    return loadDraft()?.cityPreset ?? 'shanghai';
+    const saved = loadDraft()?.cityPreset;
+    return saved && saved in CITY_PRESETS ? saved : 'shanghai';
   });
 
   const [basemapId, setBasemapId] = useState<TileBasemapId>(() => {
-    return loadDraft()?.basemapId ?? 'esri-dark';
+    try {
+      const terrainApplied =
+        window.localStorage.getItem('metroforge_osm_terrain_v2') === '1';
+      if (!terrainApplied) {
+        window.localStorage.setItem('metroforge_osm_terrain_v2', '1');
+        return 'osm-standard';
+      }
+    } catch {
+      // 静默忽略浏览器存储受限环境
+    }
+    const saved = loadDraft()?.basemapId;
+    return saved ? normalizeBasemapId(saved) : 'osm-standard';
   });
 
   const [stations, setStations] = useState<Record<string, MetroStation>>(() => {
@@ -447,6 +514,11 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       let crossesWater = false;
       let segCountAdded = 0;
 
+      let splitResult: {
+        firstWaypoints: GeoPoint[];
+        secondWaypoints: GeoPoint[];
+      } | null = null;
+
       if (insertOnSegment) {
         const idx = insertOnSegment.segmentIndex;
         const prevId = targetLine.stationIds[idx];
@@ -454,28 +526,37 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         const prevSt = prevId ? stationsRef.current[prevId] : undefined;
         const nextSt = nextId ? stationsRef.current[nextId] : undefined;
         if (prevId && nextId && prevSt && nextSt) {
-          const oldKey = segmentKey(prevId, nextId);
-          const inherited = targetLine.segmentMeta[oldKey] ?? {
-            alignment: 'underground' as const,
-            designSpeedKmh: 80,
-          };
+          const inherited = resolveOrientedSegmentMeta(
+            targetLine.segmentMeta,
+            prevId,
+            nextId
+          );
+          splitResult = splitWaypointsAtStation(
+            prevSt.position,
+            nextSt.position,
+            inherited.waypoints,
+            pos
+          );
           const oldCost = estimateSegmentConstructionCost(
             prevSt.position,
             nextSt.position,
             inherited.alignment,
-            cityPresetRef.current
+            cityPresetRef.current,
+            inherited.waypoints
           );
           const firstHalf = estimateSegmentConstructionCost(
             prevSt.position,
             pos,
             inherited.alignment,
-            cityPresetRef.current
+            cityPresetRef.current,
+            splitResult.firstWaypoints
           );
           const secondHalf = estimateSegmentConstructionCost(
             pos,
             nextSt.position,
             inherited.alignment,
-            cityPresetRef.current
+            cityPresetRef.current,
+            splitResult.secondWaypoints
           );
           segCostDeltaYi = Math.max(
             0,
@@ -566,14 +647,25 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             const nextId = nextIds[idx + 1];
             nextIds.splice(idx + 1, 0, stationId);
             if (prevId && nextId) {
-              const oldKey = segmentKey(prevId, nextId);
-              const inherited = nextMeta[oldKey] ?? {
-                alignment: 'underground' as const,
-                designSpeedKmh: 80,
+              const inherited = resolveOrientedSegmentMeta(
+                nextMeta,
+                prevId,
+                nextId
+              );
+              delete nextMeta[segmentKey(prevId, nextId)];
+              delete nextMeta[segmentKey(nextId, prevId)];
+              const firstWps = splitResult?.firstWaypoints ?? [];
+              const secondWps = splitResult?.secondWaypoints ?? [];
+              nextMeta[segmentKey(prevId, stationId)] = {
+                alignment: inherited.alignment,
+                designSpeedKmh: inherited.designSpeedKmh,
+                ...(firstWps.length > 0 ? { waypoints: firstWps } : {}),
               };
-              delete nextMeta[oldKey];
-              nextMeta[segmentKey(prevId, stationId)] = { ...inherited };
-              nextMeta[segmentKey(stationId, nextId)] = { ...inherited };
+              nextMeta[segmentKey(stationId, nextId)] = {
+                alignment: inherited.alignment,
+                designSpeedKmh: inherited.designSpeedKmh,
+                ...(secondWps.length > 0 ? { waypoints: secondWps } : {}),
+              };
             }
           } else {
             const prevLast = nextIds[nextIds.length - 1];
@@ -635,21 +727,24 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           const prevId = line.stationIds[i - 1];
           const nextId = line.stationIds[i + 1];
           if (prevId && stationsRef.current[prevId]) {
-            const meta =
-              line.segmentMeta[segmentKey(prevId, stationId)] ??
-              line.segmentMeta[segmentKey(stationId, prevId)];
-            const align = meta?.alignment ?? 'underground';
+            const meta = resolveOrientedSegmentMeta(
+              line.segmentMeta,
+              prevId,
+              stationId
+            );
             const oldSeg = estimateSegmentConstructionCost(
               stationsRef.current[prevId].position,
               currentSnap.position,
-              align,
-              cityPresetRef.current
+              meta.alignment,
+              cityPresetRef.current,
+              meta.waypoints
             );
             const newSeg = estimateSegmentConstructionCost(
               stationsRef.current[prevId].position,
               nextPos,
-              align,
-              cityPresetRef.current
+              meta.alignment,
+              cityPresetRef.current,
+              meta.waypoints
             );
             netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
             if (newSeg.crossesWater && !oldSeg.crossesWater) {
@@ -657,21 +752,24 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             }
           }
           if (nextId && stationsRef.current[nextId]) {
-            const meta =
-              line.segmentMeta[segmentKey(stationId, nextId)] ??
-              line.segmentMeta[segmentKey(nextId, stationId)];
-            const align = meta?.alignment ?? 'underground';
+            const meta = resolveOrientedSegmentMeta(
+              line.segmentMeta,
+              stationId,
+              nextId
+            );
             const oldSeg = estimateSegmentConstructionCost(
               currentSnap.position,
               stationsRef.current[nextId].position,
-              align,
-              cityPresetRef.current
+              meta.alignment,
+              cityPresetRef.current,
+              meta.waypoints
             );
             const newSeg = estimateSegmentConstructionCost(
               nextPos,
               stationsRef.current[nextId].position,
-              align,
-              cityPresetRef.current
+              meta.alignment,
+              cityPresetRef.current,
+              meta.waypoints
             );
             netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
             if (newSeg.crossesWater && !oldSeg.crossesWater) {
@@ -870,32 +968,40 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       patch: Partial<SegmentMeta>
     ) => {
       const key = segmentKey(fromId, toId);
-      if (patch.alignment !== undefined) {
+      const revKey = segmentKey(toId, fromId);
+      if (patch.alignment !== undefined || patch.waypoints !== undefined) {
         const targetLine = linesRef.current.find((l) => l.id === lineId);
         const stFrom = stationsRef.current[fromId];
         const stTo = stationsRef.current[toId];
-        const prevMeta = targetLine?.segmentMeta[key] ?? {
-          alignment: 'underground' as const,
-          designSpeedKmh: 80,
-        };
-        if (stFrom && stTo && patch.alignment !== prevMeta.alignment) {
+        const prevMeta = targetLine
+          ? resolveOrientedSegmentMeta(targetLine.segmentMeta, fromId, toId)
+          : { alignment: 'underground' as const, designSpeedKmh: 80 };
+        const nextAlignment = patch.alignment ?? prevMeta.alignment;
+        const nextWaypoints =
+          'waypoints' in patch ? patch.waypoints : prevMeta.waypoints;
+
+        if (stFrom && stTo) {
           const oldCost = estimateSegmentConstructionCost(
             stFrom.position,
             stTo.position,
             prevMeta.alignment,
-            cityPresetRef.current
+            cityPresetRef.current,
+            prevMeta.waypoints
           );
           const newCost = estimateSegmentConstructionCost(
             stFrom.position,
             stTo.position,
-            patch.alignment,
-            cityPresetRef.current
+            nextAlignment,
+            cityPresetRef.current,
+            nextWaypoints
           );
           const delta = newCost.totalYi - oldCost.totalYi;
-          if (delta > 0.005) {
+          if (delta > 0.02) {
             const label = newCost.crossesWater
               ? `跨水系区间改建（${stFrom.name}—${stTo.name}）`
-              : `区间敷设改造（${stFrom.name}—${stTo.name}）`;
+              : patch.alignment !== undefined && patch.alignment !== prevMeta.alignment
+              ? `区间敷设改造（${stFrom.name}—${stTo.name}）`
+              : `区间弯道改线（${stFrom.name}—${stTo.name}）`;
             if (!trySpendConstruction(delta, label, 'upgrade')) {
               return;
             }
@@ -906,16 +1012,24 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       setLines((prev) =>
         prev.map((line) => {
           if (line.id !== lineId) return line;
-          const prevMeta = line.segmentMeta[key] ?? {
-            alignment: 'underground' as const,
-            designSpeedKmh: 80,
+          const prevMeta = resolveOrientedSegmentMeta(
+            line.segmentMeta,
+            fromId,
+            toId
+          );
+          const nextSegmentMeta = { ...line.segmentMeta };
+          delete nextSegmentMeta[revKey];
+          const merged: SegmentMeta = {
+            ...prevMeta,
+            ...patch,
           };
+          if (!merged.waypoints || merged.waypoints.length === 0) {
+            delete merged.waypoints;
+          }
+          nextSegmentMeta[key] = merged;
           return {
             ...line,
-            segmentMeta: {
-              ...line.segmentMeta,
-              [key]: { ...prevMeta, ...patch },
-            },
+            segmentMeta: nextSegmentMeta,
           };
         })
       );
@@ -1022,7 +1136,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
   const applySnapshot = useCallback((snapshot: MetroBlueprintSnapshot) => {
     setCityPreset(snapshot.cityPreset);
-    setBasemapId(snapshot.basemapId);
+    setBasemapId(normalizeBasemapId(snapshot.basemapId));
     setStations(snapshot.stations);
     setLines(snapshot.lines);
     setActiveLineId(snapshot.activeLineId ?? snapshot.lines[0]?.id ?? null);
