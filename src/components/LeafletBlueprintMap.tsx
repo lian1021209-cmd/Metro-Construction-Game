@@ -13,21 +13,32 @@ import {
 import { resolveOrientedSegmentMeta } from '../hooks/useMetroStore';
 import type {
   CityPresetId,
+  EditorToolMode,
   GeoPoint,
   LayerVisibility,
   MetroLine,
   MetroStation,
   SegmentMeta,
+  SegmentOperationStatus,
   SelectionTarget,
   SimSpeed,
   TileBasemapId,
 } from '../types/metro';
+import { estimateSegmentConstructionCost } from '../utils/economicsEngine';
 import {
   computeCurveSpanMidpoint,
   createOffsetBendPoint,
+  formatTrackLengthMeters,
   roundGeoPoint,
   sampleSegmentCurve,
 } from '../utils/geometry';
+import {
+  getLineSections,
+  getLineUniqueStationIds,
+  isSectionLoop,
+  isSegmentOperational,
+  isStationOperationalOnLine,
+} from '../utils/lineSections';
 import { loadTerrainFirstOsmStyle } from '../utils/osmVectorStyle';
 import {
   sampleTrainsOnNetwork,
@@ -54,15 +65,20 @@ function escapeHtml(text: string): string {
 function buildStationIcon(
   station: MetroStation,
   lineColors: string[],
+  isPlannedOnly: boolean,
   isSelected: boolean,
-  waiting?: StationWaitingMetrics
+  waiting: StationWaitingMetrics | undefined,
+  brushRole: 'anchor' | 'target' | null,
+  cursorCss: string
 ): L.DivIcon {
+  const isUnserved = lineColors.length === 0;
   const isInterchange = lineColors.length > 1;
-  const ringColor = lineColors[0] ?? '#64748b';
-  const dotSize = isInterchange ? 16 : 13;
+  const ringColor = lineColors[0] ?? '#94a3b8';
 
   let outerRing = isInterchange
-    ? 'box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px #334155, 0 2px 5px rgba(15,23,42,0.18);'
+    ? 'box-shadow: 0 0 0 1.5px rgba(255,255,255,0.95), 0 2px 5px rgba(15,23,42,0.22);'
+    : isUnserved
+    ? 'box-shadow: 0 0 0 1.5px rgba(255,255,255,0.9), 0 1px 3px rgba(15,23,42,0.14);'
     : 'box-shadow: 0 0 0 1.5px rgba(255,255,255,0.92), 0 1.5px 4px rgba(15,23,42,0.22);';
 
   if (waiting?.status === 'overloaded') {
@@ -78,42 +94,94 @@ function buildStationIcon(
       'box-shadow: 0 0 0 3px rgba(2,132,199,0.85), 0 2px 8px rgba(15,23,42,0.24);';
   }
 
+  if (brushRole === 'anchor') {
+    outerRing =
+      'box-shadow: 0 0 0 2.5px #ffffff, 0 0 0 5px #0284c7, 0 2px 8px rgba(2,132,199,0.35);';
+  } else if (brushRole === 'target') {
+    outerRing =
+      'box-shadow: 0 0 0 2.5px #ffffff, 0 0 0 5px #059669, 0 2px 8px rgba(5,150,105,0.35);';
+  }
+
   const safeName = escapeHtml(station.name);
   const crowdBadge =
     waiting?.status === 'overloaded'
       ? `<div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(255,241,242,0.95);border:1px solid rgba(251,113,133,0.75);font-size:9px;line-height:1.3;font-weight:600;color:#be123c;white-space:nowrap;pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.08);">候车拥挤</div>`
       : '';
 
+  const nodeMarkup = isInterchange
+    ? `<div style="
+        display:inline-flex;
+        align-items:center;
+        gap:3px;
+        padding:2px 4px;
+        border-radius:9999px;
+        background:#ffffff;
+        border:2px ${isPlannedOnly ? 'dashed' : 'solid'} #334155;
+        opacity:${isPlannedOnly ? 0.8 : 1};
+        ${outerRing}
+        cursor:${cursorCss};
+      ">${lineColors
+        .slice(0, 4)
+        .map(
+          (c) =>
+            `<span style="width:7.5px;height:7.5px;border-radius:9999px;background:${c};display:block;shrink:0;"></span>`
+        )
+        .join('')}</div>`
+    : `<div style="
+        width:${isUnserved ? 12 : 13}px;
+        height:${isUnserved ? 12 : 13}px;
+        border-radius:9999px;
+        background:${isUnserved ? '#f8fafc' : '#ffffff'};
+        border:${
+          isUnserved
+            ? '2.5px solid #94a3b8'
+            : isPlannedOnly
+            ? `2.5px dashed ${ringColor}`
+            : `3px solid ${ringColor}`
+        };
+        opacity:${isPlannedOnly ? 0.85 : 1};
+        ${outerRing}
+        cursor:${cursorCss};
+      "></div>`;
+
+  const labelBg = isSelected
+    ? 'rgba(224,242,254,0.92)'
+    : isUnserved || isPlannedOnly
+    ? 'rgba(248,250,252,0.88)'
+    : 'rgba(255,255,255,0.86)';
+  const labelBorder = isSelected
+    ? '1px solid rgba(14,165,233,0.45)'
+    : isUnserved || isPlannedOnly
+    ? '1px dashed rgba(148,163,184,0.85)'
+    : '1px solid rgba(203,213,225,0.7)';
+  const labelColor = isSelected
+    ? '#0369a1'
+    : isUnserved || isPlannedOnly
+    ? '#475569'
+    : '#0f172a';
+
   return L.divIcon({
     className: 'metro-station-div-icon',
-    iconSize: [140, 56],
-    iconAnchor: [70, 28],
+    iconSize: [148, 56],
+    iconAnchor: [74, 28],
     html: `
       <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
         <div style="
           margin-bottom:4px;
           padding:1px 5px;
           border-radius:4px;
-          background:${isSelected ? 'rgba(224,242,254,0.92)' : 'rgba(255,255,255,0.86)'};
-          border:1px solid ${isSelected ? 'rgba(14,165,233,0.45)' : 'rgba(203,213,225,0.7)'};
+          background:${labelBg};
+          border:${labelBorder};
           box-shadow:0 1px 2px rgba(15,23,42,0.08);
           font-size:11px;
           line-height:1.2;
           font-weight:600;
-          color:${isSelected ? '#0369a1' : '#0f172a'};
+          color:${labelColor};
           text-shadow:0 0 3px #ffffff, 0 0 6px #ffffff;
           white-space:nowrap;
           pointer-events:none;
         ">${safeName}</div>
-        <div style="
-          width:${dotSize}px;
-          height:${dotSize}px;
-          border-radius:9999px;
-          background:#ffffff;
-          border:3px solid ${ringColor};
-          ${outerRing}
-          cursor:grab;
-        "></div>
+        ${nodeMarkup}
         ${crowdBadge}
       </div>
     `,
@@ -168,12 +236,35 @@ interface LeafletBlueprintMapProps {
   stations: Record<string, MetroStation>;
   lines: MetroLine[];
   activeLineId: string | null;
+  toolMode: EditorToolMode;
+  brushBuildStatus?: SegmentOperationStatus;
   selection: SelectionTarget;
   onSelect: (target: SelectionTarget) => void;
   onAddOrInsertStation: (
     geoPos: GeoPoint,
-    insertOnSegment?: { lineId: string; segmentIndex: number }
+    insertOnSegment?: { lineId: string; sectionIndex?: number; segmentIndex: number }
   ) => void;
+  onPlaceStandaloneStation: (geoPos: GeoPoint) => string | null;
+  onConnectStations: (
+    lineId: string | null,
+    fromId: string,
+    toId: string,
+    defaultStatus?: SegmentOperationStatus
+  ) => {
+    ok: boolean;
+    connectedEndStationId?: string;
+    closedLoop?: boolean;
+    mergedSections?: boolean;
+    createdNewSection?: boolean;
+    lineId?: string;
+    message?: string;
+  };
+  onEraseSegment: (
+    lineId: string,
+    sectionIndex: number,
+    segmentIndex: number
+  ) => boolean | void;
+  onToolFeedback?: (msg: string) => void;
   onMoveStation: (stationId: string, pos: GeoPoint) => void;
   onDeleteStation: (stationId: string) => void;
   onUpdateSegmentMeta: (
@@ -202,9 +293,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   stations,
   lines,
   activeLineId,
+  toolMode,
+  brushBuildStatus = 'operational',
   selection,
   onSelect,
   onAddOrInsertStation,
+  onPlaceStandaloneStation,
+  onConnectStations,
+  onEraseSegment,
+  onToolFeedback,
   onMoveStation,
   onDeleteStation,
   onUpdateSegmentMeta,
@@ -222,6 +319,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   const districtsLayerRef = useRef<L.LayerGroup | null>(null);
   const graticuleLayerRef = useRef<L.LayerGroup | null>(null);
   const linesLayerRef = useRef<L.LayerGroup | null>(null);
+  const previewLayerRef = useRef<L.LayerGroup | null>(null);
   const handlesLayerRef = useRef<L.LayerGroup | null>(null);
   const trainsLayerRef = useRef<L.LayerGroup | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
@@ -235,6 +333,38 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     fromId: string;
     toId: string;
     waypoints: GeoPoint[];
+  } | null>(null);
+
+  const brushRef = useRef<{
+    anchorId: string | null;
+    snapTargetId: string | null;
+    isPointerDown: boolean;
+    downStationId: string | null;
+    downClientPt: { x: number; y: number } | null;
+    dragMoved: boolean;
+    visitedInStroke: Set<string>;
+    lastFeedbackPair: string | null;
+  }>({
+    anchorId: null,
+    snapTargetId: null,
+    isPointerDown: false,
+    downStationId: null,
+    downClientPt: null,
+    dragMoved: false,
+    visitedInStroke: new Set(),
+    lastFeedbackPair: null,
+  });
+
+  const [brushVisual, setBrushVisual] = useState<{
+    anchorId: string | null;
+    snapTargetId: string | null;
+  }>({ anchorId: null, snapTargetId: null });
+
+  const [brushTooltip, setBrushTooltip] = useState<{
+    x: number;
+    y: number;
+    text: string;
+    tone: 'normal' | 'loop' | 'warn';
   } | null>(null);
 
   const [cursorGeo, setCursorGeo] = useState<GeoPoint>(initialCenter);
@@ -262,14 +392,21 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
   // 用 ref 保存最新状态与回调，避免 Leaflet 原生事件监听读到过期闭包
   const latestRef = useRef({
+    cityPreset,
     stations,
     lines,
     activeLineId,
+    toolMode,
+    brushBuildStatus,
     selection,
     toDisplay,
     fromDisplay,
     onSelect,
     onAddOrInsertStation,
+    onPlaceStandaloneStation,
+    onConnectStations,
+    onEraseSegment,
+    onToolFeedback,
     onMoveStation,
     onDeleteStation,
     onUpdateSegmentMeta,
@@ -279,14 +416,21 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   });
 
   latestRef.current = {
+    cityPreset,
     stations,
     lines,
     activeLineId,
+    toolMode,
+    brushBuildStatus,
     selection,
     toDisplay,
     fromDisplay,
     onSelect,
     onAddOrInsertStation,
+    onPlaceStandaloneStation,
+    onConnectStations,
+    onEraseSegment,
+    onToolFeedback,
     onMoveStation,
     onDeleteStation,
     onUpdateSegmentMeta,
@@ -306,16 +450,22 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   }, []);
 
   const stationLineMembership = useMemo(() => {
-    const map: Record<string, string[]> = {};
+    const map: Record<string, { colors: string[]; anyOperational: boolean }> = {};
     for (const line of lines) {
-      const uniq = new Set(line.stationIds);
+      const uniq = getLineUniqueStationIds(line);
       for (const sid of uniq) {
-        if (!map[sid]) map[sid] = [];
-        map[sid].push(line.color);
+        if (!map[sid]) map[sid] = { colors: [], anyOperational: false };
+        map[sid].colors.push(line.color);
+        if (
+          !map[sid].anyOperational &&
+          isStationOperationalOnLine(line, sid, stations)
+        ) {
+          map[sid].anyOperational = true;
+        }
       }
     }
     return map;
-  }, [lines]);
+  }, [lines, stations]);
 
   const updateScaleAndGraticule = useCallback((map: L.Map) => {
     const size = map.getSize();
@@ -385,6 +535,178 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     }
   }, []);
 
+  const findStationNearContainerPoint = useCallback(
+    (
+      map: L.Map,
+      pt: L.Point,
+      radiusPx: number,
+      excludeStationId?: string | null
+    ): MetroStation | null => {
+      const { stations: curStations, toDisplay: convertDisplay } =
+        latestRef.current;
+      let best: { station: MetroStation; dist: number } | null = null;
+      for (const st of Object.values(curStations)) {
+        if (excludeStationId && st.id === excludeStationId) continue;
+        const stPt = map.latLngToContainerPoint(
+          L.latLng(convertDisplay(st.position))
+        );
+        const dist = pt.distanceTo(stPt);
+        if (dist <= radiusPx && (!best || dist < best.dist)) {
+          best = { station: st, dist };
+        }
+      }
+      return best?.station ?? null;
+    },
+    []
+  );
+
+  const renderBrushPreview = useCallback(
+    (anchorId: string | null, cursorLatLng: L.LatLng | null) => {
+      const previewGroup = previewLayerRef.current;
+      const map = mapRef.current;
+      if (!previewGroup || !map) return;
+      previewGroup.clearLayers();
+
+      if (
+        !anchorId ||
+        !cursorLatLng ||
+        latestRef.current.toolMode !== 'draw-line'
+      ) {
+        setBrushTooltip(null);
+        setBrushVisual((prev) =>
+          prev.anchorId === anchorId && prev.snapTargetId === null
+            ? prev
+            : { anchorId, snapTargetId: null }
+        );
+        return;
+      }
+
+      const {
+        stations: curStations,
+        lines: curLines,
+        activeLineId: curActiveLineId,
+        cityPreset: curCity,
+        brushBuildStatus: curBrushStatus,
+        toDisplay: convertDisplay,
+        fromDisplay: convertCanonical,
+      } = latestRef.current;
+
+      const anchorSt = curStations[anchorId];
+      if (!anchorSt) {
+        setBrushTooltip(null);
+        return;
+      }
+
+      const cursorPt = map.latLngToContainerPoint(cursorLatLng);
+      const snapSt = findStationNearContainerPoint(map, cursorPt, 24, anchorId);
+      const targetGeo = snapSt ? snapSt.position : convertCanonical(cursorLatLng);
+      const activeLine = curLines.find((l) => l.id === curActiveLineId);
+      const strokeColor = activeLine?.color ?? '#0284c7';
+      const isPlannedBrush = curBrushStatus === 'under-construction';
+
+      const pts: L.LatLngExpression[] = [
+        convertDisplay(anchorSt.position),
+        convertDisplay(targetGeo),
+      ];
+
+      L.polyline(pts, {
+        pane: 'metro-preview-pane',
+        color: '#ffffff',
+        weight: 8,
+        opacity: isPlannedBrush ? 0.72 : 0.9,
+        lineCap: 'round',
+        interactive: false,
+      }).addTo(previewGroup);
+
+      L.polyline(pts, {
+        pane: 'metro-preview-pane',
+        color: strokeColor,
+        weight: 4.5,
+        dashArray: !snapSt || isPlannedBrush ? '7 6' : undefined,
+        opacity: isPlannedBrush ? 0.65 : 0.92,
+        lineCap: 'round',
+        interactive: false,
+      }).addTo(previewGroup);
+
+      const segCost = estimateSegmentConstructionCost(
+        anchorSt.position,
+        targetGeo,
+        'underground',
+        curCity
+      );
+
+      let tone: 'normal' | 'loop' | 'warn' = 'normal';
+      let suffix = '';
+      if (snapSt && activeLine) {
+        const secs = getLineSections(activeLine);
+        const anchorSecIdx = secs.findIndex(
+          (sec) => !isSectionLoop(sec) && (sec[0] === anchorId || sec[sec.length - 1] === anchorId)
+        );
+        const snapSecIdx = secs.findIndex(
+          (sec) => !isSectionLoop(sec) && (sec[0] === snapSt.id || sec[sec.length - 1] === snapSt.id)
+        );
+        if (anchorSecIdx >= 0 && anchorSecIdx === snapSecIdx) {
+          const sec = secs[anchorSecIdx];
+          if (
+            sec.length >= 3 &&
+            ((anchorId === sec[sec.length - 1] && snapSt.id === sec[0]) ||
+              (anchorId === sec[0] && snapSt.id === sec[sec.length - 1]))
+          ) {
+            tone = 'loop';
+            suffix = ' · 闭合成环线';
+          }
+        } else if (anchorSecIdx >= 0 && snapSecIdx >= 0 && anchorSecIdx !== snapSecIdx) {
+          const secA = secs[anchorSecIdx];
+          const secB = secs[snapSecIdx];
+          if (!secA.some((id) => secB.includes(id))) {
+            tone = 'loop';
+            suffix = ' · 贯通合并区段';
+          }
+        }
+      }
+      if (tone === 'normal' && isPlannedBrush) {
+        suffix = ' · 在建预留';
+      } else if (tone === 'normal' && segCost.crossesWater) {
+        tone = 'warn';
+        suffix = ' · 跨水系';
+      }
+
+      const targetText = snapSt ? `→ ${snapSt.name}` : '拖拽或点击站点';
+      setBrushTooltip({
+        x: cursorPt.x + 14,
+        y: cursorPt.y - 14,
+        text: `${targetText} · ${formatTrackLengthMeters(segCost.meters)} · ¥${segCost.totalYi.toFixed(
+          2
+        )}亿${suffix}`,
+        tone,
+      });
+
+      const nextSnapId = snapSt?.id ?? null;
+      brushRef.current.snapTargetId = nextSnapId;
+      setBrushVisual((prev) =>
+        prev.anchorId === anchorId && prev.snapTargetId === nextSnapId
+          ? prev
+          : { anchorId, snapTargetId: nextSnapId }
+      );
+    },
+    [findStationNearContainerPoint]
+  );
+
+  const resetBrushState = useCallback(() => {
+    brushRef.current.anchorId = null;
+    brushRef.current.snapTargetId = null;
+    brushRef.current.isPointerDown = false;
+    brushRef.current.downStationId = null;
+    brushRef.current.downClientPt = null;
+    brushRef.current.dragMoved = false;
+    brushRef.current.visitedInStroke.clear();
+    brushRef.current.lastFeedbackPair = null;
+    previewLayerRef.current?.clearLayers();
+    setBrushTooltip(null);
+    setBrushVisual({ anchorId: null, snapTargetId: null });
+    mapRef.current?.dragging.enable();
+  }, []);
+
   const renderLinesLayer = useCallback(() => {
     const group = linesLayerRef.current;
     if (!group) return;
@@ -394,11 +716,16 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       lines: curLines,
       stations: curStations,
       activeLineId: curActiveLineId,
+      toolMode: curToolMode,
       selection: curSelection,
       toDisplay: convertDisplay,
       fromDisplay: convertCanonical,
       onSelect: selectFn,
+      onEraseSegment: eraseSegmentFn,
     } = latestRef.current;
+
+    const hitInteractive =
+      curToolMode === 'select' || curToolMode === 'erase';
 
     const getStationGeoPos = (st: MetroStation): GeoPoint => {
       if (draggingRef.current?.stationId === st.id) {
@@ -409,110 +736,151 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     for (const line of curLines) {
       const isActive = line.id === curActiveLineId;
-      for (let idx = 0; idx < line.stationIds.length - 1; idx += 1) {
-        const fromId = line.stationIds[idx];
-        const toId = line.stationIds[idx + 1];
-        const fromSt = curStations[fromId];
-        const toSt = curStations[toId];
-        if (!fromSt || !toSt) continue;
+      const sections = getLineSections(line);
+      sections.forEach((sec, sectionIndex) => {
+        for (let idx = 0; idx < sec.length - 1; idx += 1) {
+          const fromId = sec[idx];
+          const toId = sec[idx + 1];
+          const fromSt = curStations[fromId];
+          const toSt = curStations[toId];
+          if (!fromSt || !toSt) continue;
 
-        const segMeta = resolveOrientedSegmentMeta(line.segmentMeta, fromId, toId);
-        const dragWp = draggingWaypointRef.current;
-        const activeWaypoints =
-          dragWp &&
-          dragWp.lineId === line.id &&
-          dragWp.fromId === fromId &&
-          dragWp.toId === toId
-            ? dragWp.waypoints
-            : segMeta.waypoints;
+          const segMeta = resolveOrientedSegmentMeta(
+            line.segmentMeta,
+            fromId,
+            toId
+          );
+          const underConstruction = !isSegmentOperational(segMeta);
+          const dragWp = draggingWaypointRef.current;
+          const activeWaypoints =
+            dragWp &&
+            dragWp.lineId === line.id &&
+            dragWp.fromId === fromId &&
+            dragWp.toId === toId
+              ? dragWp.waypoints
+              : segMeta.waypoints;
 
-        const curveGeoPts = sampleSegmentCurve(
-          getStationGeoPos(fromSt),
-          getStationGeoPos(toSt),
-          activeWaypoints
-        );
-        const pts: L.LatLngExpression[] = curveGeoPts.map((pt) =>
-          convertDisplay(pt)
-        );
+          const curveGeoPts = sampleSegmentCurve(
+            getStationGeoPos(fromSt),
+            getStationGeoPos(toSt),
+            activeWaypoints
+          );
+          const pts: L.LatLngExpression[] = curveGeoPts.map((pt) =>
+            convertDisplay(pt)
+          );
 
-        const isSelected =
-          curSelection?.kind === 'segment' &&
-          curSelection.lineId === line.id &&
-          curSelection.segmentIndex === idx;
+          const isSelected =
+            curSelection?.kind === 'segment' &&
+            curSelection.lineId === line.id &&
+            curSelection.sectionIndex === sectionIndex &&
+            curSelection.segmentIndex === idx;
 
-        const baseWeight = isActive ? 5.5 : 4;
-        const dashArray =
-          segMeta?.alignment === 'elevated'
-            ? '10 6'
-            : segMeta?.alignment === 'at-grade'
-            ? '4 5'
-            : undefined;
+          const baseWeight = isActive ? 5.5 : 4;
+          const alignDash =
+            segMeta.alignment === 'elevated'
+              ? '10 6'
+              : segMeta.alignment === 'at-grade'
+              ? '4 5'
+              : undefined;
+          const dashArray = underConstruction ? '7 6' : alignDash;
+          const restOpacity = underConstruction
+            ? isSelected
+              ? 0.85
+              : 0.55
+            : isActive || isSelected
+            ? 1
+            : 0.88;
 
-        if (isSelected) {
+          if (isSelected) {
+            L.polyline(pts, {
+              pane: 'metro-lines-pane',
+              color: '#0284c7',
+              weight: baseWeight + 8,
+              opacity: 0.45,
+              lineCap: 'round',
+              lineJoin: 'round',
+              interactive: false,
+            }).addTo(group);
+          }
+
+          // 浅色底图白色套管描边，增强线路对比度
           L.polyline(pts, {
             pane: 'metro-lines-pane',
-            color: '#0284c7',
-            weight: baseWeight + 8,
-            opacity: 0.45,
+            color: '#ffffff',
+            weight: baseWeight + 3.2,
+            opacity: underConstruction ? 0.72 : 0.94,
             lineCap: 'round',
             lineJoin: 'round',
             interactive: false,
           }).addTo(group);
-        }
 
-        // 浅色底图白色套管描边，增强线路对比度
-        L.polyline(pts, {
-          pane: 'metro-lines-pane',
-          color: '#ffffff',
-          weight: baseWeight + 3.2,
-          opacity: 0.94,
-          lineCap: 'round',
-          lineJoin: 'round',
-          interactive: false,
-        }).addTo(group);
-
-        // 主线路色彩芯线
-        const coreLine = L.polyline(pts, {
-          pane: 'metro-lines-pane',
-          color: line.color,
-          weight: baseWeight,
-          opacity: isActive || isSelected ? 1 : 0.88,
-          dashArray,
-          lineCap: 'round',
-          lineJoin: 'round',
-          interactive: false,
-        }).addTo(group);
-
-        // 透明加宽命中线
-        const hitLine = L.polyline(pts, {
-          pane: 'metro-lines-pane',
-          color: '#ffffff',
-          weight: 18,
-          opacity: 0.001,
-          lineCap: 'round',
-          interactive: true,
-        }).addTo(group);
-
-        hitLine.on('mouseover', () => {
-          coreLine.setStyle({ weight: baseWeight + 2, opacity: 1 });
-        });
-        hitLine.on('mouseout', () => {
-          coreLine.setStyle({
+          // 主线路色彩芯线（在建/预留区段虚线半透明显示）
+          const coreLine = L.polyline(pts, {
+            pane: 'metro-lines-pane',
+            color: line.color,
             weight: baseWeight,
-            opacity: isActive || isSelected ? 1 : 0.88,
-          });
-        });
-        hitLine.on('click', (e: L.LeafletMouseEvent) => {
-          L.DomEvent.stopPropagation(e);
-          selectFn({
-            kind: 'segment',
-            lineId: line.id,
-            fromId,
-            toId,
-            segmentIndex: idx,
-          });
-        });
-      }
+            opacity: restOpacity,
+            dashArray,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false,
+          }).addTo(group);
+
+          // 透明加宽命中线（建造与画笔连线模式下不拦截地图点击）
+          const hitLine = L.polyline(pts, {
+            pane: 'metro-lines-pane',
+            color: '#ffffff',
+            weight: 18,
+            opacity: 0.001,
+            lineCap: 'round',
+            interactive: hitInteractive,
+          }).addTo(group);
+
+          if (hitInteractive) {
+            hitLine.on('mouseover', () => {
+              if (latestRef.current.toolMode === 'erase') {
+                coreLine.setStyle({
+                  color: '#e11d48',
+                  weight: baseWeight + 3,
+                  opacity: 1,
+                });
+              } else {
+                coreLine.setStyle({
+                  weight: baseWeight + 2,
+                  opacity: underConstruction ? 0.88 : 1,
+                });
+              }
+            });
+            hitLine.on('mouseout', () => {
+              coreLine.setStyle({
+                color: line.color,
+                weight: baseWeight,
+                opacity: restOpacity,
+              });
+            });
+            hitLine.on('click', (e: L.LeafletMouseEvent) => {
+              L.DomEvent.stopPropagation(e);
+              if (latestRef.current.toolMode === 'erase') {
+                eraseSegmentFn(line.id, sectionIndex, idx);
+              } else {
+                selectFn({
+                  kind: 'segment',
+                  lineId: line.id,
+                  fromId,
+                  toId,
+                  sectionIndex,
+                  segmentIndex: idx,
+                });
+              }
+            });
+            hitLine.on('contextmenu', (e: L.LeafletMouseEvent) => {
+              L.DomEvent.stopPropagation(e);
+              L.DomEvent.preventDefault(e.originalEvent);
+              eraseSegmentFn(line.id, sectionIndex, idx);
+            });
+          }
+        }
+      });
     }
   }, []);
 
@@ -579,6 +947,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     trainsPane.style.zIndex = '450';
     trainsPane.style.pointerEvents = 'none';
 
+    const previewPane = map.createPane('metro-preview-pane');
+    previewPane.style.zIndex = '460';
+    previewPane.style.pointerEvents = 'none';
+
     const handlesPane = map.createPane('metro-handles-pane');
     handlesPane.style.zIndex = '470';
 
@@ -586,6 +958,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     graticuleLayerRef.current = L.layerGroup().addTo(map);
     linesLayerRef.current = L.layerGroup().addTo(map);
     trainsLayerRef.current = L.layerGroup().addTo(map);
+    previewLayerRef.current = L.layerGroup().addTo(map);
     handlesLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
 
@@ -626,18 +999,235 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       setCursorGeo(latestRef.current.fromDisplay(e.latlng));
+      const {
+        toolMode: curMode,
+        activeLineId: curActiveLineId,
+        lines: curLines,
+        onConnectStations: connectFn,
+        onToolFeedback: feedbackFn,
+      } = latestRef.current;
+
+      if (curMode !== 'draw-line') return;
+
+      const brush = brushRef.current;
+      if (brush.isPointerDown && brush.downClientPt && brush.downStationId) {
+        const dx = e.originalEvent.clientX - brush.downClientPt.x;
+        const dy = e.originalEvent.clientY - brush.downClientPt.y;
+        if (!brush.dragMoved && dx * dx + dy * dy > 49) {
+          brush.dragMoved = true;
+          if (!brush.anchorId) {
+            brush.anchorId = brush.downStationId;
+          }
+        }
+      }
+
+      const activeAnchor = brush.anchorId;
+      if (!activeAnchor) {
+        renderBrushPreview(null, null);
+        return;
+      }
+
+      if (brush.isPointerDown && brush.dragMoved) {
+        const cursorPt = map.latLngToContainerPoint(e.latlng);
+        const snapSt = findStationNearContainerPoint(
+          map,
+          cursorPt,
+          24,
+          activeAnchor
+        );
+        if (snapSt) {
+          const activeLine = curLines.find((l) => l.id === curActiveLineId);
+          const secs = activeLine ? getLineSections(activeLine) : [];
+          const canCloseLoop = secs.some(
+            (ids) =>
+              ids.length >= 3 &&
+              !isSectionLoop(ids) &&
+              ((activeAnchor === ids[ids.length - 1] && snapSt.id === ids[0]) ||
+                (activeAnchor === ids[0] && snapSt.id === ids[ids.length - 1]))
+          );
+
+          if (!brush.visitedInStroke.has(snapSt.id) || canCloseLoop) {
+            const res = connectFn(
+              curActiveLineId,
+              activeAnchor,
+              snapSt.id,
+              latestRef.current.brushBuildStatus
+            );
+            if (res.ok) {
+              brush.visitedInStroke.add(snapSt.id);
+              brush.lastFeedbackPair = null;
+              if (res.closedLoop) {
+                feedbackFn?.('已闭合成环线，双向内外环列车开始运营');
+                resetBrushState();
+                return;
+              }
+              if (res.mergedSections) {
+                feedbackFn?.('已将两段独立区段贯通合并为连续线路！');
+              } else if (res.createdNewSection) {
+                feedbackFn?.('已为当前线路新建独立运营区段');
+              }
+              brush.anchorId = snapSt.id;
+            } else if (res.message) {
+              const pairKey = `${activeAnchor}->${snapSt.id}`;
+              if (brush.lastFeedbackPair !== pairKey) {
+                brush.lastFeedbackPair = pairKey;
+                feedbackFn?.(res.message);
+              }
+            }
+          }
+        }
+      }
+
+      renderBrushPreview(brush.anchorId, e.latlng);
     });
 
-    map.on('click', () => {
-      latestRef.current.onSelect(null);
+    const handleGlobalMouseUp = (ev: MouseEvent) => {
+      const brush = brushRef.current;
+      if (!brush.isPointerDown) return;
+
+      map.dragging.enable();
+      const {
+        toolMode: curMode,
+        activeLineId: curActiveLineId,
+        brushBuildStatus: curBrushStatus,
+        onConnectStations: connectFn,
+        onToolFeedback: feedbackFn,
+      } = latestRef.current;
+
+      const wasDragMoved = brush.dragMoved;
+      const downStationId = brush.downStationId;
+
+      brush.isPointerDown = false;
+      brush.downStationId = null;
+      brush.downClientPt = null;
+      brush.dragMoved = false;
+
+      if (curMode !== 'draw-line') {
+        resetBrushState();
+        return;
+      }
+
+      const emitConnectFeedback = (res: {
+        ok: boolean;
+        closedLoop?: boolean;
+        mergedSections?: boolean;
+        createdNewSection?: boolean;
+        message?: string;
+      }) => {
+        if (res.ok) {
+          if (res.closedLoop) {
+            feedbackFn?.('已闭合成环线，双向内外环列车开始运营');
+          } else if (res.mergedSections) {
+            feedbackFn?.('已将两段独立区段贯通合并为连续线路！');
+          } else if (res.createdNewSection) {
+            feedbackFn?.('已为当前线路新建独立运营区段');
+          }
+        } else if (res.message) {
+          feedbackFn?.(res.message);
+        }
+      };
+
+      if (wasDragMoved) {
+        // 拖拽连线松开即完成本次笔画
+        const rect = map.getContainer().getBoundingClientRect();
+        const pt = L.point(ev.clientX - rect.left, ev.clientY - rect.top);
+        if (brush.anchorId) {
+          const snapSt = findStationNearContainerPoint(
+            map,
+            pt,
+            24,
+            brush.anchorId
+          );
+          if (snapSt) {
+            const res = connectFn(
+              curActiveLineId,
+              brush.anchorId,
+              snapSt.id,
+              curBrushStatus
+            );
+            emitConnectFeedback(res);
+          }
+        }
+        resetBrushState();
+        return;
+      }
+
+      // 原地点击站点：支持依次点击站点串联成线
+      if (downStationId) {
+        if (!brush.anchorId) {
+          brush.anchorId = downStationId;
+          const st = latestRef.current.stations[downStationId];
+          const anchorLatLng = st
+            ? L.latLng(latestRef.current.toDisplay(st.position))
+            : null;
+          renderBrushPreview(downStationId, anchorLatLng);
+        } else if (brush.anchorId === downStationId) {
+          resetBrushState();
+        } else {
+          const res = connectFn(
+            curActiveLineId,
+            brush.anchorId,
+            downStationId,
+            curBrushStatus
+          );
+          emitConnectFeedback(res);
+          if (res.ok) {
+            if (res.closedLoop) {
+              resetBrushState();
+            } else {
+              brush.anchorId = downStationId;
+              const st = latestRef.current.stations[downStationId];
+              const anchorLatLng = st
+                ? L.latLng(latestRef.current.toDisplay(st.position))
+                : null;
+              renderBrushPreview(downStationId, anchorLatLng);
+            }
+          }
+        }
+      }
+    };
+
+    window.addEventListener('mouseup', handleGlobalMouseUp);
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const {
+        toolMode: curMode,
+        fromDisplay: convertCanonical,
+        onPlaceStandaloneStation: placeFn,
+        onSelect: selectFn,
+      } = latestRef.current;
+
+      if (curMode === 'build-station') {
+        const clickPt = map.latLngToContainerPoint(e.latlng);
+        const nearby = findStationNearContainerPoint(map, clickPt, 18);
+        if (nearby) {
+          selectFn({ kind: 'station', stationId: nearby.id });
+        } else {
+          placeFn(convertCanonical(e.latlng));
+        }
+        return;
+      }
+
+      if (curMode === 'draw-line') {
+        resetBrushState();
+        return;
+      }
+
+      selectFn(null);
     });
 
     map.on('contextmenu', (e: L.LeafletMouseEvent) => {
       L.DomEvent.preventDefault(e.originalEvent);
+      if (latestRef.current.toolMode === 'draw-line') {
+        resetBrushState();
+      }
     });
 
     map.on('dblclick', (e: L.LeafletMouseEvent) => {
       L.DomEvent.preventDefault(e.originalEvent);
+      const { toolMode: curMode } = latestRef.current;
+      if (curMode !== 'select') return;
+
       const clickPt = map.latLngToContainerPoint(e.latlng);
       const {
         stations: curStations,
@@ -646,6 +1236,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         fromDisplay: convertCanonical,
         onSelect: selectFn,
         onAddOrInsertStation: addOrInsertFn,
+        onPlaceStandaloneStation: placeFn,
       } = latestRef.current;
 
       // 若双击位置靠近现有站点（18px 内），直接选中该站点
@@ -661,51 +1252,57 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       // 若双击靠近既有线段（14px 内），在线段投影点插站
       let bestSegment: {
         lineId: string;
+        sectionIndex: number;
         segmentIndex: number;
         dist: number;
         projectedLatLng: L.LatLng;
       } | null = null;
 
       for (const line of curLines) {
-        for (let idx = 0; idx < line.stationIds.length - 1; idx += 1) {
-          const fromId = line.stationIds[idx];
-          const toId = line.stationIds[idx + 1];
-          const fromSt = curStations[fromId];
-          const toSt = curStations[toId];
-          if (!fromSt || !toSt) continue;
+        const sections = getLineSections(line);
+        for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
+          const sec = sections[sectionIndex];
+          for (let idx = 0; idx < sec.length - 1; idx += 1) {
+            const fromId = sec[idx];
+            const toId = sec[idx + 1];
+            const fromSt = curStations[fromId];
+            const toSt = curStations[toId];
+            if (!fromSt || !toSt) continue;
 
-          const segMeta = resolveOrientedSegmentMeta(
-            line.segmentMeta,
-            fromId,
-            toId
-          );
-          const curveGeoPts = sampleSegmentCurve(
-            fromSt.position,
-            toSt.position,
-            segMeta.waypoints
-          );
-
-          for (let k = 0; k < curveGeoPts.length - 1; k += 1) {
-            const pA = map.latLngToContainerPoint(
-              L.latLng(convertDisplay(curveGeoPts[k]))
+            const segMeta = resolveOrientedSegmentMeta(
+              line.segmentMeta,
+              fromId,
+              toId
             );
-            const pB = map.latLngToContainerPoint(
-              L.latLng(convertDisplay(curveGeoPts[k + 1]))
+            const curveGeoPts = sampleSegmentCurve(
+              fromSt.position,
+              toSt.position,
+              segMeta.waypoints
             );
-            const dist = L.LineUtil.pointToSegmentDistance(clickPt, pA, pB);
 
-            if (dist <= 14 && (!bestSegment || dist < bestSegment.dist)) {
-              const projectedPt = L.LineUtil.closestPointOnSegment(
-                clickPt,
-                pA,
-                pB
+            for (let k = 0; k < curveGeoPts.length - 1; k += 1) {
+              const pA = map.latLngToContainerPoint(
+                L.latLng(convertDisplay(curveGeoPts[k]))
               );
-              bestSegment = {
-                lineId: line.id,
-                segmentIndex: idx,
-                dist,
-                projectedLatLng: map.containerPointToLatLng(projectedPt),
-              };
+              const pB = map.latLngToContainerPoint(
+                L.latLng(convertDisplay(curveGeoPts[k + 1]))
+              );
+              const dist = L.LineUtil.pointToSegmentDistance(clickPt, pA, pB);
+
+              if (dist <= 14 && (!bestSegment || dist < bestSegment.dist)) {
+                const projectedPt = L.LineUtil.closestPointOnSegment(
+                  clickPt,
+                  pA,
+                  pB
+                );
+                bestSegment = {
+                  lineId: line.id,
+                  sectionIndex,
+                  segmentIndex: idx,
+                  dist,
+                  projectedLatLng: map.containerPointToLatLng(projectedPt),
+                };
+              }
             }
           }
         }
@@ -714,16 +1311,19 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       if (bestSegment) {
         addOrInsertFn(convertCanonical(bestSegment.projectedLatLng), {
           lineId: bestSegment.lineId,
+          sectionIndex: bestSegment.sectionIndex,
           segmentIndex: bestSegment.segmentIndex,
         });
       } else {
-        addOrInsertFn(convertCanonical(e.latlng));
+        // 选择模式下双击空白处也放置独立车站，不强行串联既有线路
+        placeFn(convertCanonical(e.latlng));
       }
     });
 
     const markersMap = markerByIdRef.current;
     const trainsMap = trainMarkerByIdRef.current;
     return () => {
+      window.removeEventListener('mouseup', handleGlobalMouseUp);
       resizeObserver.disconnect();
       onAttachMap(null);
       latestRef.current.onAttachVectorCanvas?.(null);
@@ -736,7 +1336,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       map.remove();
       mapRef.current = null;
     };
-  }, [computeCityBounds, onAttachMap, syncVectorCamera, updateScaleAndGraticule]);
+  }, [
+    computeCityBounds,
+    findStationNearContainerPoint,
+    onAttachMap,
+    renderBrushPreview,
+    resetBrushState,
+    syncVectorCamera,
+    updateScaleAndGraticule,
+  ]);
 
   // 同步当前城市的单城规划边界
   useEffect(() => {
@@ -945,10 +1553,32 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     }
   }, [cityPreset, layerVisibility.districts, toDisplay]);
 
+  // 切换工具模式或当前线路时清理未完成的画笔状态并刷新光标
+  useEffect(() => {
+    if (toolMode !== 'draw-line') {
+      resetBrushState();
+    } else {
+      // 切换绘制线路时重置悬空锚点避免误连到旧线
+      resetBrushState();
+    }
+    const map = mapRef.current;
+    if (!map) return;
+    const container = map.getContainer();
+    container.classList.remove(
+      'cursor-crosshair',
+      'cursor-cell'
+    );
+    if (toolMode === 'build-station' || toolMode === 'draw-line') {
+      container.classList.add('cursor-crosshair');
+    } else if (toolMode === 'erase') {
+      container.classList.add('cursor-cell');
+    }
+  }, [toolMode, activeLineId, resetBrushState]);
+
   // 同步轨道线路线段图层
   useEffect(() => {
     renderLinesLayer();
-  }, [lines, stations, activeLineId, selection, renderLinesLayer]);
+  }, [lines, stations, activeLineId, selection, toolMode, renderLinesLayer]);
 
   // 选中区间时渲染可拖拽弯曲控制点（● 拖动/右键删除）与新增弯点（+ 拖动或点击弯曲）
   useEffect(() => {
@@ -957,12 +1587,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     handlesGroup.clearLayers();
     draggingWaypointRef.current = null;
 
-    if (hideUiForScreenshot || selection?.kind !== 'segment') return;
+    if (hideUiForScreenshot || selection?.kind !== 'segment' || toolMode !== 'select') {
+      return;
+    }
 
     const line = lines.find((l) => l.id === selection.lineId);
     if (!line) return;
-    const fromId = line.stationIds[selection.segmentIndex];
-    const toId = line.stationIds[selection.segmentIndex + 1];
+    const sec = getLineSections(line)[selection.sectionIndex] ?? [];
+    const fromId = sec[selection.segmentIndex];
+    const toId = sec[selection.segmentIndex + 1];
     const fromSt = fromId ? stations[fromId] : undefined;
     const toSt = toId ? stations[toId] : undefined;
     if (!fromSt || !toSt) return;
@@ -1126,7 +1759,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         addHandle.addTo(handlesGroup);
       }
     }
-  }, [selection, lines, stations, hideUiForScreenshot, toDisplay, renderLinesLayer]);
+  }, [selection, lines, stations, hideUiForScreenshot, toolMode, toDisplay, renderLinesLayer]);
 
   // 同步向量小列车位置与朝向（支持 60fps 平滑行进与停站提示）
   const syncTrainsLayer = useCallback(() => {
@@ -1205,6 +1838,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     if (handlesPane) {
       handlesPane.style.display = hideUiForScreenshot ? 'none' : '';
     }
+    const previewPane = map.getPane('metro-preview-pane');
+    if (previewPane) {
+      previewPane.style.display = hideUiForScreenshot ? 'none' : '';
+    }
     const attrEl = map
       .getContainer()
       .querySelector<HTMLElement>('.leaflet-control-attribution');
@@ -1227,13 +1864,20 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [simSpeed, lines, stations, basemapId, syncTrainsLayer]);
 
-  // 同步车站节点 Marker（持久化实例以保证拖拽丝滑不中断）
+  // 同步车站节点 Marker（持久化实例以保证拖拽丝滑不中断，并响应当前工具模式）
   useEffect(() => {
     const markersGroup = markersLayerRef.current;
     if (!markersGroup) return;
 
     const existingMap = markerByIdRef.current;
     const activeIds = new Set(Object.keys(stations));
+    const canDragMarker = toolMode === 'select' || toolMode === 'build-station';
+    const cursorCss =
+      toolMode === 'draw-line'
+        ? 'crosshair'
+        : toolMode === 'erase'
+        ? 'cell'
+        : 'grab';
 
     // 移除已删除站点
     for (const [id, marker] of existingMap.entries()) {
@@ -1245,11 +1889,27 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     // 新增或更新站点
     for (const station of Object.values(stations)) {
-      const colors = stationLineMembership[station.id] ?? ['#64748b'];
+      const membership = stationLineMembership[station.id];
+      const colors = membership?.colors ?? [];
+      const isPlannedOnly = colors.length > 0 && !membership.anyOperational;
       const isSelected =
         selection?.kind === 'station' && selection.stationId === station.id;
       const waiting = stationWaiting[station.id];
-      const icon = buildStationIcon(station, colors, isSelected, waiting);
+      const brushRole =
+        brushVisual.anchorId === station.id
+          ? 'anchor'
+          : brushVisual.snapTargetId === station.id
+          ? 'target'
+          : null;
+      const icon = buildStationIcon(
+        station,
+        colors,
+        isPlannedOnly,
+        isSelected,
+        waiting,
+        brushRole,
+        cursorCss
+      );
       const displayLatLng = toDisplay(station.position);
 
       let marker = existingMap.get(station.id);
@@ -1257,12 +1917,38 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         marker = L.marker(displayLatLng, {
           icon,
           draggable: true,
-          zIndexOffset: isSelected ? 500 : 100,
+          zIndexOffset: isSelected || brushRole ? 500 : 100,
         });
 
         const stId = station.id;
+        marker.on('mousedown', (e: L.LeafletMouseEvent) => {
+          if (latestRef.current.toolMode !== 'draw-line') return;
+          if (e.originalEvent.button !== 0) return;
+          L.DomEvent.stopPropagation(e);
+          mapRef.current?.dragging.disable();
+          const brush = brushRef.current;
+          brush.isPointerDown = true;
+          brush.downStationId = stId;
+          brush.downClientPt = {
+            x: e.originalEvent.clientX,
+            y: e.originalEvent.clientY,
+          };
+          brush.dragMoved = false;
+          brush.visitedInStroke = new Set([stId]);
+          brush.lastFeedbackPair = null;
+        });
+
         marker.on('click', (e: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(e);
+          const curMode = latestRef.current.toolMode;
+          if (curMode === 'erase') {
+            latestRef.current.onDeleteStation(stId);
+            return;
+          }
+          if (curMode === 'draw-line') {
+            // 画笔连线由 mousedown/mouseup 统一处理，避免触发选中弹窗
+            return;
+          }
           latestRef.current.onSelect({ kind: 'station', stationId: stId });
         });
 
@@ -1300,10 +1986,16 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         existingMap.set(station.id, marker);
       } else {
         marker.setIcon(icon);
-        marker.setZIndexOffset(isSelected ? 500 : 100);
+        marker.setZIndexOffset(isSelected || brushRole ? 500 : 100);
         if (draggingRef.current?.stationId !== station.id) {
           marker.setLatLng(displayLatLng);
         }
+      }
+
+      if (canDragMarker) {
+        marker.dragging?.enable();
+      } else {
+        marker.dragging?.disable();
       }
     }
   }, [
@@ -1311,9 +2003,20 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     stationLineMembership,
     selection,
     stationWaiting,
+    toolMode,
+    brushVisual,
     toDisplay,
     renderLinesLayer,
   ]);
+
+  const hintText =
+    toolMode === 'build-station'
+      ? '左键点击地图任意处放置独立站 · 拖拽站点微调位置'
+      : toolMode === 'draw-line'
+      ? '按住站点拖曳或依次点击串连成线 · 连回首站闭合环线 · 右键取消'
+      : toolMode === 'erase'
+      ? '点击区间拆除连线（保留站点） · 点击站点删除车站'
+      : '点击站点或区间编辑属性 · 拖拽站点移位 · 右键区间可拆线';
 
   return (
     <div className="relative h-full w-full bg-white">
@@ -1328,9 +2031,28 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         aria-label="轨道交通免费开源地形画布"
       />
 
+      {/* 画笔连线实时造价与环线提示 */}
+      {!hideUiForScreenshot && brushTooltip && toolMode === 'draw-line' && (
+        <div
+          className={`pointer-events-none fixed z-[860] rounded border px-2 py-1 text-[11px] font-medium shadow-md backdrop-blur-md whitespace-nowrap ${
+            brushTooltip.tone === 'loop'
+              ? 'border-emerald-300 bg-emerald-50/95 text-emerald-800'
+              : brushTooltip.tone === 'warn'
+              ? 'border-amber-300 bg-amber-50/95 text-amber-800'
+              : 'border-slate-200 bg-white/95 text-slate-800'
+          }`}
+          style={{
+            left: `${brushTooltip.x}px`,
+            top: `${brushTooltip.y}px`,
+          }}
+        >
+          {brushTooltip.text}
+        </div>
+      )}
+
       {/* 左下角：真实地面比例尺、经纬度坐标与操作说明 */}
       {!hideUiForScreenshot && (
-        <div className="pointer-events-none fixed bottom-4 left-4 z-[800] flex flex-col gap-1.5 text-xs text-slate-600">
+        <div className="pointer-events-none fixed bottom-4 left-4 z-[800] flex max-w-[300px] flex-col gap-1.5 text-xs text-slate-600">
           {(tileIssueCount >= 3 || tileSlowFallback) &&
             basemapId !== 'offline-blueprint' && (
               <div className="pointer-events-auto inline-flex items-center gap-2 rounded-md border border-slate-200/90 bg-white/92 px-2.5 py-1 text-[11px] text-slate-700 shadow-sm backdrop-blur-md">
@@ -1345,8 +2067,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
               </div>
             )}
 
-          <div className="flex items-center gap-3 rounded-md border border-slate-200/90 bg-white/88 px-2.5 py-1 text-slate-700 shadow-sm backdrop-blur-md">
-            <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5 rounded-md border border-slate-200/90 bg-white/88 px-2.5 py-1 text-slate-700 shadow-sm backdrop-blur-md">
+            <div className="flex items-center gap-1.5">
               <span
                 className="inline-block h-1.5 border-b border-l border-r border-slate-700"
                 style={{ width: `${scaleInfo.barPx}px` }}
@@ -1359,7 +2081,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
               ·
             </span>
             <span className="font-mono-tabular text-slate-600">
-              {cursorGeo.lat.toFixed(4)}°N, {cursorGeo.lng.toFixed(4)}°E
+              {cursorGeo.lat.toFixed(4)}°, {cursorGeo.lng.toFixed(4)}°
             </span>
             <span aria-hidden="true" className="text-slate-300">
               ·
@@ -1367,8 +2089,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             <span className="font-mono-tabular text-slate-500">Z{zoomLevel}</span>
           </div>
 
-          <p className="rounded-md border border-slate-200/80 bg-white/84 px-2.5 py-0.5 text-[11px] text-slate-500 shadow-xs backdrop-blur-md">
-            左键双击增点 · 点击线段拖拽“+”或圆点可弯曲（右键删弯点） · 拖拽站点移位 · 滚轮缩放
+          <p className="rounded-md border border-slate-200/80 bg-white/84 px-2.5 py-0.5 text-[11px] text-slate-500 shadow-xs backdrop-blur-md truncate">
+            {hintText}
           </p>
         </div>
       )}

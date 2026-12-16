@@ -93,6 +93,9 @@ export function serializeBlueprintToJson(
     name: line.name,
     color: line.color,
     stationIds: [...line.stationIds],
+    ...(Array.isArray(line.sections) && line.sections.length > 0
+      ? { sections: line.sections.map((sec) => [...sec]) }
+      : {}),
     segmentMeta: { ...line.segmentMeta },
     ...(line.operationPlan ? { operationPlan: { ...line.operationPlan } } : {}),
   }));
@@ -273,6 +276,22 @@ export function parseAndValidateBlueprintJson(
         typeof sid === 'string' && Boolean(sanitizedStations[sid])
     );
 
+    let sections: string[][] | undefined;
+    if (Array.isArray(rec.sections)) {
+      const cleanedSections = rec.sections
+        .filter((sec): sec is unknown[] => Array.isArray(sec))
+        .map((sec) =>
+          sec.filter(
+            (sid): sid is string =>
+              typeof sid === 'string' && Boolean(sanitizedStations[sid])
+          )
+        )
+        .filter((sec) => sec.length >= 2);
+      if (cleanedSections.length > 0) {
+        sections = cleanedSections;
+      }
+    }
+
     const cleanMeta: Record<string, SegmentMeta> = {};
     if (rec.segmentMeta && typeof rec.segmentMeta === 'object') {
       for (const [mKey, mVal] of Object.entries(
@@ -310,9 +329,14 @@ export function parseAndValidateBlueprintJson(
             lat: Number(wp.lat.toFixed(6)),
             lng: Number(wp.lng.toFixed(6)),
           }));
+        const status =
+          mv.status === 'under-construction'
+            ? ('under-construction' as const)
+            : undefined;
         cleanMeta[mKey] = {
           alignment: align,
           designSpeedKmh: speed,
+          ...(status ? { status } : {}),
           ...(waypoints.length > 0 ? { waypoints } : {}),
         };
       }
@@ -342,7 +366,13 @@ export function parseAndValidateBlueprintJson(
       id: lineId,
       name: lineName,
       color,
-      stationIds,
+      stationIds:
+        sections && sections.length === 1
+          ? [...sections[0]]
+          : sections && sections.length > 1
+          ? Array.from(new Set(sections.flat()))
+          : stationIds,
+      ...(sections ? { sections } : {}),
       segmentMeta: cleanMeta,
       ...(operationPlan ? { operationPlan } : {}),
     });

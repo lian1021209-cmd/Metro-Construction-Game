@@ -16,9 +16,16 @@ import type {
   MetroSaveSlot,
   MetroStation,
   SegmentMeta,
+  SegmentOperationStatus,
   SelectionTarget,
   TileBasemapId,
 } from '../types/metro';
+import {
+  getLineSections,
+  isSectionLoop,
+  resolveLineSegmentMeta,
+  syncLineWithSections,
+} from '../utils/lineSections';
 import {
   loadSaveSlots,
   parseAndValidateBlueprintJson,
@@ -93,16 +100,7 @@ export function resolveOrientedSegmentMeta(
   fromId: string,
   toId: string
 ): SegmentMeta {
-  const forward = segmentMeta[segmentKey(fromId, toId)];
-  if (forward) return forward;
-  const reverse = segmentMeta[segmentKey(toId, fromId)];
-  if (reverse) {
-    return {
-      ...reverse,
-      waypoints: reverse.waypoints ? [...reverse.waypoints].reverse() : undefined,
-    };
-  }
-  return { alignment: 'underground', designSpeedKmh: 80 };
+  return resolveLineSegmentMeta(segmentMeta, fromId, toId);
 }
 
 function splitWaypointsAtStation(
@@ -209,6 +207,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const [selection, setSelection] = useState<SelectionTarget>(null);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(false);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(false);
+  const [networkEpoch, setNetworkEpoch] = useState<number>(0);
 
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
@@ -344,18 +343,6 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setLines((prev) => {
       const next = prev.filter((l) => l.id !== lineId);
       setActiveLineId((curr) => (curr === lineId ? next[0]?.id ?? null : curr));
-
-      const referenced = new Set<string>();
-      for (const line of next) {
-        for (const sid of line.stationIds) referenced.add(sid);
-      }
-      setStations((prevStations) => {
-        const cleaned: Record<string, MetroStation> = {};
-        for (const [id, st] of Object.entries(prevStations)) {
-          if (referenced.has(id)) cleaned[id] = st;
-        }
-        return cleaned;
-      });
       return next;
     });
 
@@ -479,7 +466,11 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const addOrInsertStation = useCallback(
     (
       rawGeoPos: GeoPoint,
-      insertOnSegment?: { lineId: string; segmentIndex: number }
+      insertOnSegment?: {
+        lineId: string;
+        sectionIndex?: number;
+        segmentIndex: number;
+      }
     ) => {
       const pos = snapToGrid ? snapGeoPoint(rawGeoPos) : roundGeoPoint(rawGeoPos);
 
@@ -499,6 +490,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           name: `${nextIdx}号线`,
           color: palette.color,
           stationIds: [],
+          sections: [],
           segmentMeta: {},
         };
         targetLineId = createdAutoLine.id;
@@ -506,6 +498,12 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
       const targetLine =
         createdAutoLine ?? lines.find((l) => l.id === targetLineId)!;
+      const targetSections = getLineSections(targetLine);
+      const targetSecIndex = insertOnSegment
+        ? insertOnSegment.sectionIndex ?? 0
+        : Math.max(0, targetSections.length - 1);
+      const targetSec = targetSections[targetSecIndex] ?? [];
+
       const stationCostYi = estimateStationConstructionCostYi(
         'underground',
         'island'
@@ -521,8 +519,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
       if (insertOnSegment) {
         const idx = insertOnSegment.segmentIndex;
-        const prevId = targetLine.stationIds[idx];
-        const nextId = targetLine.stationIds[idx + 1];
+        const prevId = targetSec[idx];
+        const nextId = targetSec[idx + 1];
         const prevSt = prevId ? stationsRef.current[prevId] : undefined;
         const nextSt = nextId ? stationsRef.current[nextId] : undefined;
         if (prevId && nextId && prevSt && nextSt) {
@@ -565,9 +563,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           crossesWater = firstHalf.crossesWater || secondHalf.crossesWater;
           segCountAdded = 1;
         }
-      } else if (targetLine.stationIds.length > 0) {
-        const prevLastId =
-          targetLine.stationIds[targetLine.stationIds.length - 1];
+      } else if (targetSec.length > 0) {
+        const prevLastId = targetSec[targetSec.length - 1];
         const prevSt = prevLastId ? stationsRef.current[prevLastId] : undefined;
         if (prevSt) {
           const segDetail = estimateSegmentConstructionCost(
@@ -599,7 +596,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
       const nextStationOrder = insertOnSegment
         ? insertOnSegment.segmentIndex + 2
-        : targetLine.stationIds.length + 1;
+        : targetSec.length + 1;
 
       const existingNames = Object.values(stations).map((s) => s.name);
       const cached = getCachedStationNameCandidates(pos, { existingNames });
@@ -638,51 +635,78 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         const list = createdAutoLine ? [...prev, createdAutoLine] : prev;
         return list.map((line) => {
           if (line.id !== targetLineId) return line;
-          const nextIds = [...line.stationIds];
+          const nextSections = getLineSections(line).map((s) => [...s]);
           const nextMeta = { ...line.segmentMeta };
 
           if (insertOnSegment) {
-            const idx = insertOnSegment.segmentIndex;
-            const prevId = nextIds[idx];
-            const nextId = nextIds[idx + 1];
-            nextIds.splice(idx + 1, 0, stationId);
-            if (prevId && nextId) {
-              const inherited = resolveOrientedSegmentMeta(
-                nextMeta,
-                prevId,
-                nextId
-              );
-              delete nextMeta[segmentKey(prevId, nextId)];
-              delete nextMeta[segmentKey(nextId, prevId)];
-              const firstWps = splitResult?.firstWaypoints ?? [];
-              const secondWps = splitResult?.secondWaypoints ?? [];
-              nextMeta[segmentKey(prevId, stationId)] = {
-                alignment: inherited.alignment,
-                designSpeedKmh: inherited.designSpeedKmh,
-                ...(firstWps.length > 0 ? { waypoints: firstWps } : {}),
-              };
-              nextMeta[segmentKey(stationId, nextId)] = {
-                alignment: inherited.alignment,
-                designSpeedKmh: inherited.designSpeedKmh,
-                ...(secondWps.length > 0 ? { waypoints: secondWps } : {}),
-              };
+            const sIdx = insertOnSegment.sectionIndex ?? 0;
+            const sec = nextSections[sIdx];
+            if (sec) {
+              const idx = insertOnSegment.segmentIndex;
+              const prevId = sec[idx];
+              const nextId = sec[idx + 1];
+              sec.splice(idx + 1, 0, stationId);
+              if (prevId && nextId) {
+                const inherited = resolveOrientedSegmentMeta(
+                  nextMeta,
+                  prevId,
+                  nextId
+                );
+                delete nextMeta[segmentKey(prevId, nextId)];
+                delete nextMeta[segmentKey(nextId, prevId)];
+                const firstWps = splitResult?.firstWaypoints ?? [];
+                const secondWps = splitResult?.secondWaypoints ?? [];
+                nextMeta[segmentKey(prevId, stationId)] = {
+                  alignment: inherited.alignment,
+                  designSpeedKmh: inherited.designSpeedKmh,
+                  ...(inherited.status === 'under-construction'
+                    ? { status: 'under-construction' }
+                    : {}),
+                  ...(firstWps.length > 0 ? { waypoints: firstWps } : {}),
+                };
+                nextMeta[segmentKey(stationId, nextId)] = {
+                  alignment: inherited.alignment,
+                  designSpeedKmh: inherited.designSpeedKmh,
+                  ...(inherited.status === 'under-construction'
+                    ? { status: 'under-construction' }
+                    : {}),
+                  ...(secondWps.length > 0 ? { waypoints: secondWps } : {}),
+                };
+              }
             }
-          } else {
-            const prevLast = nextIds[nextIds.length - 1];
-            nextIds.push(stationId);
-            if (prevLast) {
-              nextMeta[segmentKey(prevLast, stationId)] = {
+            return syncLineWithSections(line, nextSections, nextMeta);
+          }
+
+          if (nextSections.length === 0) {
+            const baseSingle =
+              line.stationIds.length === 1
+                ? [line.stationIds[0], stationId]
+                : [stationId];
+            if (baseSingle.length >= 2) {
+              nextMeta[segmentKey(baseSingle[0], baseSingle[1])] = {
                 alignment: 'underground',
                 designSpeedKmh: 80,
               };
+              return syncLineWithSections(line, [baseSingle], nextMeta);
             }
+            return {
+              ...line,
+              stationIds: baseSingle,
+              sections: [],
+              segmentMeta: nextMeta,
+            };
           }
 
-          return {
-            ...line,
-            stationIds: nextIds,
-            segmentMeta: nextMeta,
-          };
+          const lastSec = nextSections[nextSections.length - 1];
+          const prevLast = lastSec[lastSec.length - 1];
+          lastSec.push(stationId);
+          if (prevLast) {
+            nextMeta[segmentKey(prevLast, stationId)] = {
+              alignment: 'underground',
+              designSpeedKmh: 80,
+            };
+          }
+          return syncLineWithSections(line, nextSections, nextMeta);
         });
       });
 
@@ -713,6 +737,436 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     ]
   );
 
+  /**
+   * 独立建站：在地图任意位置放置尚未接入线路的规划车站
+   */
+  const placeStandaloneStation = useCallback(
+    (rawGeoPos: GeoPoint): string | null => {
+      const pos = snapToGrid ? snapGeoPoint(rawGeoPos) : roundGeoPoint(rawGeoPos);
+      const stationCostYi = estimateStationConstructionCostYi(
+        'underground',
+        'island'
+      );
+
+      if (!trySpendConstruction(stationCostYi, '新建独立车站', 'station')) {
+        return null;
+      }
+
+      const stationId = `st-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 5)}`;
+      const existingList = Object.values(stationsRef.current);
+      const existingNames = existingList.map((s) => s.name);
+      const cached = getCachedStationNameCandidates(pos, { existingNames });
+      const codeNum = String(existingList.length + 1).padStart(2, '0');
+
+      const baseStation: MetroStation = {
+        id: stationId,
+        name: cached?.candidates[0] ?? '定位命名中',
+        code: `ST-${codeNum}`,
+        position: pos,
+        alignment: 'underground',
+        platformType: 'island',
+        namingContext: {
+          districtName: cached?.districtName,
+          nearbyContext: cached?.nearbyContext,
+          candidates: cached?.candidates ?? [],
+          regenSeed: 0,
+          autoGenerated: true,
+          isLoading: !cached,
+          manuallyEdited: false,
+        },
+      };
+
+      if (extensionHooks?.generateStationName) {
+        baseStation.name = extensionHooks.generateStationName(
+          baseStation,
+          cached?.districtName
+        );
+      }
+
+      setStations((prev) => ({
+        ...prev,
+        [stationId]: baseStation,
+      }));
+      setSelection({ kind: 'station', stationId });
+
+      if (!cached) {
+        void fetchAndApplyStationNaming(stationId, pos, {
+          seed: 0,
+          applyPrimaryName: !extensionHooks?.generateStationName,
+        });
+      }
+
+      return stationId;
+    },
+    [extensionHooks, fetchAndApplyStationNaming, snapToGrid, trySpendConstruction]
+  );
+
+  /**
+   * 画笔连线：支持单线多段独立建段、端点延伸、同段闭合成环、两段贯通合并与跨线换乘
+   */
+  const connectStationsOnLine = useCallback(
+    (
+      requestedLineId: string | null,
+      fromStationId: string,
+      toStationId: string,
+      defaultStatus: SegmentOperationStatus = 'operational'
+    ): {
+      ok: boolean;
+      connectedEndStationId?: string;
+      closedLoop?: boolean;
+      mergedSections?: boolean;
+      createdNewSection?: boolean;
+      lineId?: string;
+      message?: string;
+    } => {
+      if (fromStationId === toStationId) {
+        return { ok: false };
+      }
+
+      const stFrom = stationsRef.current[fromStationId];
+      const stTo = stationsRef.current[toStationId];
+      if (!stFrom || !stTo) {
+        return { ok: false, message: '未找到目标车站' };
+      }
+
+      const currentLines = linesRef.current;
+      let targetLine =
+        (requestedLineId
+          ? currentLines.find((l) => l.id === requestedLineId)
+          : undefined) ??
+        (activeLineIdRef.current
+          ? currentLines.find((l) => l.id === activeLineIdRef.current)
+          : undefined);
+
+      let createdAutoLine: MetroLine | null = null;
+      if (!targetLine) {
+        const nextIdx = currentLines.length + 1;
+        const palette =
+          CHINA_METRO_PALETTE[(nextIdx - 1) % CHINA_METRO_PALETTE.length];
+        createdAutoLine = {
+          id: `line-${Date.now().toString(36)}`,
+          name: `${nextIdx}号线`,
+          color: palette.color,
+          stationIds: [],
+          sections: [],
+          segmentMeta: {},
+        };
+        targetLine = createdAutoLine;
+      }
+
+      const sections = getLineSections(targetLine);
+
+      // 检查两站是否已经直接相连
+      for (const sec of sections) {
+        for (let i = 0; i < sec.length - 1; i += 1) {
+          if (
+            (sec[i] === fromStationId && sec[i + 1] === toStationId) ||
+            (sec[i] === toStationId && sec[i + 1] === fromStationId)
+          ) {
+            return {
+              ok: false,
+              message: `「${stFrom.name}」与「${stTo.name}」在${targetLine.name}已直接相连`,
+            };
+          }
+        }
+      }
+
+      const locateInSections = (sid: string) => {
+        for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+          const sec = sections[sIdx];
+          if (!sec.includes(sid)) continue;
+          if (isSectionLoop(sec)) {
+            return {
+              sectionIndex: sIdx,
+              role: 'loop' as const,
+            };
+          }
+          if (sec[0] === sid) {
+            return { sectionIndex: sIdx, role: 'head' as const };
+          }
+          if (sec[sec.length - 1] === sid) {
+            return { sectionIndex: sIdx, role: 'tail' as const };
+          }
+          return { sectionIndex: sIdx, role: 'interior' as const };
+        }
+        return null;
+      };
+
+      const locFrom = locateInSections(fromStationId);
+      const locTo = locateInSections(toStationId);
+
+      if (locFrom?.role === 'loop' || locFrom?.role === 'interior') {
+        return {
+          ok: false,
+          message: `「${stFrom.name}」已在${targetLine.name}的${
+            locFrom.role === 'loop' ? '闭合环线' : '区段中段'
+          }，请从开放端点连线或新建独立区段`,
+        };
+      }
+      if (locTo?.role === 'loop' || locTo?.role === 'interior') {
+        return {
+          ok: false,
+          message: `「${stTo.name}」已在${targetLine.name}的${
+            locTo.role === 'loop' ? '闭合环线' : '区段中段'
+          }，请从开放端点连线或新建独立区段`,
+        };
+      }
+
+      let nextSections = sections.map((s) => [...s]);
+      let segFromId = fromStationId;
+      let segToId = toStationId;
+      let closedLoop = false;
+      let mergedSections = false;
+      let createdNewSection = false;
+      let connectedEndStationId = toStationId;
+
+      if (!locFrom && !locTo) {
+        // 情况1：两点均不在当前线路任意区段中 -> 为该线路创建新的独立区段
+        nextSections.push([fromStationId, toStationId]);
+        createdNewSection = sections.length > 0;
+        connectedEndStationId = toStationId;
+      } else if (locFrom && !locTo) {
+        // 情况2：起点为某区段端点，终点为未接入本线的站点 -> 延伸该区段
+        const sec = nextSections[locFrom.sectionIndex];
+        if (locFrom.role === 'tail') {
+          sec.push(toStationId);
+          segFromId = fromStationId;
+          segToId = toStationId;
+        } else {
+          sec.unshift(toStationId);
+          segFromId = toStationId;
+          segToId = fromStationId;
+        }
+        connectedEndStationId = toStationId;
+      } else if (!locFrom && locTo) {
+        // 情况3：起点未接入本线，终点为某区段端点 -> 反向延伸
+        const sec = nextSections[locTo.sectionIndex];
+        if (locTo.role === 'tail') {
+          sec.push(fromStationId);
+          segFromId = toStationId;
+          segToId = fromStationId;
+        } else {
+          sec.unshift(fromStationId);
+          segFromId = fromStationId;
+          segToId = toStationId;
+        }
+        connectedEndStationId = fromStationId;
+      } else if (locFrom && locTo) {
+        if (locFrom.sectionIndex === locTo.sectionIndex) {
+          // 情况4：同一区段首尾相接 -> 闭合成环线
+          const sec = nextSections[locFrom.sectionIndex];
+          if (sec.length < 3) {
+            return {
+              ok: false,
+              message: '同一区段至少连接 3 座车站后才可闭合成环线',
+            };
+          }
+          const headId = sec[0];
+          const tailId = sec[sec.length - 1];
+          sec.push(headId);
+          segFromId = tailId;
+          segToId = headId;
+          closedLoop = true;
+          connectedEndStationId = toStationId;
+        } else {
+          // 情况5：不同独立区段的端点相接 -> 贯通合并为同一条连续区段！
+          const idxA = locFrom.sectionIndex;
+          const idxB = locTo.sectionIndex;
+          const secA = nextSections[idxA];
+          const secB = nextSections[idxB];
+          const setB = new Set(secB);
+          if (secA.some((id) => setB.has(id))) {
+            return {
+              ok: false,
+              message: `两段区段存在共用换乘节点，暂不支持直接交叉合并`,
+            };
+          }
+
+          let merged: string[];
+          if (locFrom.role === 'tail' && locTo.role === 'head') {
+            merged = [...secA, ...secB];
+            segFromId = fromStationId;
+            segToId = toStationId;
+          } else if (locFrom.role === 'tail' && locTo.role === 'tail') {
+            merged = [...secA, ...[...secB].reverse()];
+            segFromId = fromStationId;
+            segToId = toStationId;
+          } else if (locFrom.role === 'head' && locTo.role === 'tail') {
+            merged = [...secB, ...secA];
+            segFromId = toStationId;
+            segToId = fromStationId;
+          } else {
+            // head <-> head
+            merged = [...[...secA].reverse(), ...secB];
+            segFromId = fromStationId;
+            segToId = toStationId;
+          }
+
+          const keepIdx = Math.min(idxA, idxB);
+          const dropIdx = Math.max(idxA, idxB);
+          nextSections[keepIdx] = merged;
+          nextSections = nextSections.filter((_, i) => i !== dropIdx);
+          mergedSections = true;
+          connectedEndStationId = toStationId;
+        }
+      }
+
+      const costStA = stationsRef.current[segFromId]!;
+      const costStB = stationsRef.current[segToId]!;
+      const segDetail = estimateSegmentConstructionCost(
+        costStA.position,
+        costStB.position,
+        'underground',
+        cityPresetRef.current
+      );
+      const label = segDetail.crossesWater
+        ? `${targetLine.name} 跨水系区间（${costStA.name}—${costStB.name}）`
+        : mergedSections
+        ? `${targetLine.name} 贯通合并（${costStA.name}—${costStB.name}）`
+        : `${targetLine.name} 新建区间（${costStA.name}—${costStB.name}）`;
+
+      if (!trySpendConstruction(segDetail.totalYi, label, 'segment')) {
+        return { ok: false };
+      }
+
+      const finalLineId = targetLine.id;
+      setLines((prev) => {
+        const list = createdAutoLine ? [...prev, createdAutoLine] : prev;
+        return list.map((line) => {
+          if (line.id !== finalLineId) return line;
+          const nextMeta = { ...line.segmentMeta };
+          nextMeta[segmentKey(segFromId, segToId)] = {
+            alignment: 'underground',
+            designSpeedKmh: 80,
+            ...(defaultStatus === 'under-construction'
+              ? { status: 'under-construction' }
+              : {}),
+          };
+          return syncLineWithSections(line, nextSections, nextMeta);
+        });
+      });
+
+      if (createdAutoLine) {
+        setActiveLineId(createdAutoLine.id);
+      }
+
+      return {
+        ok: true,
+        lineId: finalLineId,
+        closedLoop,
+        mergedSections,
+        createdNewSection,
+        connectedEndStationId,
+      };
+    },
+    [trySpendConstruction]
+  );
+
+  /**
+   * 单独拆除指定区段的某一段区间（保留所有车站；若从区段中间拆断，自动在该线路内部拆分为两段继续各自独立运营）
+   */
+  const eraseSegment = useCallback(
+    (lineId: string, sectionIndex: number, segmentIndex: number) => {
+      let splitFeedback = false;
+      setLines((prev) =>
+        prev.map((line) => {
+          if (line.id !== lineId) return line;
+          const sections = getLineSections(line).map((s) => [...s]);
+          const targetSec = sections[sectionIndex];
+          if (
+            !targetSec ||
+            segmentIndex < 0 ||
+            segmentIndex >= targetSec.length - 1
+          ) {
+            return line;
+          }
+
+          const fromId = targetSec[segmentIndex];
+          const toId = targetSec[segmentIndex + 1];
+          const nextMeta: Record<string, SegmentMeta> = { ...line.segmentMeta };
+          delete nextMeta[segmentKey(fromId, toId)];
+          delete nextMeta[segmentKey(toId, fromId)];
+
+          if (isSectionLoop(targetSec)) {
+            // 环线拆掉某段后展开为单条开放区段
+            const core = targetSec.slice(0, -1);
+            const n = core.length;
+            const rotated: string[] = [];
+            for (let step = 0; step < n; step += 1) {
+              rotated.push(core[(segmentIndex + 1 + step) % n]);
+            }
+            sections[sectionIndex] = rotated;
+            return syncLineWithSections(line, sections, nextMeta);
+          }
+
+          const leftIds = targetSec.slice(0, segmentIndex + 1);
+          const rightIds = targetSec.slice(segmentIndex + 1);
+          const replacements: string[][] = [];
+          if (leftIds.length >= 2) replacements.push(leftIds);
+          if (rightIds.length >= 2) replacements.push(rightIds);
+          if (replacements.length === 2) {
+            splitFeedback = true;
+          }
+
+          sections.splice(sectionIndex, 1, ...replacements);
+          return syncLineWithSections(line, sections, nextMeta);
+        })
+      );
+
+      setSelection((prevSel) => {
+        if (prevSel?.kind === 'segment' && prevSel.lineId === lineId) {
+          return null;
+        }
+        return prevSel;
+      });
+
+      return splitFeedback;
+    },
+    []
+  );
+
+  /**
+   * 一键切换整段区段的运营状态（正式运营 <-> 在建/预留）
+   */
+  const setSectionOperationStatus = useCallback(
+    (
+      lineId: string,
+      sectionIndex: number,
+      status: SegmentOperationStatus
+    ) => {
+      setLines((prev) =>
+        prev.map((line) => {
+          if (line.id !== lineId) return line;
+          const sections = getLineSections(line);
+          const targetSec = sections[sectionIndex];
+          if (!targetSec) return line;
+          const nextMeta = { ...line.segmentMeta };
+          for (let i = 0; i < targetSec.length - 1; i += 1) {
+            const fromId = targetSec[i];
+            const toId = targetSec[i + 1];
+            const existing = resolveOrientedSegmentMeta(nextMeta, fromId, toId);
+            delete nextMeta[segmentKey(toId, fromId)];
+            const updated: SegmentMeta = {
+              ...existing,
+              status,
+            };
+            if (updated.status === 'operational') {
+              delete updated.status;
+            }
+            nextMeta[segmentKey(fromId, toId)] = updated;
+          }
+          return {
+            ...line,
+            segmentMeta: nextMeta,
+          };
+        })
+      );
+    },
+    []
+  );
+
   const moveStation = useCallback(
     (stationId: string, rawPos: GeoPoint) => {
       const nextPos = snapToGrid ? snapGeoPoint(rawPos) : roundGeoPoint(rawPos);
@@ -722,58 +1176,60 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       let netDeltaCostYi = 0;
       let anyCrossWater = false;
       for (const line of linesRef.current) {
-        for (let i = 0; i < line.stationIds.length; i += 1) {
-          if (line.stationIds[i] !== stationId) continue;
-          const prevId = line.stationIds[i - 1];
-          const nextId = line.stationIds[i + 1];
-          if (prevId && stationsRef.current[prevId]) {
-            const meta = resolveOrientedSegmentMeta(
-              line.segmentMeta,
-              prevId,
-              stationId
-            );
-            const oldSeg = estimateSegmentConstructionCost(
-              stationsRef.current[prevId].position,
-              currentSnap.position,
-              meta.alignment,
-              cityPresetRef.current,
-              meta.waypoints
-            );
-            const newSeg = estimateSegmentConstructionCost(
-              stationsRef.current[prevId].position,
-              nextPos,
-              meta.alignment,
-              cityPresetRef.current,
-              meta.waypoints
-            );
-            netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
-            if (newSeg.crossesWater && !oldSeg.crossesWater) {
-              anyCrossWater = true;
+        for (const sec of getLineSections(line)) {
+          for (let i = 0; i < sec.length; i += 1) {
+            if (sec[i] !== stationId) continue;
+            const prevId = sec[i - 1];
+            const nextId = sec[i + 1];
+            if (prevId && stationsRef.current[prevId]) {
+              const meta = resolveOrientedSegmentMeta(
+                line.segmentMeta,
+                prevId,
+                stationId
+              );
+              const oldSeg = estimateSegmentConstructionCost(
+                stationsRef.current[prevId].position,
+                currentSnap.position,
+                meta.alignment,
+                cityPresetRef.current,
+                meta.waypoints
+              );
+              const newSeg = estimateSegmentConstructionCost(
+                stationsRef.current[prevId].position,
+                nextPos,
+                meta.alignment,
+                cityPresetRef.current,
+                meta.waypoints
+              );
+              netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
+              if (newSeg.crossesWater && !oldSeg.crossesWater) {
+                anyCrossWater = true;
+              }
             }
-          }
-          if (nextId && stationsRef.current[nextId]) {
-            const meta = resolveOrientedSegmentMeta(
-              line.segmentMeta,
-              stationId,
-              nextId
-            );
-            const oldSeg = estimateSegmentConstructionCost(
-              currentSnap.position,
-              stationsRef.current[nextId].position,
-              meta.alignment,
-              cityPresetRef.current,
-              meta.waypoints
-            );
-            const newSeg = estimateSegmentConstructionCost(
-              nextPos,
-              stationsRef.current[nextId].position,
-              meta.alignment,
-              cityPresetRef.current,
-              meta.waypoints
-            );
-            netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
-            if (newSeg.crossesWater && !oldSeg.crossesWater) {
-              anyCrossWater = true;
+            if (nextId && stationsRef.current[nextId]) {
+              const meta = resolveOrientedSegmentMeta(
+                line.segmentMeta,
+                stationId,
+                nextId
+              );
+              const oldSeg = estimateSegmentConstructionCost(
+                currentSnap.position,
+                stationsRef.current[nextId].position,
+                meta.alignment,
+                cityPresetRef.current,
+                meta.waypoints
+              );
+              const newSeg = estimateSegmentConstructionCost(
+                nextPos,
+                stationsRef.current[nextId].position,
+                meta.alignment,
+                cityPresetRef.current,
+                meta.waypoints
+              );
+              netDeltaCostYi += newSeg.totalYi - oldSeg.totalYi;
+              if (newSeg.crossesWater && !oldSeg.crossesWater) {
+                anyCrossWater = true;
+              }
             }
           }
         }
@@ -909,33 +1365,48 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const deleteStation = useCallback((stationId: string) => {
     setLines((prevLines) =>
       prevLines.map((line) => {
-        if (!line.stationIds.includes(stationId)) return line;
-        const nextIds: string[] = [];
+        const sections = getLineSections(line);
+        if (!sections.some((sec) => sec.includes(stationId))) {
+          return line;
+        }
         const nextMeta: Record<string, SegmentMeta> = { ...line.segmentMeta };
+        const nextSections: string[][] = [];
 
-        for (let i = 0; i < line.stationIds.length; i += 1) {
-          const curr = line.stationIds[i];
-          if (curr === stationId) {
-            const prevId = line.stationIds[i - 1];
-            const nextId = line.stationIds[i + 1];
-            if (prevId) delete nextMeta[segmentKey(prevId, curr)];
-            if (nextId) delete nextMeta[segmentKey(curr, nextId)];
-            if (prevId && nextId && prevId !== nextId) {
-              nextMeta[segmentKey(prevId, nextId)] = {
-                alignment: 'underground',
-                designSpeedKmh: 80,
-              };
+        for (const sec of sections) {
+          if (!sec.includes(stationId)) {
+            nextSections.push(sec);
+            continue;
+          }
+          const filtered: string[] = [];
+          for (let i = 0; i < sec.length; i += 1) {
+            const curr = sec[i];
+            if (curr === stationId) {
+              const prevId = sec[i - 1];
+              const nextId = sec[i + 1];
+              if (prevId) {
+                delete nextMeta[segmentKey(prevId, curr)];
+                delete nextMeta[segmentKey(curr, prevId)];
+              }
+              if (nextId) {
+                delete nextMeta[segmentKey(curr, nextId)];
+                delete nextMeta[segmentKey(nextId, curr)];
+              }
+              if (prevId && nextId && prevId !== nextId) {
+                nextMeta[segmentKey(prevId, nextId)] = {
+                  alignment: 'underground',
+                  designSpeedKmh: 80,
+                };
+              }
+            } else {
+              filtered.push(curr);
             }
-          } else {
-            nextIds.push(curr);
+          }
+          if (filtered.length >= 2) {
+            nextSections.push(filtered);
           }
         }
 
-        return {
-          ...line,
-          stationIds: nextIds,
-          segmentMeta: nextMeta,
-        };
+        return syncLineWithSections(line, nextSections, nextMeta);
       })
     );
 
@@ -1026,6 +1497,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           if (!merged.waypoints || merged.waypoints.length === 0) {
             delete merged.waypoints;
           }
+          if (merged.status === 'operational') {
+            delete merged.status;
+          }
           nextSegmentMeta[key] = merged;
           return {
             ...line,
@@ -1044,6 +1518,14 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     }));
   }, []);
 
+  const grantFundsYi = useCallback((amountYi: number) => {
+    if (!Number.isFinite(amountYi) || amountYi <= 0) return;
+    if (economyModeRef.current !== 'business') return;
+    const nextFunds = fundsYiRef.current + amountYi;
+    fundsYiRef.current = nextFunds;
+    setFundsYi(nextFunds);
+  }, []);
+
   const resetEconomyLedger = useCallback(() => {
     fundsYiRef.current = INITIAL_BUSINESS_FUNDS_YI;
     setFundsYi(INITIAL_BUSINESS_FUNDS_YI);
@@ -1060,6 +1542,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       setActiveLineId(preset.lines[0]?.id ?? null);
       setSelection(null);
       resetEconomyLedger();
+      setNetworkEpoch((n) => n + 1);
     },
     [resetEconomyLedger]
   );
@@ -1071,6 +1554,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setActiveLineId(preset.lines[0]?.id ?? null);
     setSelection(null);
     resetEconomyLedger();
+    setNetworkEpoch((n) => n + 1);
   }, [cityPreset, resetEconomyLedger]);
 
   const clearNetwork = useCallback(() => {
@@ -1079,6 +1563,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setActiveLineId(null);
     setSelection(null);
     resetEconomyLedger();
+    setNetworkEpoch((n) => n + 1);
   }, [resetEconomyLedger]);
 
   const odEvaluation = useMemo(
@@ -1157,6 +1642,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setEconomyMode(nextMode);
     setFundsYi(nextFunds);
     setConstructionLedger(nextLedger);
+    setNetworkEpoch((n) => n + 1);
   }, []);
 
   const createSaveSlot = useCallback(
@@ -1296,12 +1782,18 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     updateLine,
     deleteLine,
     addOrInsertStation,
+    placeStandaloneStation,
+    connectStationsOnLine,
+    eraseSegment,
+    setSectionOperationStatus,
     moveStation,
     updateStation,
     regenerateStationCandidates,
     ensureStationCandidates,
     deleteStation,
     updateSegmentMeta,
+    grantFundsYi,
+    networkEpoch,
     resetToStarter,
     clearNetwork,
   };

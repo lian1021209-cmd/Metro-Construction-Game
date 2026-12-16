@@ -22,6 +22,7 @@ import type {
   SimSpeed,
   TileBasemapId,
 } from '../types/metro';
+import { getLineSections, getLineUniqueStationIds } from '../utils/lineSections';
 import type { TimePeriodInfo } from '../utils/trainSimulation';
 
 interface TopToolbarProps {
@@ -45,6 +46,7 @@ interface TopToolbarProps {
   onClearNetwork: () => void;
   simSpeed: SimSpeed;
   onSelectSimSpeed: (speed: SimSpeed) => void;
+  simDay: number;
   timePeriod: TimePeriodInfo;
   economyMode: EconomyMode;
   onChangeEconomyMode: (mode: EconomyMode) => void;
@@ -54,6 +56,7 @@ interface TopToolbarProps {
   onOpenSaveShareModal: () => void;
   onExportScreenshot: () => void;
   isExportingScreenshot: boolean;
+  children?: React.ReactNode;
 }
 
 const SPEED_OPTIONS: ReadonlyArray<{ value: SimSpeed; label: string }> = [
@@ -89,6 +92,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onClearNetwork,
   simSpeed,
   onSelectSimSpeed,
+  simDay,
   timePeriod,
   economyMode,
   onChangeEconomyMode,
@@ -98,6 +102,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenSaveShareModal,
   onExportScreenshot,
   isExportingScreenshot,
+  children,
 }) => {
   const [layersOpen, setLayersOpen] = useState(false);
   const layersMenuRef = useRef<HTMLDivElement | null>(null);
@@ -119,7 +124,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const activeLine = lines.find((l) => l.id === activeLineId) ?? null;
 
   return (
-    <header className="pointer-events-none fixed top-3 left-3 right-3 z-[900] flex flex-wrap items-center justify-between gap-3">
+    <header className="pointer-events-none fixed top-3 left-3 right-3 z-[900] flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
       {/* 左侧：品牌、城市切换、当前编辑线路与新增线路 */}
       <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-slate-200/90 bg-white/88 px-3.5 py-2 shadow-sm backdrop-blur-md">
         <span className="text-sm font-semibold tracking-wide text-slate-900 whitespace-nowrap shrink-0">
@@ -168,11 +174,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             {lines.length === 0 ? (
               <option value="">暂无线路</option>
             ) : (
-              lines.map((line) => (
-                <option key={line.id} value={line.id}>
-                  {line.name}（{line.stationIds.length}站）
-                </option>
-              ))
+              lines.map((line) => {
+                const uniqCount = getLineUniqueStationIds(line).length;
+                const secCount = getLineSections(line).length;
+                return (
+                  <option key={line.id} value={line.id}>
+                    {line.name}（{uniqCount}站{secCount > 1 ? `·${secCount}段` : ''}）
+                  </option>
+                );
+              })
             )}
           </select>
 
@@ -201,6 +211,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         className="pointer-events-auto flex items-center gap-2.5 rounded-lg border border-slate-200/90 bg-white/88 px-3 py-1.5 shadow-sm backdrop-blur-md"
       >
         <div className="flex items-center gap-2 whitespace-nowrap">
+          <span className="font-mono-tabular text-[11px] font-medium text-slate-500">
+            第{simDay}日
+          </span>
           <span className="font-mono-tabular text-sm font-semibold tracking-tight text-slate-900">
             {timePeriod.hhmm}
           </span>
@@ -461,6 +474,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           清空
         </button>
       </div>
+      </div>
+
+      {children}
     </header>
   );
 };

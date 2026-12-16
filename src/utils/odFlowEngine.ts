@@ -5,6 +5,10 @@ import {
   polylineLengthMeters,
   sampleSegmentCurve,
 } from './geometry';
+import {
+  getLineOperationalRuns,
+  resolveLineSegmentMeta,
+} from './lineSections';
 
 export type LandUseCategory = 'residential' | 'business' | 'hub' | 'civic';
 
@@ -222,11 +226,11 @@ export function evaluateOdNetworkFlow(
     };
   }
 
-  // 构建状态图：节点为 `${stationId}::${lineId}`
+  // 构建状态图：节点为 `${stationId}::${lineId}`（仅纳入正式运营中的连续区段，跳过在建/预留区间）
   const adj = new Map<string, GraphEdge[]>();
   const linesAtStation = new Map<string, string[]>();
   const connectedStations = new Set<string>();
-  const activeLines = lines.filter((l) => l.stationIds.length >= 2);
+  let activeLineCount = 0;
   const segmentHeadways: Record<string, number> = {};
   const segmentFlowsAccum: Record<string, number> = {};
 
@@ -239,58 +243,56 @@ export function evaluateOdNetworkFlow(
     return list;
   };
 
-  for (const line of activeLines) {
+  for (const line of lines) {
+    const opRuns = getLineOperationalRuns(line, stations);
+    if (opRuns.length === 0) continue;
+    activeLineCount += 1;
+
     const headway = line.operationPlan?.headwayMinutes ?? 6;
-    for (let i = 0; i < line.stationIds.length; i += 1) {
-      const sid = line.stationIds[i];
-      if (!stations[sid]) continue;
-      connectedStations.add(sid);
-      const list = linesAtStation.get(sid) ?? [];
-      if (!list.includes(line.id)) list.push(line.id);
-      linesAtStation.set(sid, list);
-    }
+    for (const runIds of opRuns) {
+      for (const sid of runIds) {
+        if (!stations[sid]) continue;
+        connectedStations.add(sid);
+        const list = linesAtStation.get(sid) ?? [];
+        if (!list.includes(line.id)) list.push(line.id);
+        linesAtStation.set(sid, list);
+      }
 
-    for (let i = 0; i < line.stationIds.length - 1; i += 1) {
-      const fromId = line.stationIds[i];
-      const toId = line.stationIds[i + 1];
-      const stA = stations[fromId];
-      const stB = stations[toId];
-      if (!stA || !stB) continue;
+      for (let i = 0; i < runIds.length - 1; i += 1) {
+        const fromId = runIds[i];
+        const toId = runIds[i + 1];
+        const stA = stations[fromId];
+        const stB = stations[toId];
+        if (!stA || !stB) continue;
 
-      const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
-      const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
-      const meta = forwardMeta ?? reverseMeta;
-      const waypoints = forwardMeta?.waypoints
-        ? forwardMeta.waypoints
-        : reverseMeta?.waypoints
-        ? [...reverseMeta.waypoints].reverse()
-        : undefined;
-      const distMeters = polylineLengthMeters(
-        sampleSegmentCurve(stA.position, stB.position, waypoints)
-      );
-      const speedKmh = meta?.designSpeedKmh ?? 80;
-      const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
-      const rideMin =
-        distMeters / Math.max(200, effectiveSpeedMPerMin) +
-        DWELL_SECONDS_PER_STOP / 60;
+        const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+        const distMeters = polylineLengthMeters(
+          sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
+        );
+        const speedKmh = meta.designSpeedKmh ?? 80;
+        const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
+        const rideMin =
+          distMeters / Math.max(200, effectiveSpeedMPerMin) +
+          DWELL_SECONDS_PER_STOP / 60;
 
-      const uKey = undirectedSegmentKey(line.id, fromId, toId);
-      segmentHeadways[uKey] = headway;
-      segmentFlowsAccum[uKey] = 0;
+        const uKey = undirectedSegmentKey(line.id, fromId, toId);
+        segmentHeadways[uKey] = headway;
+        segmentFlowsAccum[uKey] = 0;
 
-      const nodeA = `${fromId}::${line.id}`;
-      const nodeB = `${toId}::${line.id}`;
+        const nodeA = `${fromId}::${line.id}`;
+        const nodeB = `${toId}::${line.id}`;
 
-      ensureAdj(nodeA).push({
-        toNode: nodeB,
-        costMin: rideMin,
-        segmentKey: uKey,
-      });
-      ensureAdj(nodeB).push({
-        toNode: nodeA,
-        costMin: rideMin,
-        segmentKey: uKey,
-      });
+        ensureAdj(nodeA).push({
+          toNode: nodeB,
+          costMin: rideMin,
+          segmentKey: uKey,
+        });
+        ensureAdj(nodeB).push({
+          toNode: nodeA,
+          costMin: rideMin,
+          segmentKey: uKey,
+        });
+      }
     }
   }
 
@@ -338,7 +340,7 @@ export function evaluateOdNetworkFlow(
     1 +
     Math.min(
       0.45,
-      transferStationCount * 0.14 + Math.max(0, activeLines.length - 1) * 0.08
+      transferStationCount * 0.14 + Math.max(0, activeLineCount - 1) * 0.08
     );
   const networkFactor = sizeFactor * transferBonus;
 

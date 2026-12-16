@@ -1,5 +1,5 @@
 import React from 'react';
-import { Camera, Clock, MapPin, Plus, X } from 'lucide-react';
+import { Camera, Clock, MapPin, PenTool, X } from 'lucide-react';
 
 interface OnboardingGuideProps {
   visible: boolean;
@@ -10,21 +10,21 @@ interface OnboardingGuideProps {
 const GUIDE_STEPS = [
   {
     step: '1',
-    icon: Plus,
-    title: '新增线路',
-    desc: '点击左上角「新增线路」切换或新建地铁线路。',
+    icon: MapPin,
+    title: '建造独立站点',
+    desc: '选择底部「建造站点 (2)」，在地图任意位置放置独立站。',
   },
   {
     step: '2',
-    icon: MapPin,
-    title: '双击建站',
-    desc: '地图双击新增车站，线段双击插站，拖拽调整站位。',
+    icon: PenTool,
+    title: '画笔串联成线',
+    desc: '切到「画笔连线 (3)」拖曳或依次点站，连回首站可闭合环线。',
   },
   {
     step: '3',
     icon: Clock,
-    title: '切换时间倍速',
-    desc: '通过顶部「1x / 2x / 4x」观察早晚高峰客流与列车运行。',
+    title: '调度运力与拆改',
+    desc: '调节发车间隔应对大客流，用「拆线橡皮擦 (4)」单拆区间。',
   },
   {
     step: '4',
@@ -44,7 +44,7 @@ export const OnboardingGuide: React.FC<OnboardingGuideProps> = ({
   return (
     <aside
       aria-label="新手快速上手引导"
-      className={`pointer-events-auto fixed bottom-4 z-[840] w-[296px] rounded-lg border border-slate-200/90 bg-white/90 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-md transition-all duration-150 ${
+      className={`pointer-events-auto fixed bottom-20 z-[840] w-[296px] rounded-lg border border-slate-200/90 bg-white/90 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-md transition-all duration-150 ${
         shiftLeft ? 'right-[364px]' : 'right-4'
       }`}
     >

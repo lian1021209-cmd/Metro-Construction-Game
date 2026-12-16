@@ -5,6 +5,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Scissors,
   Trash2,
   X,
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import type {
   MetroStation,
   PlatformLayoutType,
   SegmentMeta,
+  SegmentOperationStatus,
   SelectionTarget,
   TrackAlignmentType,
 } from '../types/metro';
@@ -31,6 +33,11 @@ import {
   roundGeoPoint,
 } from '../utils/geometry';
 import {
+  getLineSections,
+  isSegmentOperational,
+  isStationOperationalOnLine,
+} from '../utils/lineSections';
+import {
   LAND_USE_LABELS,
   type NetworkOdEvaluation,
   type SegmentOdFlow,
@@ -39,6 +46,7 @@ import {
 } from '../utils/odFlowEngine';
 import {
   computeLineOperationTiming,
+  computeLineSectionTimings,
   type StationWaitingMetrics,
 } from '../utils/trainSimulation';
 
@@ -68,9 +76,23 @@ interface FloatingInspectorProps {
     toId: string,
     patch: Partial<SegmentMeta>
   ) => void;
+  onSetSectionStatus: (
+    lineId: string,
+    sectionIndex: number,
+    status: SegmentOperationStatus
+  ) => void;
+  onEraseSegment: (
+    lineId: string,
+    sectionIndex: number,
+    segmentIndex: number
+  ) => void;
   onInsertStationAt: (
     geoPos: GeoPoint,
-    insertOnSegment: { lineId: string; segmentIndex: number }
+    insertOnSegment: {
+      lineId: string;
+      sectionIndex?: number;
+      segmentIndex: number;
+    }
   ) => void;
 }
 
@@ -105,6 +127,8 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onUpdateLine,
   onDeleteLine,
   onUpdateSegmentMeta,
+  onSetSectionStatus,
+  onEraseSegment,
   onInsertStationAt,
 }) => {
   if (!selection) return null;
@@ -185,10 +209,12 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
         {selection.kind === 'station' && selectedStation && (
           <StationInspectorBody
             station={selectedStation}
+            stations={stations}
             lines={lines}
             stationFlow={odEvaluation.stations[selectedStation.id]}
             waitingMetrics={stationWaiting[selectedStation.id]}
             onUpdateStation={onUpdateStation}
+            onUpdateLine={onUpdateLine}
             onRegenerateCandidates={onRegenerateCandidates}
             onEnsureCandidates={onEnsureCandidates}
             onDeleteStation={onDeleteStation}
@@ -205,6 +231,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
               stations={stations}
               fromStation={fromStation}
               toStation={toStation}
+              sectionIndex={selection.sectionIndex}
               segmentIndex={selection.segmentIndex}
               segmentFlow={
                 odEvaluation.segments[
@@ -218,6 +245,8 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
               onUpdateLine={onUpdateLine}
               onDeleteLine={onDeleteLine}
               onUpdateSegmentMeta={onUpdateSegmentMeta}
+              onSetSectionStatus={onSetSectionStatus}
+              onEraseSegment={onEraseSegment}
               onInsertStationAt={onInsertStationAt}
             />
           )}
@@ -240,10 +269,12 @@ const InfoRow: React.FC<InfoRowProps> = ({ label, value }) => (
 
 interface StationInspectorBodyProps {
   station: MetroStation;
+  stations: Record<string, MetroStation>;
   lines: MetroLine[];
   stationFlow?: StationOdFlow;
   waitingMetrics?: StationWaitingMetrics;
   onUpdateStation: (stationId: string, patch: Partial<MetroStation>) => void;
+  onUpdateLine: (lineId: string, patch: Partial<MetroLine>) => void;
   onRegenerateCandidates: (stationId: string) => void;
   onEnsureCandidates: (stationId: string) => void;
   onDeleteStation: (stationId: string) => void;
@@ -251,15 +282,19 @@ interface StationInspectorBodyProps {
 
 const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   station,
+  stations,
   lines,
   stationFlow,
   waitingMetrics,
   onUpdateStation,
+  onUpdateLine,
   onRegenerateCandidates,
   onEnsureCandidates,
   onDeleteStation,
 }) => {
-  const servingLines = lines.filter((l) => l.stationIds.includes(station.id));
+  const servingLines = lines.filter((l) =>
+    getLineSections(l).some((sec) => sec.includes(station.id))
+  );
   const candidateNames = station.namingContext?.candidates ?? [];
   const isNamingLoading = Boolean(station.namingContext?.isLoading);
   const resolvedDistrict = station.namingContext?.districtName;
@@ -444,28 +479,120 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
       </section>
 
       <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
-        <div className="text-xs font-semibold text-slate-900">所属线路</div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-900">所属线路与发车调度</span>
+          <span className="text-[11px] text-slate-500">可快捷加车疏散</span>
+        </div>
         {servingLines.length === 0 ? (
-          <p className="text-slate-500">暂无关联线路</p>
+          <p className="rounded-md border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600">
+            未通车独立站（切换底部「画笔连线」工具从本站拖曳或点击串联即可通车）
+          </p>
         ) : (
-          <div className="space-y-2">
-            {servingLines.map((line) => (
-              <div
-                key={line.id}
-                className="flex items-center justify-between gap-3 min-h-[22px]"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
-                    style={{ backgroundColor: line.color }}
-                  />
-                  <span className="text-slate-800 truncate">{line.name}</span>
+          <div className="space-y-3">
+            {servingLines.map((line) => {
+              const isOperationalHere = isStationOperationalOnLine(
+                line,
+                station.id,
+                stations
+              );
+              const sectionTimings = computeLineSectionTimings(line, stations);
+              const timing = computeLineOperationTiming(line, stations);
+              const totalFleet = sectionTimings.reduce(
+                (acc, t) => acc + t.fleetCount,
+                0
+              );
+              const cycleMinutes = timing?.cycleMinutes ?? 18;
+              const currentHeadway =
+                timing?.headwayMinutes ?? line.operationPlan?.headwayMinutes ?? 6;
+              const fleetCount = timing?.fleetCount ?? 2;
+
+              const setQuickHeadway = (targetMin: number) => {
+                const nextFleet = Math.max(
+                  1,
+                  Math.min(40, Math.round(cycleMinutes / targetMin))
+                );
+                onUpdateLine(line.id, {
+                  operationPlan: {
+                    headwayMinutes: targetMin,
+                    fleetCount: nextFleet,
+                    trainFormation: line.operationPlan?.trainFormation ?? '6B',
+                  },
+                });
+              };
+
+              const addOneTrain = () => {
+                const nextFleet = Math.min(40, fleetCount + 1);
+                const nextHeadway = Math.max(
+                  1.5,
+                  Number((cycleMinutes / nextFleet).toFixed(1))
+                );
+                onUpdateLine(line.id, {
+                  operationPlan: {
+                    headwayMinutes: nextHeadway,
+                    fleetCount: nextFleet,
+                    trainFormation: line.operationPlan?.trainFormation ?? '6B',
+                  },
+                });
+              };
+
+              return (
+                <div key={line.id} className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-3 min-h-[22px]">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: line.color }}
+                      />
+                      <span className="text-slate-800 truncate">{line.name}</span>
+                    </div>
+                    {isOperationalHere ? (
+                      <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0">
+                        {sectionTimings.length > 1
+                          ? `${sectionTimings.length}段独立 · ${currentHeadway}分/班 · 共${totalFleet}列`
+                          : `${currentHeadway}分/班 · ${fleetCount}列`}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-medium text-amber-700 shrink-0">
+                        在建/预留（暂未通车）
+                      </span>
+                    )}
+                  </div>
+
+                  {isOperationalHere && timing && (
+                    <div className="flex items-center gap-1">
+                      <div className="grid flex-1 grid-cols-4 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-0.5">
+                        {[2, 3, 5, 8].map((min) => {
+                          const active = Math.abs(currentHeadway - min) < 0.6;
+                          return (
+                            <button
+                              key={min}
+                              type="button"
+                              onClick={() => setQuickHeadway(min)}
+                              className={`font-mono-tabular h-6 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {min}分
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={fleetCount >= 40}
+                        onClick={addOneTrain}
+                        title="加开 1 列列车加密运力"
+                        className="h-7 rounded-md border border-sky-200 bg-sky-50 px-2 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                      >
+                        +1列
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <span className="font-mono-tabular text-slate-500 shrink-0">
-                  共 {line.stationIds.length} 站
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -593,6 +720,7 @@ interface SegmentInspectorBodyProps {
   stations: Record<string, MetroStation>;
   fromStation: MetroStation;
   toStation: MetroStation;
+  sectionIndex: number;
   segmentIndex: number;
   segmentFlow?: SegmentOdFlow;
   onUpdateLine: (lineId: string, patch: Partial<MetroLine>) => void;
@@ -603,9 +731,23 @@ interface SegmentInspectorBodyProps {
     toId: string,
     patch: Partial<SegmentMeta>
   ) => void;
+  onSetSectionStatus: (
+    lineId: string,
+    sectionIndex: number,
+    status: SegmentOperationStatus
+  ) => void;
+  onEraseSegment: (
+    lineId: string,
+    sectionIndex: number,
+    segmentIndex: number
+  ) => void;
   onInsertStationAt: (
     geoPos: GeoPoint,
-    insertOnSegment: { lineId: string; segmentIndex: number }
+    insertOnSegment: {
+      lineId: string;
+      sectionIndex?: number;
+      segmentIndex: number;
+    }
   ) => void;
 }
 
@@ -615,11 +757,14 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   stations,
   fromStation,
   toStation,
+  sectionIndex,
   segmentIndex,
   segmentFlow,
   onUpdateLine,
   onDeleteLine,
   onUpdateSegmentMeta,
+  onSetSectionStatus,
+  onEraseSegment,
   onInsertStationAt,
 }) => {
   const segMeta = resolveOrientedSegmentMeta(
@@ -628,6 +773,9 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
     toStation.id
   );
   const waypoints = segMeta.waypoints ?? [];
+  const sections = getLineSections(line);
+  const currentSection = sections[sectionIndex] ?? [];
+  const operational = isSegmentOperational(segMeta);
 
   const costDetail = estimateSegmentConstructionCost(
     fromStation.position,
@@ -645,7 +793,11 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
       waypoints,
       Math.floor(waypoints.length / 2)
     );
-    onInsertStationAt(roundGeoPoint(mid), { lineId: line.id, segmentIndex });
+    onInsertStationAt(roundGeoPoint(mid), {
+      lineId: line.id,
+      sectionIndex,
+      segmentIndex,
+    });
   };
 
   const handleQuickBend = (side: 'left' | 'right') => {
@@ -715,6 +867,17 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           }
         />
 
+        {sections.length > 1 && (
+          <InfoRow
+            label="所属独立区段"
+            value={
+              <span className="font-mono-tabular text-sky-700 font-medium">
+                第 {sectionIndex + 1} / {sections.length} 段（{currentSection.length}站）
+              </span>
+            }
+          />
+        )}
+
         <InfoRow
           label="区间起讫"
           value={`${fromStation.name} — ${toStation.name}`}
@@ -751,6 +914,78 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
       </section>
 
       <section className="border-t border-slate-200/80 pt-4 space-y-3.5">
+        <div>
+          <div className="mb-1.5 flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-500">运营状态</span>
+            <span
+              className={`text-[11px] font-medium ${
+                operational ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {operational ? '正式通车运营' : '在建 / 预留（虚线）'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                  status: 'operational',
+                })
+              }
+              className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                operational
+                  ? 'bg-white text-emerald-700 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              正式运营
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                  status: 'under-construction',
+                })
+              }
+              className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                !operational
+                  ? 'bg-amber-500 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              在建 / 预留
+            </button>
+          </div>
+          {currentSection.length >= 3 && (
+            <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onSetSectionStatus(line.id, sectionIndex, 'operational')
+                }
+                className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
+              >
+                整段正式开通
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSetSectionStatus(line.id, sectionIndex, 'under-construction')
+                }
+                className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 cursor-pointer"
+              >
+                整段设为在建
+              </button>
+            </div>
+          )}
+          {!operational && (
+            <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700">
+              虚线展示 · 暂不发车、不计入 OD 客流与每日维护费。
+            </p>
+          )}
+        </div>
+
         <div>
           <span className="mb-1.5 block text-xs font-medium text-slate-500">
             敷设方式
@@ -911,6 +1146,12 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           <span className="text-[11px] text-sky-600">实时 OD 分配</span>
         </div>
 
+        {!operational && (
+          <p className="rounded-md border border-dashed border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800">
+            当前区间为在建/预留状态，切换为「正式运营」后开始分配客流与发车。
+          </p>
+        )}
+
         <InfoRow
           label="区间断面客流"
           value={
@@ -937,12 +1178,23 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         />
 
         {(() => {
-          const timing = computeLineOperationTiming(line, stations);
-          const fleetCount = timing?.fleetCount ?? 2;
+          const sectionTimings = computeLineSectionTimings(line, stations);
+          const matchingTiming =
+            sectionTimings.find((t) =>
+              t.legs.some(
+                (leg) =>
+                  (leg.fromId === fromStation.id &&
+                    leg.toId === toStation.id) ||
+                  (leg.fromId === toStation.id && leg.toId === fromStation.id)
+              )
+            ) ?? computeLineOperationTiming(line, stations);
+          const fleetCount = matchingTiming?.fleetCount ?? 2;
           const currentHeadway =
-            timing?.headwayMinutes ?? line.operationPlan?.headwayMinutes ?? 6;
-          const cycleMinutes = timing?.cycleMinutes ?? 18;
-          const hourlyCapacity = timing?.hourlyCapacity ?? 14400;
+            matchingTiming?.headwayMinutes ??
+            line.operationPlan?.headwayMinutes ??
+            6;
+          const cycleMinutes = matchingTiming?.cycleMinutes ?? 18;
+          const hourlyCapacity = matchingTiming?.hourlyCapacity ?? 14400;
 
           const applyHeadway = (targetMin: number) => {
             const clamped = Math.max(2, Math.min(20, targetMin));
@@ -1045,7 +1297,15 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         })()}
       </section>
 
-      <div className="border-t border-slate-200/80 pt-4">
+      <div className="border-t border-slate-200/80 pt-4 space-y-2">
+        <button
+          type="button"
+          onClick={() => onEraseSegment(line.id, sectionIndex, segmentIndex)}
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 text-xs font-medium text-amber-800 transition-colors hover:bg-amber-100 cursor-pointer"
+        >
+          <Scissors className="h-3.5 w-3.5" />
+          拆除该区间连线（保留站点）
+        </button>
         <button
           type="button"
           onClick={() => onDeleteLine(line.id)}

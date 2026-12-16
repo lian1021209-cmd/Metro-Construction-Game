@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SimSpeed } from '../types/metro';
 import { getTimePeriodInfo } from '../utils/trainSimulation';
 
-const INITIAL_SIM_MINUTES = 7 * 60 + 20; // 07:20（早高峰前夕）
+const INITIAL_SIM_MINUTES = 7 * 60 + 20; // 第 1 日 07:20（早高峰前夕）
 
 export function useSimClock() {
   const [simSpeed, setSimSpeed] = useState<SimSpeed>(1);
+  const totalSimMinutesRef = useRef<number>(INITIAL_SIM_MINUTES);
   const simMinutesRef = useRef<number>(INITIAL_SIM_MINUTES);
-  const [displayMinute, setDisplayMinute] = useState<number>(INITIAL_SIM_MINUTES);
+  const [displayTotalMinute, setDisplayTotalMinute] =
+    useState<number>(INITIAL_SIM_MINUTES);
 
   useEffect(() => {
     if (simSpeed === 0) return;
@@ -20,11 +22,12 @@ export function useSimClock() {
       lastTs = now;
 
       // 1x = 每秒推进 1 模拟分钟；2x / 4x 按倍率推进
-      const next = (simMinutesRef.current + dtSec * simSpeed) % 1440;
-      simMinutesRef.current = next;
+      const nextTotal = totalSimMinutesRef.current + dtSec * simSpeed;
+      totalSimMinutesRef.current = nextTotal;
+      simMinutesRef.current = nextTotal % 1440;
 
-      const floored = Math.floor(next);
-      setDisplayMinute((prev) => (prev === floored ? prev : floored));
+      const floored = Math.floor(nextTotal);
+      setDisplayTotalMinute((prev) => (prev === floored ? prev : floored));
 
       rafId = requestAnimationFrame(tick);
     };
@@ -32,6 +35,15 @@ export function useSimClock() {
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [simSpeed]);
+
+  const resetClock = useCallback(() => {
+    totalSimMinutesRef.current = INITIAL_SIM_MINUTES;
+    simMinutesRef.current = INITIAL_SIM_MINUTES;
+    setDisplayTotalMinute(INITIAL_SIM_MINUTES);
+  }, []);
+
+  const displayMinute = displayTotalMinute % 1440;
+  const simDay = Math.floor(displayTotalMinute / 1440) + 1;
 
   const timePeriod = useMemo(
     () => getTimePeriodInfo(displayMinute),
@@ -42,7 +54,10 @@ export function useSimClock() {
     simSpeed,
     setSimSpeed,
     simMinutesRef,
+    displayTotalMinute,
     displayMinute,
+    simDay,
     timePeriod,
+    resetClock,
   };
 }

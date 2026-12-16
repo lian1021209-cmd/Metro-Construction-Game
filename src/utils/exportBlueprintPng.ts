@@ -4,7 +4,6 @@ import {
   CITY_PRESETS,
   RESERVED_DISTRICT_OVERLAYS,
 } from '../data/defaultBlueprint';
-import { segmentKey } from '../hooks/useMetroStore';
 import type {
   CityPresetId,
   GeoPoint,
@@ -13,6 +12,12 @@ import type {
   MetroStation,
 } from '../types/metro';
 import { sampleSegmentCurve } from './geometry';
+import {
+  getLineSections,
+  getLineUniqueStationIds,
+  isSegmentOperational,
+  resolveLineSegmentMeta,
+} from './lineSections';
 
 export interface ExportBlueprintPngResult {
   fileName: string;
@@ -141,119 +146,165 @@ export async function exportCleanBlueprintPng(params: {
     ctx.restore();
   }
 
-  // 5. 绘制地铁线路线段（含套管描边与高架/地面虚线样式）
+  // 5. 绘制地铁线路线段（含多区段、套管描边与高架/地面/在建虚线样式）
   const stationLineColors: Record<string, string[]> = {};
   for (const line of lines) {
-    const uniq = new Set(line.stationIds);
+    const uniq = getLineUniqueStationIds(line);
     for (const sid of uniq) {
       if (!stationLineColors[sid]) stationLineColors[sid] = [];
       stationLineColors[sid].push(line.color);
     }
 
-    for (let i = 0; i < line.stationIds.length - 1; i += 1) {
-      const fromId = line.stationIds[i];
-      const toId = line.stationIds[i + 1];
-      const stA = stations[fromId];
-      const stB = stations[toId];
-      if (!stA || !stB) continue;
+    for (const sec of getLineSections(line)) {
+      for (let i = 0; i < sec.length - 1; i += 1) {
+        const fromId = sec[i];
+        const toId = sec[i + 1];
+        const stA = stations[fromId];
+        const stB = stations[toId];
+        if (!stA || !stB) continue;
 
-      const forwardMeta = line.segmentMeta[segmentKey(fromId, toId)];
-      const reverseMeta = line.segmentMeta[segmentKey(toId, fromId)];
-      const segMeta = forwardMeta ?? reverseMeta;
-      const waypoints = forwardMeta?.waypoints
-        ? forwardMeta.waypoints
-        : reverseMeta?.waypoints
-        ? [...reverseMeta.waypoints].reverse()
-        : undefined;
-      const align = segMeta?.alignment ?? 'underground';
-      const curveCanvasPts = sampleSegmentCurve(
-        stA.position,
-        stB.position,
-        waypoints
-      ).map((pt) => toCanvasPoint(pt));
+        const segMeta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+        const underConstruction = !isSegmentOperational(segMeta);
+        const align = segMeta.alignment;
+        const curveCanvasPts = sampleSegmentCurve(
+          stA.position,
+          stB.position,
+          segMeta.waypoints
+        ).map((pt) => toCanvasPoint(pt));
 
-      const traceCurve = () => {
-        ctx.beginPath();
-        curveCanvasPts.forEach((p, idx) => {
-          if (idx === 0) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-        });
-      };
+        const traceCurve = () => {
+          ctx.beginPath();
+          curveCanvasPts.forEach((p, idx) => {
+            if (idx === 0) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+          });
+        };
 
-      // 浅色底图白色套管描边
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
-      ctx.lineWidth = 8.5;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      traceCurve();
-      ctx.stroke();
-      ctx.restore();
+        // 浅色底图白色套管描边
+        ctx.save();
+        ctx.strokeStyle = underConstruction
+          ? 'rgba(255, 255, 255, 0.72)'
+          : 'rgba(255, 255, 255, 0.94)';
+        ctx.lineWidth = 8.5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        traceCurve();
+        ctx.stroke();
+        ctx.restore();
 
-      // 线路主色彩芯线
-      ctx.save();
-      ctx.strokeStyle = line.color;
-      ctx.lineWidth = 5;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      if (align === 'elevated') ctx.setLineDash([10, 6]);
-      else if (align === 'at-grade') ctx.setLineDash([4, 5]);
-      traceCurve();
-      ctx.stroke();
-      ctx.restore();
+        // 线路主色彩芯线
+        ctx.save();
+        ctx.strokeStyle = line.color;
+        ctx.globalAlpha = underConstruction ? 0.55 : 1;
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (underConstruction) ctx.setLineDash([7, 6]);
+        else if (align === 'elevated') ctx.setLineDash([10, 6]);
+        else if (align === 'at-grade') ctx.setLineDash([4, 5]);
+        traceCurve();
+        ctx.stroke();
+        ctx.restore();
+      }
     }
   }
 
-  // 6. 绘制站点圆点与高对比站名标签
+  // 6. 绘制站点圆点 / 换乘胶囊与高对比站名标签
   for (const station of Object.values(stations)) {
-    const colors = stationLineColors[station.id] ?? ['#64748b'];
+    const colors = stationLineColors[station.id] ?? [];
+    const isUnserved = colors.length === 0;
     const isInterchange = colors.length > 1;
-    const ringColor = colors[0];
     const pt = toCanvasPoint(station.position);
 
     if (pt.x < -80 || pt.x > width + 80 || pt.y < -80 || pt.y > height + 80) {
       continue;
     }
 
-    const radius = isInterchange ? 7.5 : 6;
-
     ctx.save();
+    let labelOffsetTop = 11;
+
     if (isInterchange) {
+      const displayColors = colors.slice(0, 4);
+      const dotDiameter = 8;
+      const dotGap = 3;
+      const padX = 4.5;
+      const padY = 3.5;
+      const capW =
+        displayColors.length * dotDiameter +
+        (displayColors.length - 1) * dotGap +
+        padX * 2;
+      const capH = dotDiameter + padY * 2;
+      const capX = pt.x - capW / 2;
+      const capY = pt.y - capH / 2;
+      labelOffsetTop = capH / 2 + 5;
+
+      // 白色外晕
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, radius + 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#334155';
+      ctx.roundRect(capX - 1.5, capY - 1.5, capW + 3, capH + 3, (capH + 3) / 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
       ctx.fill();
 
+      // 换乘白底胶囊与深灰描边
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, radius + 2, 0, Math.PI * 2);
+      ctx.roundRect(capX, capY, capW, capH, capH / 2);
       ctx.fillStyle = '#ffffff';
       ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#334155';
+      ctx.stroke();
+
+      // 各接入线路色点
+      displayColors.forEach((c, idx) => {
+        const cx = capX + padX + dotDiameter / 2 + idx * (dotDiameter + dotGap);
+        ctx.beginPath();
+        ctx.arc(cx, pt.y, dotDiameter / 2, 0, Math.PI * 2);
+        ctx.fillStyle = c;
+        ctx.fill();
+      });
+    } else if (isUnserved) {
+      const radius = 5.5;
+      labelOffsetTop = 10;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius + 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fill();
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = '#94a3b8';
+      ctx.stroke();
     } else {
+      const radius = 6;
+      const ringColor = colors[0];
+      labelOffsetTop = 11;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, radius + 1.8, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
       ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = ringColor;
+      ctx.stroke();
     }
 
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = ringColor;
-    ctx.stroke();
-
-    // 站名白色微光描边 + 深色填充
+    // 站名白色微光描边 + 深色/灰调填充
     ctx.font =
       '600 12px "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    const labelY = pt.y - (isInterchange ? 13 : 11);
+    const labelY = pt.y - labelOffsetTop;
     ctx.lineJoin = 'round';
     ctx.lineWidth = 4.5;
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
     ctx.strokeText(station.name, pt.x, labelY);
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = isUnserved ? '#475569' : '#0f172a';
     ctx.fillText(station.name, pt.x, labelY);
     ctx.restore();
   }

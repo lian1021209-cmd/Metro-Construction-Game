@@ -52,11 +52,15 @@ export interface MetroStation {
   };
 }
 
+export type SegmentOperationStatus = 'operational' | 'under-construction';
+
 export interface SegmentMeta {
   /** 区间敷设方式 */
   alignment: TrackAlignmentType;
   /** 设计最高行车速度 (km/h) */
   designSpeedKmh: number;
+  /** 区间运营状态：正式运营 / 在建预留（默认 operational） */
+  status?: SegmentOperationStatus;
   /** 区间弯曲控制点（WGS-84 途经曲线控制点，空或未定义表示直线） */
   waypoints?: GeoPoint[];
   /** 预留扩展字段：后续接入区间断面客流 */
@@ -70,8 +74,10 @@ export interface MetroLine {
   id: string;
   name: string;
   color: string;
-  /** 按运行顺序排列的站点 ID 序列 */
+  /** 兼容站点序列（单段时与 sections[0] 一致，多段时为所属站点合集） */
   stationIds: string[];
+  /** 多段独立运营/在建区段（支持同一条线路拥有多段互不相连的独立区段） */
+  sections?: string[][];
   /** 每个区间的附加属性，键格式为 `${fromStationId}->${toStationId}` */
   segmentMeta: Record<string, SegmentMeta>;
   /** 运营参数：行车间隔、配车数与编组 */
@@ -106,9 +112,22 @@ export interface LayerVisibility {
   districts: boolean;
 }
 
+export type EditorToolMode =
+  | 'select'
+  | 'build-station'
+  | 'draw-line'
+  | 'erase';
+
 export type SelectionTarget =
   | { kind: 'station'; stationId: string }
-  | { kind: 'segment'; lineId: string; fromId: string; toId: string; segmentIndex: number }
+  | {
+      kind: 'segment';
+      lineId: string;
+      fromId: string;
+      toId: string;
+      sectionIndex: number;
+      segmentIndex: number;
+    }
   | null;
 
 export interface MapViewportState {
@@ -145,3 +164,77 @@ export interface MetroSaveSlot {
   stationCount: number;
   snapshot: MetroBlueprintSnapshot;
 }
+
+export type CityMissionKind =
+  | 'connect_zones'
+  | 'line_ridership'
+  | 'stable_profit_streak';
+
+export interface CityLandmarkZone {
+  id: string;
+  name: string;
+  center: GeoPoint;
+  radiusKm: number;
+}
+
+export interface CityMission {
+  id: string;
+  stage: number;
+  kind: CityMissionKind;
+  title: string;
+  subtitle: string;
+  rewardYi: number;
+  scoreBonus: number;
+  zoneA?: CityLandmarkZone;
+  zoneB?: CityLandmarkZone;
+  targetValue: number;
+}
+
+export interface CityMissionEvaluation {
+  mission: CityMission;
+  currentValue: number;
+  targetValue: number;
+  progressLabel: string;
+  completed: boolean;
+}
+
+export type RandomSurgeEventType =
+  | 'concert_dispersal'
+  | 'hsr_wave'
+  | 'extreme_weather';
+
+export interface ActiveSurgeEvent {
+  id: string;
+  type: RandomSurgeEventType;
+  title: string;
+  description: string;
+  stationId: string;
+  stationName: string;
+  startedTotalMinute: number;
+  durationMinutes: number;
+  extraBoardingPerMin: number;
+  overloadedMinutes: number;
+  severePenaltyApplied: boolean;
+  bonusYi: number;
+  scoreBonus: number;
+}
+
+export interface GameplayNotice {
+  id: string;
+  tone: 'success' | 'warning' | 'danger';
+  text: string;
+}
+
+export interface CityGameplayState {
+  cityPreset: CityPresetId;
+  stage: number;
+  missions: CityMission[];
+  stableProfitStreakDays: number;
+  lastEvaluatedDay: number;
+  operationScore: number;
+  completedCount: number;
+  totalBonusEarnedYi: number;
+  activeEvent: ActiveSurgeEvent | null;
+  nextEventTriggerTotalMinute: number;
+}
+

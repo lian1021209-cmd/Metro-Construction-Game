@@ -4,6 +4,10 @@ import {
   samplePolylinePointAndBearing,
   sampleSegmentCurve,
 } from './geometry';
+import {
+  getLineOperationalRuns,
+  resolveLineSegmentMeta,
+} from './lineSections';
 import type { NetworkOdEvaluation } from './odFlowEngine';
 
 export interface TimePeriodInfo {
@@ -26,6 +30,7 @@ export interface LineSegmentSchedule {
 
 export interface LineOperationTiming {
   lineId: string;
+  sectionRunIndex: number;
   oneWayMinutes: number;
   cycleMinutes: number;
   headwayMinutes: number;
@@ -136,14 +141,13 @@ export function getTimePeriodInfo(simMinutes: number): TimePeriodInfo {
   };
 }
 
-/**
- * 计算单条线路单程、全周转时间与上线配车数
- */
-export function computeLineOperationTiming(
+function computeRunOperationTiming(
   line: MetroLine,
-  stations: Record<string, MetroStation>
+  validIds: string[],
+  stations: Record<string, MetroStation>,
+  sectionRunIndex: number,
+  totalRuns: number
 ): LineOperationTiming | null {
-  const validIds = line.stationIds.filter((id) => Boolean(stations[id]));
   if (validIds.length < 2) return null;
 
   const forwardLegs: LineSegmentSchedule[] = [];
@@ -154,17 +158,15 @@ export function computeLineOperationTiming(
     const toId = validIds[i + 1];
     const stA = stations[fromId];
     const stB = stations[toId];
-    const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
-    const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
-    const meta = forwardMeta ?? reverseMeta;
-    const waypoints = forwardMeta?.waypoints
-      ? forwardMeta.waypoints
-      : reverseMeta?.waypoints
-      ? [...reverseMeta.waypoints].reverse()
-      : undefined;
-    const curvePoints = sampleSegmentCurve(stA.position, stB.position, waypoints);
+    if (!stA || !stB) continue;
+    const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+    const curvePoints = sampleSegmentCurve(
+      stA.position,
+      stB.position,
+      meta.waypoints
+    );
     const distMeters = polylineLengthMeters(curvePoints);
-    const speedKmh = meta?.designSpeedKmh ?? 80;
+    const speedKmh = meta.designSpeedKmh ?? 80;
     const effectiveMPerMin = (speedKmh * 0.56 * 1000) / 60;
     const rideMinutes = Math.max(
       0.45,
@@ -191,17 +193,15 @@ export function computeLineOperationTiming(
     const toId = validIds[i - 1];
     const stA = stations[fromId];
     const stB = stations[toId];
-    const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
-    const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
-    const meta = forwardMeta ?? reverseMeta;
-    const waypoints = forwardMeta?.waypoints
-      ? forwardMeta.waypoints
-      : reverseMeta?.waypoints
-      ? [...reverseMeta.waypoints].reverse()
-      : undefined;
-    const curvePoints = sampleSegmentCurve(stA.position, stB.position, waypoints);
+    if (!stA || !stB) continue;
+    const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+    const curvePoints = sampleSegmentCurve(
+      stA.position,
+      stB.position,
+      meta.waypoints
+    );
     const distMeters = polylineLengthMeters(curvePoints);
-    const speedKmh = meta?.designSpeedKmh ?? 80;
+    const speedKmh = meta.designSpeedKmh ?? 80;
     const effectiveMPerMin = (speedKmh * 0.56 * 1000) / 60;
     const rideMinutes = Math.max(
       0.45,
@@ -222,6 +222,8 @@ export function computeLineOperationTiming(
   }
 
   const legs = [...forwardLegs, ...reverseLegs];
+  if (legs.length === 0) return null;
+
   const cycleMinutes = legs.reduce(
     (sum, leg) => sum + leg.rideMinutes + leg.dwellAtEndMinutes,
     0
@@ -231,9 +233,9 @@ export function computeLineOperationTiming(
   const requestedFleet = line.operationPlan?.fleetCount;
 
   const fleetCount =
-    requestedFleet && requestedFleet >= 1
+    totalRuns === 1 && requestedFleet && requestedFleet >= 1
       ? Math.max(1, Math.min(40, Math.round(requestedFleet)))
-      : Math.max(2, Math.min(40, Math.round(cycleMinutes / Math.max(2, rawHeadway))));
+      : Math.max(2, Math.min(40, Math.round(cycleMinutes / Math.max(1.5, rawHeadway))));
 
   const effectiveHeadway = Math.max(
     1.5,
@@ -243,9 +245,11 @@ export function computeLineOperationTiming(
 
   return {
     lineId: line.id,
+    sectionRunIndex,
     oneWayMinutes,
     cycleMinutes,
-    headwayMinutes: requestedFleet ? effectiveHeadway : rawHeadway,
+    headwayMinutes:
+      totalRuns === 1 && requestedFleet ? effectiveHeadway : rawHeadway,
     fleetCount,
     hourlyCapacity,
     legs,
@@ -253,7 +257,53 @@ export function computeLineOperationTiming(
 }
 
 /**
- * 采样指定模拟时刻下全网各条线路上的向量小列车实时位置与朝向
+ * 返回线路下所有「正式运营中」独立子区段的发车排班方案
+ */
+export function computeLineSectionTimings(
+  line: MetroLine,
+  stations: Record<string, MetroStation>
+): LineOperationTiming[] {
+  const opRuns = getLineOperationalRuns(line, stations);
+  if (opRuns.length === 0) return [];
+  const timings: LineOperationTiming[] = [];
+  opRuns.forEach((runIds, idx) => {
+    const t = computeRunOperationTiming(line, runIds, stations, idx, opRuns.length);
+    if (t) timings.push(t);
+  });
+  return timings;
+}
+
+/**
+ * 汇总单条线路（含多段独立运营区段）的综合运营参数（供悬浮属性栏调度使用）
+ */
+export function computeLineOperationTiming(
+  line: MetroLine,
+  stations: Record<string, MetroStation>
+): LineOperationTiming | null {
+  const timings = computeLineSectionTimings(line, stations);
+  if (timings.length === 0) return null;
+  if (timings.length === 1) return timings[0];
+
+  const oneWayMinutes = timings.reduce((s, t) => s + t.oneWayMinutes, 0);
+  const cycleMinutes = timings.reduce((s, t) => s + t.cycleMinutes, 0);
+  const fleetCount = timings.reduce((s, t) => s + t.fleetCount, 0);
+  const headwayMinutes = timings[0].headwayMinutes;
+  const hourlyCapacity = Math.round((60 / Math.max(1.5, headwayMinutes)) * TRAIN_CAPACITY_PAX);
+
+  return {
+    lineId: line.id,
+    sectionRunIndex: 0,
+    oneWayMinutes,
+    cycleMinutes,
+    headwayMinutes,
+    fleetCount,
+    hourlyCapacity,
+    legs: timings.flatMap((t) => t.legs),
+  };
+}
+
+/**
+ * 采样指定模拟时刻下全网各条线路独立运营区段上的向量小列车实时位置与朝向
  */
 export function sampleTrainsOnNetwork(
   lines: MetroLine[],
@@ -263,43 +313,45 @@ export function sampleTrainsOnNetwork(
   const samples: SimulatedTrainSample[] = [];
 
   for (const line of lines) {
-    const timing = computeLineOperationTiming(line, stations);
-    if (!timing || timing.cycleMinutes <= 0) continue;
+    const timings = computeLineSectionTimings(line, stations);
+    for (const timing of timings) {
+      if (timing.cycleMinutes <= 0) continue;
 
-    for (let k = 0; k < timing.fleetCount; k += 1) {
-      const offset = (k / timing.fleetCount) * timing.cycleMinutes;
-      let phase =
-        (((simMinutes + offset) % timing.cycleMinutes) + timing.cycleMinutes) %
-        timing.cycleMinutes;
+      for (let k = 0; k < timing.fleetCount; k += 1) {
+        const offset = (k / timing.fleetCount) * timing.cycleMinutes;
+        let phase =
+          (((simMinutes + offset) % timing.cycleMinutes) + timing.cycleMinutes) %
+          timing.cycleMinutes;
 
-      for (const leg of timing.legs) {
-        const legTotal = leg.rideMinutes + leg.dwellAtEndMinutes;
-        if (phase <= legTotal) {
-          if (phase <= leg.rideMinutes) {
-            const t = phase / Math.max(0.01, leg.rideMinutes);
-            const sampled = samplePolylinePointAndBearing(leg.curvePoints, t);
-            samples.push({
-              trainId: `${line.id}-t${k}`,
-              lineId: line.id,
-              color: line.color,
-              position: sampled.position,
-              bearingDeg: sampled.bearingDeg,
-              isDwelling: false,
-            });
-          } else {
-            const endSample = samplePolylinePointAndBearing(leg.curvePoints, 1);
-            samples.push({
-              trainId: `${line.id}-t${k}`,
-              lineId: line.id,
-              color: line.color,
-              position: leg.toPos,
-              bearingDeg: endSample.bearingDeg,
-              isDwelling: true,
-            });
+        for (const leg of timing.legs) {
+          const legTotal = leg.rideMinutes + leg.dwellAtEndMinutes;
+          if (phase <= legTotal) {
+            if (phase <= leg.rideMinutes) {
+              const t = phase / Math.max(0.01, leg.rideMinutes);
+              const sampled = samplePolylinePointAndBearing(leg.curvePoints, t);
+              samples.push({
+                trainId: `${line.id}-r${timing.sectionRunIndex}-t${k}`,
+                lineId: line.id,
+                color: line.color,
+                position: sampled.position,
+                bearingDeg: sampled.bearingDeg,
+                isDwelling: false,
+              });
+            } else {
+              const endSample = samplePolylinePointAndBearing(leg.curvePoints, 1);
+              samples.push({
+                trainId: `${line.id}-r${timing.sectionRunIndex}-t${k}`,
+                lineId: line.id,
+                color: line.color,
+                position: leg.toPos,
+                bearingDeg: endSample.bearingDeg,
+                isDwelling: true,
+              });
+            }
+            break;
           }
-          break;
+          phase -= legTotal;
         }
-        phase -= legTotal;
       }
     }
   }
@@ -320,11 +372,17 @@ export function computeStationWaitingMetrics(
   const servingTimingsByStation: Record<string, LineOperationTiming[]> = {};
 
   for (const line of lines) {
-    const timing = computeLineOperationTiming(line, stations);
-    if (!timing) continue;
-    for (const sid of new Set(line.stationIds)) {
-      if (!servingTimingsByStation[sid]) servingTimingsByStation[sid] = [];
-      servingTimingsByStation[sid].push(timing);
+    const runTimings = computeLineSectionTimings(line, stations);
+    for (const timing of runTimings) {
+      const runStations = new Set<string>();
+      for (const leg of timing.legs) {
+        runStations.add(leg.fromId);
+        runStations.add(leg.toId);
+      }
+      for (const sid of runStations) {
+        if (!servingTimingsByStation[sid]) servingTimingsByStation[sid] = [];
+        servingTimingsByStation[sid].push(timing);
+      }
     }
   }
 

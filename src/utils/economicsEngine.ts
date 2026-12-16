@@ -12,9 +12,15 @@ import {
   polylineLengthMeters,
   sampleSegmentCurve,
 } from './geometry';
+import {
+  getLineOperationalRuns,
+  getLineSections,
+  isSegmentOperational,
+  resolveLineSegmentMeta,
+} from './lineSections';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
 import {
-  computeLineOperationTiming,
+  computeLineSectionTimings,
   getTimePeriodInfo,
 } from './trainSimulation';
 
@@ -388,48 +394,55 @@ export function computeDailyFinanceReport(
   let totalPassengerKm = 0;
   let totalActiveTrains = 0;
 
+  const operationalStationIds = new Set<string>();
+
   for (const line of lines) {
-    const timing = computeLineOperationTiming(line, stations);
-    if (timing) {
+    const sectionTimings = computeLineSectionTimings(line, stations);
+    for (const timing of sectionTimings) {
       totalActiveTrains += timing.fleetCount;
     }
 
-    for (let i = 0; i < line.stationIds.length - 1; i += 1) {
-      const fromId = line.stationIds[i];
-      const toId = line.stationIds[i + 1];
-      const stA = stations[fromId];
-      const stB = stations[toId];
-      if (!stA || !stB) continue;
+    for (const runIds of getLineOperationalRuns(line, stations)) {
+      for (const sid of runIds) {
+        operationalStationIds.add(sid);
+      }
+    }
 
-      const forwardMeta = line.segmentMeta[`${fromId}->${toId}`];
-      const reverseMeta = line.segmentMeta[`${toId}->${fromId}`];
-      const meta = forwardMeta ?? reverseMeta;
-      const waypoints = forwardMeta?.waypoints
-        ? forwardMeta.waypoints
-        : reverseMeta?.waypoints
-        ? [...reverseMeta.waypoints].reverse()
-        : undefined;
-      const km =
-        polylineLengthMeters(
-          sampleSegmentCurve(stA.position, stB.position, waypoints)
-        ) / 1000;
-      const align = meta?.alignment ?? 'underground';
+    for (const sec of getLineSections(line)) {
+      for (let i = 0; i < sec.length - 1; i += 1) {
+        const fromId = sec[i];
+        const toId = sec[i + 1];
+        const stA = stations[fromId];
+        const stB = stations[toId];
+        if (!stA || !stB) continue;
 
-      totalTrackKm += km;
-      if (align === 'underground') undergroundKm += km;
-      else if (align === 'elevated') elevatedKm += km;
-      else atGradeKm += km;
+        const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+        // 在建/预留区间不产生日常维护支出
+        if (!isSegmentOperational(meta)) continue;
 
-      dailyTrackMaintWan += km * TRACK_MAINT_WAN_PER_KM_DAY[align];
+        const km =
+          polylineLengthMeters(
+            sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
+          ) / 1000;
+        const align = meta.alignment ?? 'underground';
 
-      const uKey = undirectedSegmentKey(line.id, fromId, toId);
-      const segFlow = odEvaluation.segments[uKey]?.dailySectionFlow ?? 0;
-      totalPassengerKm += segFlow * km;
+        totalTrackKm += km;
+        if (align === 'underground') undergroundKm += km;
+        else if (align === 'elevated') elevatedKm += km;
+        else atGradeKm += km;
+
+        dailyTrackMaintWan += km * TRACK_MAINT_WAN_PER_KM_DAY[align];
+
+        const uKey = undirectedSegmentKey(line.id, fromId, toId);
+        const segFlow = odEvaluation.segments[uKey]?.dailySectionFlow ?? 0;
+        totalPassengerKm += segFlow * km;
+      }
     }
   }
 
   let dailyStationOpWan = 0;
   for (const st of Object.values(stations)) {
+    if (!operationalStationIds.has(st.id)) continue;
     const base = STATION_OP_WAN_PER_DAY[st.alignment];
     const mult = STATION_OP_PLATFORM_FACTOR[st.platformType];
     dailyStationOpWan += base * mult;
