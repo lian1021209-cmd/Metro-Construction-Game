@@ -1,12 +1,25 @@
 import type {
   CityPresetId,
+  DepotTier,
+  DesignSpeedKmh,
   GeoPoint,
+  LineRollingStockType,
+  MetroDepot,
   MetroLine,
   MetroStation,
   PlatformLayoutType,
+  RealismConfig,
   TrackAlignmentType,
+  TransferType,
 } from '../types/metro';
 import {
+  getStationPlatformCostFactor,
+  getStationPlatformLengthCars,
+  type PlatformLengthCars,
+  resolveEffectiveRunFormation,
+} from './formationSpecs';
+import {
+  analyzeSegmentCurveGeometry,
   estimateSegmentCostYi,
   haversineDistanceMeters,
   polylineLengthMeters,
@@ -18,6 +31,14 @@ import {
   isSegmentOperational,
   resolveLineSegmentMeta,
 } from './lineSections';
+import {
+  DEPOT_SPECS,
+  getRollingStockSpec,
+  getSpeedCostMultiplier,
+  normalizeDesignSpeed,
+  resolveLineSpeedAndStock,
+  TRANSFER_TYPE_SPECS,
+} from './lineStandards';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
 import {
   computeLineSectionTimings,
@@ -39,9 +60,16 @@ const PLATFORM_COST_MULTIPLIER: Record<PlatformLayoutType, number> = {
 };
 
 const WATER_SURCHARGE_RATE: Record<TrackAlignmentType, number> = {
-  underground: 0.45, // 穿江盾构隧道加成 +45%
-  elevated: 0.35, // 跨河大桥加成 +35%
-  'at-grade': 0.25, // 跨水系堤坝桥涵加成 +25%
+  underground: 1.2, // 穿江盾构/沉管隧道造价加成 +120% (2.2x)
+  elevated: 0.65, // 跨河公铁大桥造价加成 +65% (1.65x)
+  'at-grade': 0.35, // 跨水系堤坝桥涵加成 +35%
+};
+
+/** 基准建设工期（天 / 公里） */
+const CONSTRUCTION_DAYS_PER_KM: Record<TrackAlignmentType, number> = {
+  underground: 92,
+  elevated: 48,
+  'at-grade': 28,
 };
 
 /** 每日轨道维护费基准 (万元 / km·日) */
@@ -228,6 +256,25 @@ const CITY_WATERWAYS: Record<CityPresetId, GeoPoint[][]> = {
       { lat: 30.562, lng: 114.296 },
     ],
   ],
+  nanjing: [
+    // 长江南京段
+    [
+      { lat: 31.95, lng: 118.61 },
+      { lat: 32.025, lng: 118.675 },
+      { lat: 32.072, lng: 118.715 },
+      { lat: 32.115, lng: 118.765 },
+      { lat: 32.155, lng: 118.845 },
+      { lat: 32.175, lng: 118.95 },
+    ],
+    // 秦淮河—外秦淮河水系
+    [
+      { lat: 32.068, lng: 118.732 },
+      { lat: 32.045, lng: 118.748 },
+      { lat: 32.02, lng: 118.762 },
+      { lat: 32.008, lng: 118.795 },
+      { lat: 31.98, lng: 118.82 },
+    ],
+  ],
 };
 
 function ccw(a: GeoPoint, b: GeoPoint, c: GeoPoint): number {
@@ -296,10 +343,18 @@ export interface SegmentBuildCostDetail {
   meters: number;
   baseYi: number;
   waterSurchargeYi: number;
+  sharpBendSurchargeYi: number;
   totalYi: number;
   unitRateYi: number;
   crossesWater: boolean;
   surchargeRate: number;
+  sharpBendSurchargeRate: number;
+  designSpeedKmh: DesignSpeedKmh;
+  effectiveSpeedKmh: number;
+  minRadiusMeters: number;
+  requiredRadiusMeters: number;
+  hasSharpBend: boolean;
+  constructionDays: number;
 }
 
 export function estimateSegmentConstructionCost(
@@ -307,35 +362,166 @@ export function estimateSegmentConstructionCost(
   to: GeoPoint,
   alignment: TrackAlignmentType,
   cityPreset: CityPresetId,
-  waypoints?: GeoPoint[]
+  waypoints?: GeoPoint[],
+  options?: {
+    waterCrossingPenalty?: boolean;
+    customCityActive?: boolean;
+    designSpeedKmh?: number;
+    rollingStockType?: LineRollingStockType;
+    crossesWaterOverride?: boolean;
+  }
 ): SegmentBuildCostDetail {
   const curvePts = sampleSegmentCurve(from, to, waypoints);
   const meters =
     curvePts.length > 2
       ? polylineLengthMeters(curvePts)
       : haversineDistanceMeters(from, to);
-  const { totalYi: baseYi, unitRateYi } = estimateSegmentCostYi(meters, alignment);
-  const crossesWater = detectWaterwayCrossing(from, to, cityPreset, waypoints);
-  const surchargeRate = crossesWater ? WATER_SURCHARGE_RATE[alignment] : 0;
+
+  const designSpeedKmh = normalizeDesignSpeed(options?.designSpeedKmh ?? 80);
+  const speedMult = getSpeedCostMultiplier(designSpeedKmh);
+  const stockSpec = getRollingStockSpec(options?.rollingStockType);
+
+  const { totalYi: rawBaseYi, unitRateYi: rawUnitRateYi } = estimateSegmentCostYi(
+    meters,
+    alignment
+  );
+  const baseYi = rawBaseYi * speedMult * stockSpec.costMultiplier;
+  const unitRateYi = rawUnitRateYi * speedMult * stockSpec.costMultiplier;
+
+  const curveAnalysis = analyzeSegmentCurveGeometry(
+    from,
+    to,
+    waypoints,
+    designSpeedKmh
+  );
+  const sharpBendSurchargeYi = baseYi * curveAnalysis.sharpBendSurchargeRate;
+
+  const heuristicWater = options?.customCityActive
+    ? false
+    : detectWaterwayCrossing(from, to, cityPreset, waypoints);
+  const crossesWater = Boolean(options?.crossesWaterOverride || heuristicWater);
+  const penaltyEnabled = options?.waterCrossingPenalty !== false;
+  const surchargeRate =
+    crossesWater && penaltyEnabled ? WATER_SURCHARGE_RATE[alignment] : 0;
   const waterSurchargeYi = baseYi * surchargeRate;
+  const totalYi = baseYi + waterSurchargeYi + sharpBendSurchargeYi;
+
+  const km = Math.max(0.15, meters / 1000);
+  const waterCycleFactor = crossesWater ? 1.8 : 1.0;
+  const bendCycleFactor = 1 + curveAnalysis.sharpBendSurchargeRate * 0.8;
+  const speedCycleFactor = 0.85 + (speedMult - 1) * 0.55;
+  const constructionDays = Math.max(
+    18,
+    Math.round(
+      km *
+        CONSTRUCTION_DAYS_PER_KM[alignment] *
+        waterCycleFactor *
+        bendCycleFactor *
+        speedCycleFactor
+    )
+  );
+
   return {
     meters,
     baseYi,
     waterSurchargeYi,
-    totalYi: baseYi + waterSurchargeYi,
-    unitRateYi: unitRateYi * (1 + surchargeRate),
+    sharpBendSurchargeYi,
+    totalYi,
+    unitRateYi:
+      unitRateYi * (1 + surchargeRate + curveAnalysis.sharpBendSurchargeRate),
     crossesWater,
     surchargeRate,
+    sharpBendSurchargeRate: curveAnalysis.sharpBendSurchargeRate,
+    designSpeedKmh,
+    effectiveSpeedKmh: curveAnalysis.effectiveSpeedKmh,
+    minRadiusMeters: curveAnalysis.minRadiusMeters,
+    requiredRadiusMeters: curveAnalysis.requiredRadiusMeters,
+    hasSharpBend: curveAnalysis.hasSharpBend,
+    constructionDays,
+  };
+}
+
+export function estimateDepotConstructionCostYi(
+  position: GeoPoint,
+  cityCenter: GeoPoint,
+  tier: DepotTier,
+  crossesWater = false
+): {
+  totalYi: number;
+  landZoneLabel: string;
+  landMultiplier: number;
+  distFromCenterKm: number;
+} {
+  const spec = DEPOT_SPECS[tier];
+  const distKm = haversineDistanceMeters(position, cityCenter) / 1000;
+  let landMultiplier = 1.0;
+  let landZoneLabel = '近郊中环地价';
+  if (distKm < 4.2) {
+    landMultiplier = 1.48;
+    landZoneLabel = '核心区高地价 (+48%)';
+  } else if (distKm > 10.5) {
+    landMultiplier = 0.58;
+    landZoneLabel = '远郊低地价 (-42%)';
+  }
+  const waterFactor = crossesWater ? 1.15 : 1.0;
+  return {
+    totalYi: Number((spec.baseCostYi * landMultiplier * waterFactor).toFixed(2)),
+    landZoneLabel,
+    landMultiplier,
+    distFromCenterKm: Number(distKm.toFixed(1)),
+  };
+}
+
+export function estimateDepotLeadTrackCost(
+  depotPos: GeoPoint,
+  stationPos: GeoPoint,
+  cityPreset: CityPresetId,
+  waypoints?: GeoPoint[],
+  options?: {
+    waterCrossingPenalty?: boolean;
+    customCityActive?: boolean;
+    crossesWaterOverride?: boolean;
+  }
+): SegmentBuildCostDetail {
+  const detail = estimateSegmentConstructionCost(
+    depotPos,
+    stationPos,
+    'at-grade',
+    cityPreset,
+    waypoints,
+    {
+      ...options,
+      designSpeedKmh: 80,
+      rollingStockType: 'B',
+    }
+  );
+  // 出入段联络线多为单线或浅埋出入段，造价按正线 65% 计
+  const factor = 0.65;
+  return {
+    ...detail,
+    baseYi: detail.baseYi * factor,
+    waterSurchargeYi: detail.waterSurchargeYi * factor,
+    sharpBendSurchargeYi: detail.sharpBendSurchargeYi * factor,
+    totalYi: detail.totalYi * factor,
+    unitRateYi: detail.unitRateYi * factor,
   };
 }
 
 export function estimateStationConstructionCostYi(
   alignment: TrackAlignmentType,
-  platformType: PlatformLayoutType
+  platformType: PlatformLayoutType,
+  platformLengthCars: PlatformLengthCars = 6,
+  formationPlatformLimit = true,
+  transferType: TransferType = 'passage'
 ): number {
   const base = STATION_BASE_COST_YI[alignment];
   const mult = PLATFORM_COST_MULTIPLIER[platformType];
-  return Number((base * mult).toFixed(2));
+  const carFactor = getStationPlatformCostFactor(
+    platformLengthCars,
+    formationPlatformLimit
+  );
+  const transferOffset = TRANSFER_TYPE_SPECS[transferType].costOffsetYi;
+  return Number(Math.max(0.5, base * mult * carFactor + transferOffset).toFixed(2));
 }
 
 /**
@@ -361,6 +547,8 @@ export interface DailyFinanceReport {
   dailyStationOpWan: number;
   /** 每日列车出车支出 (万元/日) */
   dailyTrainOpWan: number;
+  /** 每日车辆段/停车场夜间收车整备维护费 (万元/日) */
+  dailyDepotOpWan: number;
   /** 每日运营总支出 (万元/日) */
   dailyTotalExpenseWan: number;
   /** 每日运营净收支 (万元/日) */
@@ -370,6 +558,7 @@ export interface DailyFinanceReport {
   elevatedKm: number;
   atGradeKm: number;
   totalActiveTrains: number;
+  totalDepotCount: number;
 }
 
 /** 24小时加权平均客流倍率（用于按模拟分钟平滑累计票务收入，保证全天积分等于日票务总收入） */
@@ -384,7 +573,9 @@ const MEAN_24H_MULTIPLIER = (() => {
 export function computeDailyFinanceReport(
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
-  odEvaluation: NetworkOdEvaluation
+  odEvaluation: NetworkOdEvaluation,
+  realism?: Partial<RealismConfig>,
+  depots?: Record<string, MetroDepot>
 ): DailyFinanceReport {
   let totalTrackKm = 0;
   let undergroundKm = 0;
@@ -393,16 +584,38 @@ export function computeDailyFinanceReport(
   let dailyTrackMaintWan = 0;
   let totalPassengerKm = 0;
   let totalActiveTrains = 0;
+  let totalWeightedTrains = 0;
 
+  const formationLimitEnabled = realism?.formationPlatformLimit !== false;
   const operationalStationIds = new Set<string>();
 
   for (const line of lines) {
-    const sectionTimings = computeLineSectionTimings(line, stations);
+    const opRuns = getLineOperationalRuns(line, stations);
+    const { rollingStockType } = resolveLineSpeedAndStock(line);
+    const stockOpFactor = getRollingStockSpec(rollingStockType).dailyOpMultiplier;
+    const sectionTimings = computeLineSectionTimings(
+      line,
+      stations,
+      lines,
+      realism,
+      depots
+    );
     for (const timing of sectionTimings) {
       totalActiveTrains += timing.fleetCount;
+      const runIds = opRuns[timing.sectionRunIndex] ?? [];
+      const formation = resolveEffectiveRunFormation(
+        line,
+        runIds,
+        stations,
+        formationLimitEnabled
+      );
+      totalWeightedTrains +=
+        timing.fleetCount *
+        formation.effectiveSpec.trainOpCostFactor *
+        stockOpFactor;
     }
 
-    for (const runIds of getLineOperationalRuns(line, stations)) {
+    for (const runIds of opRuns) {
       for (const sid of runIds) {
         operationalStationIds.add(sid);
       }
@@ -431,7 +644,16 @@ export function computeDailyFinanceReport(
         else if (align === 'elevated') elevatedKm += km;
         else atGradeKm += km;
 
-        dailyTrackMaintWan += km * TRACK_MAINT_WAN_PER_KM_DAY[align];
+        const segSpeedFactor =
+          meta.designSpeedKmh >= 160
+            ? 1.28
+            : meta.designSpeedKmh >= 120
+            ? 1.15
+            : meta.designSpeedKmh >= 100
+            ? 1.07
+            : 1.0;
+
+        dailyTrackMaintWan += km * TRACK_MAINT_WAN_PER_KM_DAY[align] * segSpeedFactor;
 
         const uKey = undirectedSegmentKey(line.id, fromId, toId);
         const segFlow = odEvaluation.segments[uKey]?.dailySectionFlow ?? 0;
@@ -445,10 +667,20 @@ export function computeDailyFinanceReport(
     if (!operationalStationIds.has(st.id)) continue;
     const base = STATION_OP_WAN_PER_DAY[st.alignment];
     const mult = STATION_OP_PLATFORM_FACTOR[st.platformType];
-    dailyStationOpWan += base * mult;
+    const carFactor = getStationPlatformCostFactor(
+      getStationPlatformLengthCars(st),
+      formationLimitEnabled
+    );
+    dailyStationOpWan += base * mult * carFactor;
   }
 
-  const dailyTrainOpWan = totalActiveTrains * TRAIN_DISPATCH_WAN_PER_DAY;
+  let dailyDepotOpWan = 0;
+  const depotList = depots ? Object.values(depots) : [];
+  for (const depot of depotList) {
+    dailyDepotOpWan += DEPOT_SPECS[depot.tier].dailyOpWan;
+  }
+
+  const dailyTrainOpWan = totalWeightedTrains * TRAIN_DISPATCH_WAN_PER_DAY;
   const dailyRidership = odEvaluation.totalDailyRidership;
   const avgTripKm =
     dailyRidership > 0 ? totalPassengerKm / dailyRidership : 0;
@@ -456,7 +688,7 @@ export function computeDailyFinanceReport(
   const dailyTicketRevenueWan = (dailyRidership * avgFareYuan) / 10000;
 
   const dailyTotalExpenseWan =
-    dailyTrackMaintWan + dailyStationOpWan + dailyTrainOpWan;
+    dailyTrackMaintWan + dailyStationOpWan + dailyTrainOpWan + dailyDepotOpWan;
   const dailyNetWan = dailyTicketRevenueWan - dailyTotalExpenseWan;
 
   return {
@@ -467,6 +699,7 @@ export function computeDailyFinanceReport(
     dailyTrackMaintWan,
     dailyStationOpWan,
     dailyTrainOpWan,
+    dailyDepotOpWan,
     dailyTotalExpenseWan,
     dailyNetWan,
     totalTrackKm,
@@ -474,6 +707,7 @@ export function computeDailyFinanceReport(
     elevatedKm,
     atGradeKm,
     totalActiveTrains,
+    totalDepotCount: depotList.length,
   };
 }
 
@@ -482,13 +716,15 @@ export function computeDailyFinanceReport(
  */
 export function computeMinuteNetDeltaYi(
   report: DailyFinanceReport,
-  simMinuteOfDay: number
+  simMinuteOfDay: number,
+  peakTideFlow = true
 ): number {
-  const period = getTimePeriodInfo(simMinuteOfDay);
-  const minuteRevWan =
-    (report.dailyTicketRevenueWan *
-      (period.demandMultiplier / MEAN_24H_MULTIPLIER)) /
-    1440;
+  const period = getTimePeriodInfo(simMinuteOfDay, peakTideFlow);
+  const minuteRevWan = peakTideFlow
+    ? (report.dailyTicketRevenueWan *
+        (period.demandMultiplier / MEAN_24H_MULTIPLIER)) /
+      1440
+    : report.dailyTicketRevenueWan / 1440;
   const minuteExpWan = report.dailyTotalExpenseWan / 1440;
   const netWan = minuteRevWan - minuteExpWan;
   return netWan / 10000; // 1 亿元 = 10000 万元

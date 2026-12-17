@@ -165,7 +165,7 @@ export const SaveShareModal: React.FC<SaveShareModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="本地存档与蓝图分享"
-      className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

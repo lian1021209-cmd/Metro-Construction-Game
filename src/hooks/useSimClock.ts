@@ -4,7 +4,7 @@ import { getTimePeriodInfo } from '../utils/trainSimulation';
 
 const INITIAL_SIM_MINUTES = 7 * 60 + 20; // 第 1 日 07:20（早高峰前夕）
 
-export function useSimClock() {
+export function useSimClock(peakTideFlow = true) {
   const [simSpeed, setSimSpeed] = useState<SimSpeed>(1);
   const totalSimMinutesRef = useRef<number>(INITIAL_SIM_MINUTES);
   const simMinutesRef = useRef<number>(INITIAL_SIM_MINUTES);
@@ -46,8 +46,8 @@ export function useSimClock() {
   const simDay = Math.floor(displayTotalMinute / 1440) + 1;
 
   const timePeriod = useMemo(
-    () => getTimePeriodInfo(displayMinute),
-    [displayMinute]
+    () => getTimePeriodInfo(displayMinute, peakTideFlow),
+    [displayMinute, peakTideFlow]
   );
 
   return {

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import type {
   CityMissionEvaluation,
   EconomyMode,
   GeoPoint,
+  OperationGradeTier,
 } from '../types/metro';
 import type { StationWaitingMetrics } from '../utils/trainSimulation';
 
@@ -20,6 +22,10 @@ interface CityMissionBarProps {
   stage: number;
   simDay: number;
   operationScore: number;
+  cityReputation: number;
+  operationGrade: OperationGradeTier;
+  operationGradeScore: number;
+  onOpenGradeModal: () => void;
   economyMode: EconomyMode;
   missionEvaluations: CityMissionEvaluation[];
   claimedMissionIds: string[];
@@ -35,6 +41,10 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
   stage,
   simDay,
   operationScore,
+  cityReputation,
+  operationGrade,
+  operationGradeScore,
+  onOpenGradeModal,
   economyMode,
   missionEvaluations,
   claimedMissionIds,
@@ -74,14 +84,23 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
       ? 'text-amber-700'
       : 'text-rose-700';
 
+  const gradeBtnTone =
+    operationGrade === 'S'
+      ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+      : operationGrade === 'A'
+      ? 'border-sky-300 bg-sky-50 text-sky-700 hover:bg-sky-100'
+      : operationGrade === 'B'
+      ? 'border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100'
+      : 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100';
+
   return (
     <div className="pointer-events-none flex flex-wrap items-start gap-2.5 lg:max-w-[calc(100vw-376px)]">
       {/* 轻量城市阶段委托栏 */}
       <section
         aria-label="城市阶段委托任务"
-        className="pointer-events-auto rounded-lg border border-slate-200/90 bg-white/88 px-3 py-1.5 text-xs text-slate-800 shadow-sm backdrop-blur-md max-w-[min(94vw,660px)]"
+        className="pointer-events-auto rounded-lg border border-slate-200/90 bg-white/88 px-3 py-1.5 text-xs text-slate-800 shadow-sm backdrop-blur-md max-w-[min(94vw,690px)]"
       >
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
             <Flag className="h-3.5 w-3.5 text-sky-600 shrink-0" aria-hidden="true" />
             <span className="font-semibold text-slate-900">
@@ -97,7 +116,16 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
               ·
             </span>
             <span className="text-[11px] text-slate-500">
-              运营评分{' '}
+              声望{' '}
+              <strong className="font-mono-tabular font-semibold text-sky-700">
+                {cityReputation}
+              </strong>
+            </span>
+            <span aria-hidden="true" className="text-slate-300">
+              ·
+            </span>
+            <span className="text-[11px] text-slate-500">
+              评分{' '}
               <strong className={`font-mono-tabular font-semibold ${scoreToneClass}`}>
                 {operationScore}
               </strong>
@@ -105,12 +133,25 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
             </span>
           </div>
 
+          <button
+            type="button"
+            onClick={onOpenGradeModal}
+            title={`查看四维营运评等（综合 ${operationGradeScore} 分）`}
+            className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${gradeBtnTone}`}
+          >
+            <Award className="h-3 w-3 shrink-0" />
+            <span>{operationGrade}级</span>
+            <span className="font-mono-tabular opacity-80">
+              {operationGradeScore}
+            </span>
+          </button>
+
           {collapsed && (
             <>
               <span aria-hidden="true" className="text-slate-300">
                 |
               </span>
-              <span className="text-[11px] text-slate-600 truncate max-w-[280px]">
+              <span className="text-[11px] text-slate-600 truncate max-w-[260px]">
                 {missionEvaluations
                   .map((ev) => `${ev.mission.title}（${ev.progressLabel}）`)
                   .join(' · ')}
@@ -206,10 +247,23 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
                           : '存在过载站台，请加开列车疏散'
                         : ev.mission.subtitle}
                     </span>
-                    <span className="font-mono-tabular text-amber-700 font-medium whitespace-nowrap shrink-0">
-                      {economyMode === 'business'
-                        ? `奖 +¥${ev.mission.rewardYi.toFixed(1)}亿`
-                        : `评分 +${ev.mission.scoreBonus}`}
+                    <span className="font-mono-tabular font-medium whitespace-nowrap shrink-0">
+                      {!isDone && ev.mission.deadlineDay !== undefined && (
+                        <span
+                          className={`mr-1.5 ${
+                            ev.mission.deadlineDay - simDay <= 1
+                              ? 'text-rose-600'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          限余{Math.max(0, ev.mission.deadlineDay - simDay)}日
+                        </span>
+                      )}
+                      <span className="text-amber-700">
+                        {economyMode === 'business'
+                          ? `奖 +¥${ev.mission.rewardYi.toFixed(1)}亿`
+                          : `评分 +${ev.mission.scoreBonus}`}
+                      </span>
                     </span>
                   </div>
                 </div>
@@ -229,7 +283,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
               : 'border-amber-300 bg-amber-50/94 text-slate-900'
           }`}
         >
-          <div className="flex items-start gap-2 max-w-[360px]">
+          <div className="flex items-start gap-2 max-w-[380px]">
             <AlertTriangle
               className={`mt-0.5 h-4 w-4 shrink-0 ${
                 isEventOverloaded ? 'text-rose-600' : 'text-amber-600'
@@ -255,7 +309,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
                 <span className="font-mono-tabular">
                   {Math.round(activeEvent.overloadedMinutes)}/45
                 </span>{' '}
-                分
+                分 · 可加密发车/小交路/快车
               </p>
             </div>
           </div>

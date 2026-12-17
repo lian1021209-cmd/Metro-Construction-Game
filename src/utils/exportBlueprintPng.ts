@@ -1,13 +1,15 @@
 import type L from 'leaflet';
 import {
   type BasemapSourceOption,
+  buildCityScopeOverlay,
   CITY_PRESETS,
-  RESERVED_DISTRICT_OVERLAYS,
 } from '../data/defaultBlueprint';
 import type {
   CityPresetId,
+  CustomCityLocation,
   GeoPoint,
   LayerVisibility,
+  MetroDepot,
   MetroLine,
   MetroStation,
 } from '../types/metro';
@@ -29,18 +31,22 @@ export interface ExportBlueprintPngResult {
 export async function exportCleanBlueprintPng(params: {
   map: L.Map;
   cityPreset: CityPresetId;
+  customCity?: CustomCityLocation | null;
   basemapMeta: BasemapSourceOption;
   lines: MetroLine[];
   stations: Record<string, MetroStation>;
+  depots?: Record<string, MetroDepot>;
   layerVisibility: LayerVisibility;
   getVectorCanvas?: () => HTMLCanvasElement | null;
 }): Promise<ExportBlueprintPngResult> {
   const {
     map,
     cityPreset,
+    customCity,
     basemapMeta,
     lines,
     stations,
+    depots,
     layerVisibility,
     getVectorCanvas,
   } = params;
@@ -61,8 +67,8 @@ export async function exportCleanBlueprintPng(params: {
 
   ctx.scale(dpr, dpr);
 
-  // 1. 纯白规划画布底色
-  ctx.fillStyle = '#ffffff';
+  // 1. 极简规划画布底色（默认浅米白，离线纯白）
+  ctx.fillStyle = basemapMeta.id === 'osm-standard' ? '#faf9f5' : '#ffffff';
   ctx.fillRect(0, 0, width, height);
 
   const zoom = Math.max(0, Math.round(map.getZoom()));
@@ -125,9 +131,7 @@ export async function exportCleanBlueprintPng(params: {
 
   // 4. 分区轮廓
   if (layerVisibility.districts) {
-    const overlays = RESERVED_DISTRICT_OVERLAYS.filter(
-      (d) => d.city === cityPreset
-    );
+    const overlays = [buildCityScopeOverlay(cityPreset, customCity)];
     ctx.save();
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.75)';
     ctx.lineWidth = 1.5;
@@ -180,12 +184,12 @@ export async function exportCleanBlueprintPng(params: {
           });
         };
 
-        // 浅色底图白色套管描边
+        // 浅色底图加宽白色套管描边
         ctx.save();
         ctx.strokeStyle = underConstruction
-          ? 'rgba(255, 255, 255, 0.72)'
-          : 'rgba(255, 255, 255, 0.94)';
-        ctx.lineWidth = 8.5;
+          ? 'rgba(255, 255, 255, 0.82)'
+          : 'rgba(255, 255, 255, 0.97)';
+        ctx.lineWidth = 10.2;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         traceCurve();
@@ -195,8 +199,8 @@ export async function exportCleanBlueprintPng(params: {
         // 线路主色彩芯线
         ctx.save();
         ctx.strokeStyle = line.color;
-        ctx.globalAlpha = underConstruction ? 0.55 : 1;
-        ctx.lineWidth = 5;
+        ctx.globalAlpha = underConstruction ? 0.58 : 1;
+        ctx.lineWidth = 5.4;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         if (underConstruction) ctx.setLineDash([7, 6]);
@@ -204,6 +208,67 @@ export async function exportCleanBlueprintPng(params: {
         else if (align === 'at-grade') ctx.setLineDash([4, 5]);
         traceCurve();
         ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // 5b. 绘制车辆段出入段联络线与段场标志
+  if (depots) {
+    for (const depot of Object.values(depots)) {
+      const targetSt = depot.connectedStationId
+        ? stations[depot.connectedStationId]
+        : undefined;
+      if (targetSt) {
+        const leadPts = sampleSegmentCurve(
+          depot.position,
+          targetSt.position,
+          depot.leadWaypoints
+        ).map((pt) => toCanvasPoint(pt));
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        leadPts.forEach((p, idx) => {
+          if (idx === 0) ctx.moveTo(p.x, p.y);
+          else ctx.lineTo(p.x, p.y);
+        });
+        ctx.stroke();
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([6, 4]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const dp = toCanvasPoint(depot.position);
+      if (dp.x >= -60 && dp.x <= width + 60 && dp.y >= -60 && dp.y <= height + 60) {
+        ctx.save();
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(dp.x - 9, dp.y - 6, 18, 12, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(dp.x - 5, dp.y - 2);
+        ctx.lineTo(dp.x + 5, dp.y - 2);
+        ctx.moveTo(dp.x - 5, dp.y + 2);
+        ctx.lineTo(dp.x + 5, dp.y + 2);
+        ctx.stroke();
+
+        ctx.font =
+          '600 10px "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+        ctx.strokeText(depot.name, dp.x, dp.y + 9);
+        ctx.fillStyle = '#334155';
+        ctx.fillText(depot.name, dp.x, dp.y + 9);
         ctx.restore();
       }
     }
@@ -301,8 +366,8 @@ export async function exportCleanBlueprintPng(params: {
     ctx.textBaseline = 'bottom';
     const labelY = pt.y - labelOffsetTop;
     ctx.lineJoin = 'round';
-    ctx.lineWidth = 4.5;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+    ctx.lineWidth = 5.2;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.97)';
     ctx.strokeText(station.name, pt.x, labelY);
     ctx.fillStyle = isUnserved ? '#475569' : '#0f172a';
     ctx.fillText(station.name, pt.x, labelY);
@@ -310,7 +375,7 @@ export async function exportCleanBlueprintPng(params: {
   }
 
   // 7. 右下角轻量蓝图铭牌（无操作按钮）
-  const cityLabel = CITY_PRESETS[cityPreset].name;
+  const cityLabel = customCity?.name ?? CITY_PRESETS[cityPreset].name;
   const stampText = `MetroForge · ${cityLabel}轨道交通蓝图 · ${lines.length} 条线路 · ${Object.keys(stations).length} 座车站`;
   ctx.save();
   ctx.font =

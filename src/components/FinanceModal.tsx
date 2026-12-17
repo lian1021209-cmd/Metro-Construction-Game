@@ -17,6 +17,7 @@ const CATEGORY_LABEL: Record<ConstructionExpenseEntry['category'], string> = {
   station: '建站',
   segment: '区间',
   upgrade: '改造',
+  depot: '车辆段',
 };
 
 export const FinanceModal: React.FC<FinanceModalProps> = ({
@@ -76,6 +77,17 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => onChangeEconomyMode('planner')}
+                className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  economyMode === 'planner'
+                    ? 'bg-emerald-600 text-white font-semibold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                规划师模式
+              </button>
+              <button
+                type="button"
                 onClick={() => onChangeEconomyMode('sandbox')}
                 className={`h-7 rounded px-2.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   economyMode === 'sandbox'
@@ -83,7 +95,7 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                无限资金沙盒
+                沙盒模式
               </button>
             </div>
 
@@ -106,7 +118,9 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
               <span>当前可用资金</span>
             </div>
             <div className="font-mono-tabular mt-1 text-base font-semibold text-slate-900">
-              {economyMode === 'sandbox' ? (
+              {economyMode === 'planner' ? (
+                <span className="text-emerald-700">无限（规划师）</span>
+              ) : economyMode === 'sandbox' ? (
                 <span className="text-amber-700">无限（沙盒）</span>
               ) : (
                 `¥ ${fundsYi.toFixed(2)} 亿元`
@@ -210,6 +224,18 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
                   -{dailyFinance.dailyTrainOpWan.toFixed(2)}
                 </span>
               </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-slate-800">车辆段/停车场整备维护费</div>
+                  <div className="font-mono-tabular text-[11px] text-slate-500">
+                    已建段场共 {dailyFinance.totalDepotCount} 座
+                  </div>
+                </div>
+                <span className="font-mono-tabular font-medium text-rose-600 shrink-0">
+                  -{dailyFinance.dailyDepotOpWan.toFixed(2)}
+                </span>
+              </div>
             </div>
 
             <div className="mt-auto border-t border-slate-200 pt-3 flex items-center justify-between text-xs">
@@ -273,8 +299,10 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
         {/* 底部说明 */}
         <div className="border-t border-slate-200 bg-slate-50 px-5 py-2.5 text-[11px] text-slate-600">
           {economyMode === 'business'
-            ? '经营模式已启用：穿江隧道（+45%）与跨河高架（+35%）将触发造价加成，资金不足时无法强行新建超长工程。'
-            : '无限资金沙盒模式：资金不设限制，仍实时统计建设造价、每日票务收入与运维收支。'}
+            ? '经营模式已启用：穿江盾构隧道（+120%）、跨河桥梁（+65%）与急弯限速段将触发工程加成，车辆段夜间整备计入日支出。'
+            : economyMode === 'planner'
+            ? '城市规划师模式：建设资金不设限制，完整保留真实 OD 客流、财务收支核算与城市委托任务挑战。'
+            : '纯净沙盒模式：建设资金不设限制且关闭运营扣分惩罚，仍实时统计工程造价与每日客流收益参考。'}
         </div>
       </div>
     </div>

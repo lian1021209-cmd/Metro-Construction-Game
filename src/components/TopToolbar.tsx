@@ -1,11 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Camera,
   Compass,
   FolderKanban,
+  GitBranch,
   Grid,
+  Home,
   Layers,
+  Map as MapIcon,
   MapPin,
+  MessageSquare,
   Minus,
   Pause,
   Plus,
@@ -16,8 +21,10 @@ import {
 import { BASEMAP_SOURCES, CITY_PRESETS } from '../data/defaultBlueprint';
 import type {
   CityPresetId,
+  CustomCityLocation,
   EconomyMode,
   LayerVisibility,
+  MapViewMode,
   MetroLine,
   SimSpeed,
   TileBasemapId,
@@ -27,7 +34,9 @@ import type { TimePeriodInfo } from '../utils/trainSimulation';
 
 interface TopToolbarProps {
   cityPreset: CityPresetId;
+  customCity?: CustomCityLocation | null;
   onSelectCity: (cityId: CityPresetId) => void;
+  onOpenStartScreen: () => void;
   basemapId: TileBasemapId;
   onSelectBasemap: (id: TileBasemapId) => void;
   lines: MetroLine[];
@@ -35,6 +44,8 @@ interface TopToolbarProps {
   stationCount: number;
   onSelectActiveLine: (lineId: string) => void;
   onAddLine: () => void;
+  mapViewMode: MapViewMode;
+  onChangeMapViewMode: (mode: MapViewMode) => void;
   layerVisibility: LayerVisibility;
   onToggleLayer: (key: keyof LayerVisibility) => void;
   snapToGrid: boolean;
@@ -54,6 +65,7 @@ interface TopToolbarProps {
   dailyNetWan: number;
   onOpenFinanceModal: () => void;
   onOpenSaveShareModal: () => void;
+  onOpenFeedbackModal: () => void;
   onExportScreenshot: () => void;
   isExportingScreenshot: boolean;
   children?: React.ReactNode;
@@ -67,13 +79,26 @@ const SPEED_OPTIONS: ReadonlyArray<{ value: SimSpeed; label: string }> = [
 ];
 
 const OVERLAY_LABELS: ReadonlyArray<{ key: keyof LayerVisibility; label: string }> = [
-  { key: 'districts', label: '城市规划范围方框' },
-  { key: 'graticule', label: '经纬坐标网格' },
+  { key: 'todGlow', label: 'TOD 沿線繁榮光環' },
+  { key: 'districts', label: '城市規劃範圍方框' },
+  { key: 'graticule', label: '經緯座標網格' },
+];
+
+const VIEW_MODE_OPTIONS: ReadonlyArray<{
+  value: MapViewMode;
+  label: string;
+  hint: string;
+}> = [
+  { value: 'standard', label: '一般', hint: '標準彩色地鐵路網規劃視圖' },
+  { value: 'congestion', label: '擁擠熱力', hint: '依實時滿載率動態顯示區間擁擠熱力' },
+  { value: 'od-flow', label: 'OD流向', hint: '點選任意車站顯示全網 OD 客流弧線' },
 ];
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
   cityPreset,
+  customCity,
   onSelectCity,
+  onOpenStartScreen,
   basemapId,
   onSelectBasemap,
   lines,
@@ -81,6 +106,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   stationCount,
   onSelectActiveLine,
   onAddLine,
+  mapViewMode,
+  onChangeMapViewMode,
   layerVisibility,
   onToggleLayer,
   snapToGrid,
@@ -100,6 +127,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   dailyNetWan,
   onOpenFinanceModal,
   onOpenSaveShareModal,
+  onOpenFeedbackModal,
   onExportScreenshot,
   isExportingScreenshot,
   children,
@@ -128,9 +156,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
       {/* 左侧：品牌、城市切换、当前编辑线路与新增线路 */}
       <div className="pointer-events-auto flex items-center gap-3 rounded-lg border border-slate-200/90 bg-white/88 px-3.5 py-2 shadow-sm backdrop-blur-md">
-        <span className="text-sm font-semibold tracking-wide text-slate-900 whitespace-nowrap shrink-0">
-          MetroForge
-        </span>
+        <button
+          type="button"
+          onClick={onOpenStartScreen}
+          title="打开主菜单（城市切换、现实度开关与自由定位）"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md px-2 text-sm font-semibold tracking-wide text-slate-900 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Home className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+          <span>MetroForge</span>
+        </button>
 
         <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
@@ -141,10 +175,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <MapPin className="h-3.5 w-3.5 text-sky-600 shrink-0" aria-hidden="true" />
           <select
             id="city-preset-select"
-            value={cityPreset}
-            onChange={(e) => onSelectCity(e.target.value as CityPresetId)}
-            className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none cursor-pointer"
+            value={customCity ? '__custom__' : cityPreset}
+            onChange={(e) => {
+              if (e.target.value === '__custom__') return;
+              onSelectCity(e.target.value as CityPresetId);
+            }}
+            className="h-8 max-w-[140px] rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none cursor-pointer"
           >
+            {customCity && (
+              <option value="__custom__">{customCity.name}</option>
+            )}
             {(Object.keys(CITY_PRESETS) as CityPresetId[]).map((cid) => (
               <option key={cid} value={cid}>
                 {CITY_PRESETS[cid].name}
@@ -262,7 +302,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             type="button"
             onClick={() => onChangeEconomyMode('business')}
             aria-pressed={economyMode === 'business'}
-            title="经营模式：新建工程受当前可用资金限制"
+            title="硬核经营模式：新建工程受当前可用资金限制"
             className={`h-7 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               economyMode === 'business'
                 ? 'bg-white text-slate-900 shadow-xs'
@@ -273,9 +313,22 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => onChangeEconomyMode('planner')}
+            aria-pressed={economyMode === 'planner'}
+            title="城市规划师模式：无限资金自由建网，保留真实 OD 客流与城市委托"
+            className={`h-7 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              economyMode === 'planner'
+                ? 'bg-emerald-600 text-white font-semibold shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            规划师
+          </button>
+          <button
+            type="button"
             onClick={() => onChangeEconomyMode('sandbox')}
             aria-pressed={economyMode === 'sandbox'}
-            title="沙盒模式：无限资金自由画线"
+            title="纯净沙盒模式：无限资金且无运营扣分压力"
             className={`h-7 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
               economyMode === 'sandbox'
                 ? 'bg-amber-500 text-white font-semibold shadow-xs'
@@ -294,9 +347,9 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <Wallet className="h-3.5 w-3.5 text-amber-600 shrink-0" />
           <span className="font-mono-tabular font-semibold text-slate-900">
-            {economyMode === 'sandbox'
-              ? '无限资金'
-              : `¥${fundsYi.toFixed(2)}亿`}
+            {economyMode === 'business'
+              ? `¥${fundsYi.toFixed(2)}亿`
+              : '无限资金'}
           </span>
           <span
             className={`font-mono-tabular text-[11px] font-medium ${
@@ -309,8 +362,47 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         </button>
       </div>
 
-      {/* 右侧：坐标吸附、底图/图层选择、缩放与重置 */}
+      {/* 右侧：图層視圖切換、坐标吸附、底图/图层选择、缩放与重置 */}
       <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-slate-200/90 bg-white/88 px-2.5 py-1.5 shadow-sm backdrop-blur-md">
+        <div
+          role="group"
+          aria-label="圖層視圖切換"
+          className="flex items-center gap-0.5 rounded-md border border-slate-200/70 bg-slate-100/90 p-0.5"
+        >
+          {VIEW_MODE_OPTIONS.map((opt) => {
+            const active = mapViewMode === opt.value;
+            const Icon =
+              opt.value === 'standard'
+                ? MapIcon
+                : opt.value === 'congestion'
+                ? Activity
+                : GitBranch;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                title={opt.hint}
+                aria-pressed={active}
+                onClick={() => onChangeMapViewMode(opt.value)}
+                className={`inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? opt.value === 'congestion'
+                      ? 'bg-amber-600 text-white font-semibold shadow-xs'
+                      : opt.value === 'od-flow'
+                      ? 'bg-indigo-600 text-white font-semibold shadow-xs'
+                      : 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="h-3 w-3 shrink-0" />
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
+
         <button
           type="button"
           onClick={onToggleSnapToGrid}
@@ -439,6 +531,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <FolderKanban className="h-3.5 w-3.5 text-sky-600" />
           存档/分享
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenFeedbackModal}
+          title="玩家留言箱：功能建议、Bug 回报与蓝图分享"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white/95 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-emerald-400 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <MessageSquare className="h-3.5 w-3.5 text-emerald-600" />
+          留言箱
         </button>
 
         <button

@@ -48,7 +48,7 @@
 }
 
 .metroforge-tile-osm {
-  filter: saturate(0.55) brightness(1.06) contrast(0.92);
+  filter: none;
 }
 
 .leaflet-control-attribution {

@@ -7,6 +7,21 @@ export type TrackAlignmentType = 'underground' | 'elevated' | 'at-grade';
 
 export type PlatformLayoutType = 'island' | 'side' | 'stacked';
 
+export type TurnbackTrackType = 'single-crossover' | 'double-reversing';
+
+export type TransferType = 'cross-platform' | 'passage' | 'out-of-station';
+
+export interface ThroughServicePair {
+  lineAId: string;
+  lineBId: string;
+}
+
+export type LineRollingStockType = 'B' | 'A' | 'D';
+
+export type DesignSpeedKmh = 80 | 100 | 120 | 160;
+
+export type DepotTier = 'stabling-yard' | 'depot';
+
 export type TileBasemapId =
   | 'osm-standard'
   | 'carto-voyager'
@@ -22,17 +37,38 @@ export type CityPresetId =
   | 'chengdu'
   | 'chongqing'
   | 'hangzhou'
-  | 'wuhan';
+  | 'wuhan'
+  | 'nanjing';
+
+export type TodLevel = 1 | 2 | 3 | 4 | 5;
+
+export interface StationTodState {
+  level: TodLevel;
+  /** 0 ~ 100 繁榮成長積分 */
+  score: number;
+  /** 累計穩定通車運營天數 */
+  activeDays: number;
+}
 
 export interface MetroStation {
   id: string;
   name: string;
   code: string;
-  /** 标准 WGS-84 经纬度坐标 */
+  /** 標準 WGS-84 經緯度座標 */
   position: GeoPoint;
   alignment: TrackAlignmentType;
   platformType: PlatformLayoutType;
-  /** 在地化站名生成上下文（候选站名、所在片区及重随种子） */
+  /** 站台有效長度支持編組節數（預設 6 節；影響 8 節大編組列車開行） */
+  platformLengthCars?: 4 | 6 | 8;
+  /** 折返線（渡線）配置：站前單渡線(最小4分/班) vs 站後雙折返線(最小2分/班) */
+  turnbackType?: TurnbackTrackType;
+  /** 換乘類型：同台換乘(1.6分) / 通道換乘(4.5分) / 出站換乘(7.8分) */
+  transferType?: TransferType;
+  /** 在本站開啟跨線貫通運營的線路對（如 1號線 <-> 2號線 列車直通運行） */
+  throughServicePairs?: ThroughServicePair[];
+  /** TOD 沿線繁榮度成長狀態（隨通車天數、換乘數與準點服務上升） */
+  todState?: StationTodState;
+  /** 在地化站名生成上下文（候選站名、所在片區及重隨種子） */
   namingContext?: {
     districtName?: string;
     roadHint?: string;
@@ -43,7 +79,7 @@ export interface MetroStation {
     isLoading?: boolean;
     manuallyEdited?: boolean;
   };
-  /** 预留扩展字段：后续接入客流仿真模块 */
+  /** 預留擴展字段：後續接入客流仿真模塊 */
   flowMetrics?: {
     dailyBoardings: number | null;
     dailyAlightings: number | null;
@@ -63,11 +99,52 @@ export interface SegmentMeta {
   status?: SegmentOperationStatus;
   /** 区间弯曲控制点（WGS-84 途经曲线控制点，空或未定义表示直线） */
   waypoints?: GeoPoint[];
+  /** 是否经由实景水系（地图水体图层实时检测或流域几何判定，用于盾构/沉管造价与工期） */
+  crossesWater?: boolean;
   /** 预留扩展字段：后续接入区间断面客流 */
   flowMetrics?: {
     sectionFlow: number | null;
     loadFactor: number | null;
   };
+}
+
+export type ShortTurnRatio = '1:1' | '2:1' | '1:2';
+
+export interface ShortTurnPlan {
+  enabled: boolean;
+  startStationId: string;
+  endStationId: string;
+  /** 大交路 : 小交路 发车比例 */
+  ratio: ShortTurnRatio;
+}
+
+export interface MetroLineOperationPlan {
+  headwayMinutes: number | null;
+  fleetCount?: number | null;
+  trainFormation: string;
+  /** 车辆制式（B型车 / A型车 / 市域D型车） */
+  rollingStockType?: LineRollingStockType;
+  /** 线路默认设计最高时速（80 / 100 / 120 / 160 km/h） */
+  defaultSpeedKmh?: DesignSpeedKmh;
+  /** 大小交路（区间车）折返调度 */
+  shortTurn?: ShortTurnPlan;
+  /** 大站快车（快慢车混跑越行模式） */
+  expressMode?: boolean;
+}
+
+export interface MetroDepot {
+  id: string;
+  name: string;
+  position: GeoPoint;
+  tier: DepotTier;
+  /** 出入段线接驳的正线车站 ID（未接驳时为 null） */
+  connectedStationId: string | null;
+  /** 所属服务线路 ID（默认从接驳站推导或显式指定） */
+  connectedLineId?: string | null;
+  /** 出入段线自由弯曲路径控制点 */
+  leadWaypoints?: GeoPoint[];
+  /** 出入段线是否跨江跨河 */
+  crossesWater?: boolean;
 }
 
 export interface MetroLine {
@@ -80,22 +157,36 @@ export interface MetroLine {
   sections?: string[][];
   /** 每个区间的附加属性，键格式为 `${fromStationId}->${toStationId}` */
   segmentMeta: Record<string, SegmentMeta>;
-  /** 运营参数：行车间隔、配车数与编组 */
-  operationPlan?: {
-    headwayMinutes: number | null;
-    fleetCount?: number | null;
-    trainFormation: string;
-  };
+  /** 运营参数：行车间隔、配车数、编组及大小交路/大站快车调度 */
+  operationPlan?: MetroLineOperationPlan;
 }
 
 export type SimSpeed = 0 | 1 | 2 | 4;
 
-export type EconomyMode = 'business' | 'sandbox';
+export type EconomyMode = 'business' | 'planner' | 'sandbox';
+
+export type TrainFormationCode = '4B' | '6B' | '8A';
+
+export interface RealismConfig {
+  /** 跨江跨海隧道与桥梁高造价惩罚 */
+  waterCrossingPenalty: boolean;
+  /** 早晚高峰潮汐大客流波动 */
+  peakTideFlow: boolean;
+  /** 列车编组（4/6/8节）与站台长度限制 */
+  formationPlatformLimit: boolean;
+  /** 城市 TOD 沿线繁荣度随运营日数成长 */
+  todGrowthEnabled: boolean;
+}
+
+export interface CustomCityLocation {
+  name: string;
+  center: GeoPoint;
+}
 
 export interface ConstructionExpenseEntry {
   id: string;
   label: string;
-  category: 'station' | 'segment' | 'upgrade';
+  category: 'station' | 'segment' | 'upgrade' | 'depot';
   amountYi: number;
   simTimeHHMM: string;
 }
@@ -107,14 +198,18 @@ export interface DistrictPolygonOverlay {
   coordinates: GeoPoint[];
 }
 
+export type MapViewMode = 'standard' | 'congestion' | 'od-flow';
+
 export interface LayerVisibility {
   graticule: boolean;
   districts: boolean;
+  todGlow: boolean;
 }
 
 export type EditorToolMode =
   | 'select'
   | 'build-station'
+  | 'build-depot'
   | 'draw-line'
   | 'erase';
 
@@ -128,6 +223,7 @@ export type SelectionTarget =
       sectionIndex: number;
       segmentIndex: number;
     }
+  | { kind: 'depot'; depotId: string }
   | null;
 
 export interface MapViewportState {
@@ -145,11 +241,14 @@ export interface MetroExtensionHooks {
 
 export interface MetroBlueprintSnapshot {
   cityPreset: CityPresetId;
+  customCity?: CustomCityLocation | null;
   basemapId: TileBasemapId;
   stations: Record<string, MetroStation>;
+  depots?: Record<string, MetroDepot>;
   lines: MetroLine[];
   activeLineId: string | null;
   economyMode?: EconomyMode;
+  realism?: RealismConfig;
   fundsYi?: number;
   constructionLedger?: ConstructionExpenseEntry[];
 }
@@ -168,7 +267,8 @@ export interface MetroSaveSlot {
 export type CityMissionKind =
   | 'connect_zones'
   | 'line_ridership'
-  | 'stable_profit_streak';
+  | 'stable_profit_streak'
+  | 'avg_commute_time';
 
 export interface CityLandmarkZone {
   id: string;
@@ -185,6 +285,8 @@ export interface CityMission {
   subtitle: string;
   rewardYi: number;
   scoreBonus: number;
+  reputationBonus?: number;
+  deadlineDay?: number;
   zoneA?: CityLandmarkZone;
   zoneB?: CityLandmarkZone;
   targetValue: number;
@@ -232,9 +334,28 @@ export interface CityGameplayState {
   stableProfitStreakDays: number;
   lastEvaluatedDay: number;
   operationScore: number;
+  cityReputation?: number;
   completedCount: number;
   totalBonusEarnedYi: number;
   activeEvent: ActiveSurgeEvent | null;
   nextEventTriggerTotalMinute: number;
 }
+
+export type OperationGradeTier = 'S' | 'A' | 'B' | 'C';
+
+export interface OperationGradeDimension {
+  id: 'coverage' | 'punctuality' | 'finance' | 'transfer';
+  label: string;
+  score: number;
+  detail: string;
+  tip: string;
+}
+
+export interface OperationGradeReport {
+  grade: OperationGradeTier;
+  overallScore: number;
+  dimensions: OperationGradeDimension[];
+  summary: string;
+}
+
 

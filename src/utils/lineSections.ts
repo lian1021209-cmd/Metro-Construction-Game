@@ -82,6 +82,21 @@ export function syncLineWithSections(
     }
   }
 
+  let nextOperationPlan = line.operationPlan;
+  if (nextOperationPlan?.shortTurn) {
+    const validStationSet = new Set(cleanedSections.flat());
+    const { startStationId, endStationId } = nextOperationPlan.shortTurn;
+    if (
+      !validStationSet.has(startStationId) ||
+      !validStationSet.has(endStationId)
+    ) {
+      nextOperationPlan = {
+        ...nextOperationPlan,
+        shortTurn: undefined,
+      };
+    }
+  }
+
   return {
     ...line,
     sections: cleanedSections,
@@ -90,6 +105,7 @@ export function syncLineWithSections(
         ? [...cleanedSections[0]]
         : Array.from(new Set(cleanedSections.flat())),
     segmentMeta: nextMeta,
+    ...(nextOperationPlan ? { operationPlan: nextOperationPlan } : {}),
   };
 }
 

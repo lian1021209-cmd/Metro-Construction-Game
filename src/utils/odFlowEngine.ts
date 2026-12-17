@@ -1,14 +1,41 @@
-import type { CityPresetId, MetroLine, MetroStation } from '../types/metro';
+import type {
+  CityPresetId,
+  GeoPoint,
+  MetroDepot,
+  MetroLine,
+  MetroStation,
+  RealismConfig,
+} from '../types/metro';
 import { CITY_PRESETS } from '../data/defaultBlueprint';
 import {
+  computeOperationalLineIdsByStation,
+  makeUndirectedPairKey,
+  resolveExpressStopsForRun,
+  resolveShortTurnForRun,
+  splitFleetForDispatch,
+} from './dispatchSchedules';
+import { resolveEffectiveRunFormation } from './formationSpecs';
+import {
+  analyzeSegmentCurveGeometry,
   haversineDistanceMeters,
   polylineLengthMeters,
   sampleSegmentCurve,
 } from './geometry';
 import {
   getLineOperationalRuns,
+  getLineUniqueStationIds,
   resolveLineSegmentMeta,
 } from './lineSections';
+import {
+  computeLineDepotCapacity,
+  getRollingStockSpec,
+  getRunMinHeadwayLimit,
+  getStationTransferType,
+  isThroughServiceEnabledAtStation,
+  resolveLineSpeedAndStock,
+  TRANSFER_TYPE_SPECS,
+} from './lineStandards';
+import { getStationTodMultiplier } from './todProsperity';
 
 export type LandUseCategory = 'residential' | 'business' | 'hub' | 'civic';
 
@@ -38,12 +65,25 @@ export interface SegmentOdFlow {
   headwayMinutes: number;
 }
 
+export interface StationOdPairFlow {
+  partnerStationId: string;
+  outboundTrips: number;
+  inboundTrips: number;
+  totalTrips: number;
+}
+
 export interface NetworkOdEvaluation {
   stations: Record<string, StationOdFlow>;
   /** key: `${lineId}::${sortedA}<->${sortedB}` */
   segments: Record<string, SegmentOdFlow>;
+  /** 各站點前幾大 OD 客流聯繫去向（依雙向總人次降序） */
+  topOdPairsByStation: Record<string, StationOdPairFlow[]>;
   totalDailyRidership: number;
   connectedStationCount: number;
+  avgCommuteMinutes: number;
+  avgTransfersPerTrip: number;
+  throughServiceTrips: number;
+  transferStationCount: number;
 }
 
 export const LAND_USE_LABELS: Record<LandUseCategory, string> = {
@@ -56,7 +96,7 @@ export const LAND_USE_LABELS: Record<LandUseCategory, string> = {
 const BASE_OD_SCALE = 860;
 const ACCESS_EGRESS_MIN = 5.5;
 const INITIAL_WAIT_MIN = 3.0;
-const TRANSFER_PENALTY_MIN = 4.5;
+const THROUGH_SERVICE_PENALTY_MIN = 0.6;
 const DWELL_SECONDS_PER_STOP = 35;
 const PEAK_HOUR_SHARE = 0.13;
 const PEAK_DIRECTION_SHARE = 0.62;
@@ -72,9 +112,10 @@ export function undirectedSegmentKey(
 
 export function inferStationLandUse(
   station: MetroStation,
-  cityPreset: CityPresetId
+  cityPreset: CityPresetId,
+  customCityCenter?: GeoPoint | null
 ): StationLandUseProfile {
-  const cityCenter = CITY_PRESETS[cityPreset].center;
+  const cityCenter = customCityCenter ?? CITY_PRESETS[cityPreset].center;
   const distFromCenterKm =
     haversineDistanceMeters(station.position, cityCenter) / 1000;
 
@@ -187,13 +228,19 @@ interface GraphEdge {
   toNode: string;
   costMin: number;
   segmentKey?: string;
+  expressSpanKeys?: string[];
   transferStationId?: string;
+  isThroughService?: boolean;
+  speedKmh?: number;
 }
 
 interface DijkstraPrev {
   prevNode: string | null;
   segmentKey?: string;
+  expressSpanKeys?: string[];
   transferStationId?: string;
+  isThroughService?: boolean;
+  edgeMaxSpeedKmh?: number;
 }
 
 function surfaceTravelMinutes(directMeters: number): number {
@@ -202,27 +249,77 @@ function surfaceTravelMinutes(directMeters: number): number {
   return Math.min(walkMin, busMin);
 }
 
+export interface EvaluateOdNetworkOptions {
+  customCityCenter?: GeoPoint | null;
+  realism?: Partial<RealismConfig>;
+  simDay?: number;
+  depots?: Record<string, MetroDepot>;
+}
+
 /**
  * 计算全网写实 OD 客流与区间断面分配
  */
 export function evaluateOdNetworkFlow(
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
-  cityPreset: CityPresetId
+  cityPreset: CityPresetId,
+  opts?: EvaluateOdNetworkOptions
 ): NetworkOdEvaluation {
+  const todEnabled = opts?.realism?.todGrowthEnabled !== false;
+  const formationLimitEnabled = opts?.realism?.formationPlatformLimit !== false;
+  const simDay = Math.max(1, opts?.simDay ?? 1);
+
+  const lineIdsByStation = computeOperationalLineIdsByStation(lines, stations);
   const stationFlows: Record<string, StationOdFlow> = {};
   const landUseById: Record<string, StationLandUseProfile> = {};
 
+  const simDayBonus = Math.min(0.12, Math.max(0, simDay - 1) * 0.012);
+
   for (const st of Object.values(stations)) {
-    const profile = inferStationLandUse(st, cityPreset);
-    landUseById[st.id] = profile;
+    const profile = inferStationLandUse(
+      st,
+      cityPreset,
+      opts?.customCityCenter
+    );
+    const servingCount = lineIdsByStation[st.id]?.size ?? 0;
+    const todInfo = getStationTodMultiplier(st, todEnabled, servingCount);
+    const todMultiplier =
+      todEnabled && servingCount > 0
+        ? todInfo.catchmentMultiplier + simDayBonus
+        : 1;
+
+    // 隨 TOD 等級成熟，車站周邊商業/文教活力同步抬升
+    const boostBiz = todInfo.commercialSynergyBoost;
+    const nextWeights =
+      boostBiz > 0
+        ? (() => {
+            const b = profile.weights.business + boostBiz;
+            const c = profile.weights.civic + boostBiz * 0.45;
+            const r = profile.weights.residential;
+            const h = profile.weights.hub;
+            const sum = r + b + h + c;
+            return {
+              residential: r / sum,
+              business: b / sum,
+              hub: h / sum,
+              civic: c / sum,
+            };
+          })()
+        : profile.weights;
+
+    const effectiveProfile: StationLandUseProfile = {
+      ...profile,
+      weights: nextWeights,
+      catchmentPop: Math.round((profile.catchmentPop * todMultiplier) / 100) * 100,
+    };
+    landUseById[st.id] = effectiveProfile;
     stationFlows[st.id] = {
       stationId: st.id,
       dailyBoardings: 0,
       dailyAlightings: 0,
       transferVolume: 0,
       transferShare: 0,
-      landUse: profile,
+      landUse: effectiveProfile,
     };
   }
 
@@ -232,6 +329,8 @@ export function evaluateOdNetworkFlow(
   const connectedStations = new Set<string>();
   let activeLineCount = 0;
   const segmentHeadways: Record<string, number> = {};
+  const segmentTrainsPerHour: Record<string, number> = {};
+  const segmentCapacityPax: Record<string, number> = {};
   const segmentFlowsAccum: Record<string, number> = {};
 
   const ensureAdj = (node: string): GraphEdge[] => {
@@ -248,14 +347,140 @@ export function evaluateOdNetworkFlow(
     if (opRuns.length === 0) continue;
     activeLineCount += 1;
 
-    const headway = line.operationPlan?.headwayMinutes ?? 6;
+    const rawHeadway = line.operationPlan?.headwayMinutes ?? 6;
+    const requestedFleet = line.operationPlan?.fleetCount;
+    const { rollingStockType } = resolveLineSpeedAndStock(line);
+    const stockCapFactor = getRollingStockSpec(rollingStockType).capacityMultiplier;
+    const depotCapInfo = computeLineDepotCapacity(
+      line.id,
+      new Set(getLineUniqueStationIds(line)),
+      opts?.depots
+    );
+    const effectiveFleetCap = opts?.depots ? depotCapInfo.fleetCap : 40;
+
     for (const runIds of opRuns) {
+      const formationInfo = resolveEffectiveRunFormation(
+        line,
+        runIds,
+        stations,
+        formationLimitEnabled
+      );
+      const runCapacityPax = Math.round(
+        formationInfo.effectiveSpec.capacityPax * stockCapFactor
+      );
+      const turnbackLimit = getRunMinHeadwayLimit(runIds, stations, line);
+      const constrainedHeadway = Math.max(
+        turnbackLimit.minHeadwayLimitMin,
+        rawHeadway
+      );
+
       for (const sid of runIds) {
         if (!stations[sid]) continue;
         connectedStations.add(sid);
         const list = linesAtStation.get(sid) ?? [];
         if (!list.includes(line.id)) list.push(line.id);
         linesAtStation.set(sid, list);
+      }
+
+      const segDistMeters: number[] = [];
+      const segSpeedKmh: number[] = [];
+      let oneWayRunMin = 1.2;
+      for (let i = 0; i < runIds.length - 1; i += 1) {
+        const fromId = runIds[i];
+        const toId = runIds[i + 1];
+        const stA = stations[fromId];
+        const stB = stations[toId];
+        if (!stA || !stB) {
+          segDistMeters.push(0);
+          segSpeedKmh.push(80);
+          continue;
+        }
+        const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+        const distMeters = polylineLengthMeters(
+          sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
+        );
+        const speedKmh = analyzeSegmentCurveGeometry(
+          stA.position,
+          stB.position,
+          meta.waypoints,
+          meta.designSpeedKmh ?? 80
+        ).effectiveSpeedKmh;
+        segDistMeters.push(distMeters);
+        segSpeedKmh.push(speedKmh);
+        const effMPerMin = (speedKmh * 0.56 * 1000) / 60;
+        const rideOnly = Math.max(0.35, distMeters / Math.max(200, effMPerMin));
+        const dwell = i === runIds.length - 2 ? 1.2 : 0.55;
+        oneWayRunMin += rideOnly + dwell;
+      }
+      const normalCycleMin = Math.max(4, oneWayRunMin * 2);
+      const idealFleet = Math.max(
+        2,
+        Math.round(normalCycleMin / Math.max(1.5, constrainedHeadway))
+      );
+      const rawFleet =
+        opRuns.length === 1 && requestedFleet && requestedFleet >= 1
+          ? Math.max(1, Math.min(40, Math.round(requestedFleet)))
+          : idealFleet;
+      const baseFleet = Math.min(effectiveFleetCap, rawFleet);
+
+      const shortTurn = resolveShortTurnForRun(runIds, line);
+      const expressInfo = line.operationPlan?.expressMode
+        ? resolveExpressStopsForRun(runIds, lines, stations, lineIdsByStation)
+        : null;
+      const hasEffectiveExpress = Boolean(expressInfo?.isEffective);
+      const split = splitFleetForDispatch(
+        baseFleet,
+        shortTurn,
+        hasEffectiveExpress
+      );
+
+      const hasSplit = Boolean(shortTurn) || hasEffectiveExpress;
+      const cappedByDepot = opts?.depots ? rawFleet > effectiveFleetCap : false;
+      const localHeadway =
+        !hasSplit && opRuns.length === 1 && !requestedFleet && !cappedByDepot
+          ? constrainedHeadway
+          : Math.max(
+              turnbackLimit.minHeadwayLimitMin,
+              normalCycleMin / Math.max(1, split.mainLocalFleet)
+            );
+
+      let expressHeadway = Infinity;
+      if (hasEffectiveExpress && expressInfo && split.expressFleet > 0) {
+        let expOneWay = 1.2;
+        for (let i = 0; i < runIds.length - 1; i += 1) {
+          const effExpMPerMin = (segSpeedKmh[i] * 0.78 * 1000) / 60;
+          const rideOnly = Math.max(
+            0.35,
+            segDistMeters[i] / Math.max(200, effExpMPerMin)
+          );
+          const isLast = i === runIds.length - 2;
+          const dwell = isLast
+            ? 1.2
+            : expressInfo.expressStopIds.has(runIds[i + 1])
+            ? 0.55
+            : 0;
+          expOneWay += rideOnly + dwell;
+        }
+        expressHeadway = Math.max(2, (expOneWay * 2) / split.expressFleet);
+      }
+
+      let shortHeadway = Infinity;
+      if (shortTurn && split.shortFleet > 0) {
+        let shortOneWay = 1.2;
+        for (let i = 0; i < runIds.length - 1; i += 1) {
+          const pairKey = makeUndirectedPairKey(runIds[i], runIds[i + 1]);
+          if (!shortTurn.coveredPairKeys.has(pairKey)) continue;
+          const effMPerMin = (segSpeedKmh[i] * 0.56 * 1000) / 60;
+          const rideOnly = Math.max(
+            0.35,
+            segDistMeters[i] / Math.max(200, effMPerMin)
+          );
+          shortOneWay += rideOnly + 0.55;
+        }
+        shortHeadway = Math.max(
+          1.2,
+          (shortOneWay * 2) / Math.max(1, split.shortFleet)
+        );
       }
 
       for (let i = 0; i < runIds.length - 1; i += 1) {
@@ -265,55 +490,147 @@ export function evaluateOdNetworkFlow(
         const stB = stations[toId];
         if (!stA || !stB) continue;
 
-        const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
-        const distMeters = polylineLengthMeters(
-          sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
-        );
-        const speedKmh = meta.designSpeedKmh ?? 80;
+        const distMeters = segDistMeters[i];
+        const speedKmh = segSpeedKmh[i];
         const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
-        const rideMin =
+        const baseRideMin =
           distMeters / Math.max(200, effectiveSpeedMPerMin) +
           DWELL_SECONDS_PER_STOP / 60;
 
         const uKey = undirectedSegmentKey(line.id, fromId, toId);
-        segmentHeadways[uKey] = headway;
+        const pairKey = makeUndirectedPairKey(fromId, toId);
+        const coveredByShortTurn = Boolean(
+          shortTurn?.coveredPairKeys.has(pairKey)
+        );
+
+        let totalTph = 60 / Math.max(1.5, localHeadway);
+        if (Number.isFinite(expressHeadway)) {
+          totalTph += 60 / Math.max(2, expressHeadway);
+        }
+        if (coveredByShortTurn && Number.isFinite(shortHeadway)) {
+          totalTph += 60 / Math.max(1.2, shortHeadway);
+        }
+
+        segmentTrainsPerHour[uKey] = totalTph;
+        segmentCapacityPax[uKey] = runCapacityPax;
+        segmentHeadways[uKey] = Math.max(
+          1.2,
+          Number((60 / Math.max(1, totalTph)).toFixed(1))
+        );
         segmentFlowsAccum[uKey] = 0;
+
+        // 小交路高频加密略微降低核心段候车阻抗，引导高密市区段短途客流更愿选乘地铁
+        const rideCost = coveredByShortTurn
+          ? Math.max(0.3, baseRideMin - 0.35)
+          : baseRideMin;
 
         const nodeA = `${fromId}::${line.id}`;
         const nodeB = `${toId}::${line.id}`;
 
         ensureAdj(nodeA).push({
           toNode: nodeB,
-          costMin: rideMin,
+          costMin: rideCost,
           segmentKey: uKey,
+          speedKmh,
         });
         ensureAdj(nodeB).push({
           toNode: nodeA,
-          costMin: rideMin,
+          costMin: rideCost,
           segmentKey: uKey,
+          speedKmh,
         });
+      }
+
+      // 大站快车越行图：仅在换乘站、大型枢纽与首末站间建立高速直达越行边
+      if (hasEffectiveExpress && expressInfo && Number.isFinite(expressHeadway)) {
+        const expBoardWaitMin = Math.min(
+          2.2,
+          Math.max(0.7, expressHeadway * 0.16)
+        );
+        for (const stopIdx of expressInfo.orderedStopIndices) {
+          const sid = runIds[stopIdx];
+          if (!stations[sid]) continue;
+          const localNode = `${sid}::${line.id}`;
+          const expNode = `${sid}::${line.id}::exp`;
+          ensureAdj(localNode).push({
+            toNode: expNode,
+            costMin: expBoardWaitMin,
+          });
+          ensureAdj(expNode).push({
+            toNode: localNode,
+            costMin: 0,
+          });
+        }
+
+        for (let m = 0; m < expressInfo.orderedStopIndices.length - 1; m += 1) {
+          const idxA = expressInfo.orderedStopIndices[m];
+          const idxB = expressInfo.orderedStopIndices[m + 1];
+          const stopA = runIds[idxA];
+          const stopB = runIds[idxB];
+          if (!stations[stopA] || !stations[stopB] || stopA === stopB) continue;
+
+          const spanKeys: string[] = [];
+          let expRideMin = DWELL_SECONDS_PER_STOP / 60;
+          for (let k = idxA; k < idxB; k += 1) {
+            const kFrom = runIds[k];
+            const kTo = runIds[k + 1];
+            spanKeys.push(undirectedSegmentKey(line.id, kFrom, kTo));
+            const expSpeedMPerMin = (segSpeedKmh[k] * 0.78 * 1000) / 60;
+            expRideMin += segDistMeters[k] / Math.max(200, expSpeedMPerMin);
+          }
+
+          const expNodeA = `${stopA}::${line.id}::exp`;
+          const expNodeB = `${stopB}::${line.id}::exp`;
+          ensureAdj(expNodeA).push({
+            toNode: expNodeB,
+            costMin: expRideMin,
+            expressSpanKeys: spanKeys,
+            speedKmh: 120,
+          });
+          ensureAdj(expNodeB).push({
+            toNode: expNodeA,
+            costMin: expRideMin,
+            expressSpanKeys: spanKeys,
+            speedKmh: 120,
+          });
+        }
       }
     }
   }
 
-  // 换乘站跨线连接边
+  // 换乘站跨线连接边（依换乘类型与是否启用跨线贯通运营动态赋权）
   let transferStationCount = 0;
   for (const [sid, lineIds] of linesAtStation.entries()) {
     if (lineIds.length < 2) continue;
     transferStationCount += 1;
+    const st = stations[sid];
+    const transferPenalty =
+      TRANSFER_TYPE_SPECS[getStationTransferType(st)].transferPenaltyMin;
     for (let i = 0; i < lineIds.length; i += 1) {
       for (let j = i + 1; j < lineIds.length; j += 1) {
-        const nodeA = `${sid}::${lineIds[i]}`;
-        const nodeB = `${sid}::${lineIds[j]}`;
+        const lineAId = lineIds[i];
+        const lineBId = lineIds[j];
+        const isThrough = isThroughServiceEnabledAtStation(
+          st,
+          lineAId,
+          lineBId
+        );
+        const edgeCost = isThrough
+          ? THROUGH_SERVICE_PENALTY_MIN
+          : transferPenalty;
+        const nodeA = `${sid}::${lineAId}`;
+        const nodeB = `${sid}::${lineBId}`;
         ensureAdj(nodeA).push({
           toNode: nodeB,
-          costMin: TRANSFER_PENALTY_MIN,
-          transferStationId: sid,
+          costMin: edgeCost,
+          transferStationId: isThrough ? undefined : sid,
+          isThroughService: isThrough,
         });
         ensureAdj(nodeB).push({
           toNode: nodeA,
-          costMin: TRANSFER_PENALTY_MIN,
-          transferStationId: sid,
+          costMin: edgeCost,
+          transferStationId: isThrough ? undefined : sid,
+          isThroughService: isThrough,
         });
       }
     }
@@ -324,8 +641,13 @@ export function evaluateOdNetworkFlow(
     return {
       stations: stationFlows,
       segments: {},
+      topOdPairsByStation: {},
       totalDailyRidership: 0,
       connectedStationCount: connectedCount,
+      avgCommuteMinutes: 0,
+      avgTransfersPerTrip: 0,
+      throughServiceTrips: 0,
+      transferStationCount,
     };
   }
 
@@ -346,6 +668,26 @@ export function evaluateOdNetworkFlow(
 
   const connectedList = Array.from(connectedStations);
   let totalDailyRidership = 0;
+  let tripWeightedMinutes = 0;
+  let totalTransfersWeighted = 0;
+  let throughServiceTrips = 0;
+  const pairFlowMap = new Map<
+    string,
+    Map<string, { outbound: number; inbound: number }>
+  >();
+  const ensurePairEntry = (sid: string, partnerId: string) => {
+    let sub = pairFlowMap.get(sid);
+    if (!sub) {
+      sub = new Map();
+      pairFlowMap.set(sid, sub);
+    }
+    let rec = sub.get(partnerId);
+    if (!rec) {
+      rec = { outbound: 0, inbound: 0 };
+      sub.set(partnerId, rec);
+    }
+    return rec;
+  };
 
   // 以每个连网站点为起点执行最短路径搜索与 OD 客流分配
   for (const originId of connectedList) {
@@ -385,7 +727,10 @@ export function evaluateOdNetworkFlow(
           prev.set(edge.toNode, {
             prevNode: current.node,
             segmentKey: edge.segmentKey,
+            expressSpanKeys: edge.expressSpanKeys,
             transferStationId: edge.transferStationId,
+            isThroughService: edge.isThroughService,
+            edgeMaxSpeedKmh: edge.speedKmh,
           });
           queue.push({ node: edge.toNode, cost: nextCost });
         }
@@ -429,9 +774,41 @@ export function evaluateOdNetworkFlow(
       // 仅当地铁广义出行时间明显优于地面步行/公交时，才产生有效客流
       if (bestMetroMin >= surfaceMin) continue;
 
+      // 回溯统计路径最高设计时速与是否利用跨线贯通运营
+      let pathPeakSpeed = 80;
+      let usedThroughService = false;
+      let traceCursor: string | null = bestDestNode;
+      while (traceCursor) {
+        const step = prev.get(traceCursor);
+        if (!step) break;
+        if (step.edgeMaxSpeedKmh && step.edgeMaxSpeedKmh > pathPeakSpeed) {
+          pathPeakSpeed = step.edgeMaxSpeedKmh;
+        }
+        if (step.isThroughService) {
+          usedThroughService = true;
+        }
+        traceCursor = step.prevNode;
+      }
+
       const timeSaved = surfaceMin - bestMetroMin;
       const advantageRatio = timeSaved / Math.max(4, surfaceMin);
-      const modeShare = Math.min(0.75, 0.06 + 0.9 * advantageRatio);
+      const speedShareBoost =
+        directMeters >= 5500
+          ? pathPeakSpeed >= 150
+            ? 1.24
+            : pathPeakSpeed >= 115
+            ? 1.14
+            : pathPeakSpeed >= 95
+            ? 1.07
+            : 1.0
+          : 1.0;
+      const throughShareBoost =
+        usedThroughService && directMeters >= 5000 ? 1.12 : 1.0;
+      const modeShareCap = usedThroughService ? 0.86 : 0.84;
+      const modeShare = Math.min(
+        modeShareCap,
+        (0.06 + 0.9 * advantageRatio) * speedShareBoost * throughShareBoost
+      );
 
       const luD = landUseById[destId];
       const attractPower =
@@ -457,7 +834,15 @@ export function evaluateOdNetworkFlow(
 
       const distKm = directMeters / 1000;
       const ramp = Math.min(1, distKm / 1.4);
-      const decay = Math.exp(-0.065 * Math.max(0, distKm - 1.5));
+      const speedDecayRelax =
+        pathPeakSpeed >= 150
+          ? 0.72
+          : pathPeakSpeed >= 115
+          ? 0.84
+          : pathPeakSpeed >= 95
+          ? 0.92
+          : 1.0;
+      const decay = Math.exp(-0.065 * speedDecayRelax * Math.max(0, distKm - 1.5));
       const gravity = ramp * decay;
 
       const rawTrips =
@@ -471,8 +856,9 @@ export function evaluateOdNetworkFlow(
 
       if (rawTrips < 1) continue;
 
-      // 沿最短路回溯，分配区间断面客流与换乘站客流
+      // 沿最短路回溯，分配区间断面客流（含快车跨越的多区间）与换乘站客流
       let cursor: string | null = bestDestNode;
+      let tripTransfers = 0;
       while (cursor) {
         const step = prev.get(cursor);
         if (!step) break;
@@ -480,15 +866,29 @@ export function evaluateOdNetworkFlow(
           segmentFlowsAccum[step.segmentKey] =
             (segmentFlowsAccum[step.segmentKey] ?? 0) + rawTrips;
         }
+        if (step.expressSpanKeys) {
+          for (const spanKey of step.expressSpanKeys) {
+            segmentFlowsAccum[spanKey] =
+              (segmentFlowsAccum[spanKey] ?? 0) + rawTrips;
+          }
+        }
         if (step.transferStationId && stationFlows[step.transferStationId]) {
           stationFlows[step.transferStationId].transferVolume += rawTrips;
+          tripTransfers += 1;
         }
         cursor = step.prevNode;
       }
 
       stationFlows[originId].dailyBoardings += rawTrips;
       stationFlows[destId].dailyAlightings += rawTrips;
+      ensurePairEntry(originId, destId).outbound += rawTrips;
+      ensurePairEntry(destId, originId).inbound += rawTrips;
       totalDailyRidership += rawTrips;
+      tripWeightedMinutes += bestMetroMin * rawTrips;
+      totalTransfersWeighted += tripTransfers * rawTrips;
+      if (usedThroughService) {
+        throughServiceTrips += rawTrips;
+      }
     }
   }
 
@@ -501,7 +901,7 @@ export function evaluateOdNetworkFlow(
     flow.transferShare = denom > 0 ? flow.transferVolume / denom : 0;
   }
 
-  // 汇总区间日均断面与高峰小时满载率
+  // 汇总区间日均断面与高峰小时满载率（计入大小交路与快慢车叠加运力）
   const segments: Record<string, SegmentOdFlow> = {};
   for (const [uKey, rawFlow] of Object.entries(segmentFlowsAccum)) {
     const dailySectionFlow = Math.round(rawFlow);
@@ -509,8 +909,10 @@ export function evaluateOdNetworkFlow(
     const peakHourFlow = Math.round(
       dailySectionFlow * PEAK_HOUR_SHARE * PEAK_DIRECTION_SHARE
     );
-    const trainsPerHour = 60 / Math.max(2, headwayMinutes);
-    const hourlyCapacity = trainsPerHour * TRAIN_CAPACITY_PAX;
+    const trainsPerHour =
+      segmentTrainsPerHour[uKey] ?? 60 / Math.max(1.2, headwayMinutes);
+    const capPax = segmentCapacityPax[uKey] ?? TRAIN_CAPACITY_PAX;
+    const hourlyCapacity = trainsPerHour * capPax;
     const loadFactor = hourlyCapacity > 0 ? peakHourFlow / hourlyCapacity : 0;
 
     segments[uKey] = {
@@ -521,10 +923,45 @@ export function evaluateOdNetworkFlow(
     };
   }
 
+  const avgCommuteMinutes =
+    totalDailyRidership > 0
+      ? Number((tripWeightedMinutes / totalDailyRidership).toFixed(1))
+      : 0;
+  const avgTransfersPerTrip =
+    totalDailyRidership > 0
+      ? Number((totalTransfersWeighted / totalDailyRidership).toFixed(2))
+      : 0;
+
+  const topOdPairsByStation: Record<string, StationOdPairFlow[]> = {};
+  for (const [sid, partners] of pairFlowMap.entries()) {
+    const ranked: StationOdPairFlow[] = [];
+    for (const [partnerId, rec] of partners.entries()) {
+      const outboundTrips = Math.round(rec.outbound);
+      const inboundTrips = Math.round(rec.inbound);
+      const totalTrips = outboundTrips + inboundTrips;
+      if (totalTrips <= 0) continue;
+      ranked.push({
+        partnerStationId: partnerId,
+        outboundTrips,
+        inboundTrips,
+        totalTrips,
+      });
+    }
+    ranked.sort((a, b) => b.totalTrips - a.totalTrips);
+    if (ranked.length > 0) {
+      topOdPairsByStation[sid] = ranked.slice(0, 10);
+    }
+  }
+
   return {
     stations: stationFlows,
     segments,
+    topOdPairsByStation,
     totalDailyRidership: Math.round(totalDailyRidership),
     connectedStationCount: connectedCount,
+    avgCommuteMinutes,
+    avgTransfersPerTrip,
+    throughServiceTrips: Math.round(throughServiceTrips),
+    transferStationCount,
   };
 }

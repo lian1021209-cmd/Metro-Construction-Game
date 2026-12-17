@@ -1,39 +1,51 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import { CityMissionBar } from './components/CityMissionBar';
+import { FeedbackModal } from './components/FeedbackModal';
 import { FinanceModal } from './components/FinanceModal';
 import { FloatingInspector } from './components/FloatingInspector';
 import { LeafletBlueprintMap } from './components/LeafletBlueprintMap';
 import { OnboardingGuide } from './components/OnboardingGuide';
+import { OperationGradeModal } from './components/OperationGradeModal';
 import { PlanningToolDock } from './components/PlanningToolDock';
 import { SaveShareModal } from './components/SaveShareModal';
+import { StartScreen } from './components/StartScreen';
 import { TopToolbar } from './components/TopToolbar';
-import { BASEMAP_SOURCES } from './data/defaultBlueprint';
+import { BASEMAP_SOURCES, CITY_PRESETS } from './data/defaultBlueprint';
 import { useCityMissions } from './hooks/useCityMissions';
 import { useMetroStore } from './hooks/useMetroStore';
 import { useSimClock } from './hooks/useSimClock';
 import { useViewport } from './hooks/useViewport';
 import type {
   CityPresetId,
+  CustomCityLocation,
+  DepotTier,
+  EconomyMode,
   EditorToolMode,
   GeoPoint,
+  RealismConfig,
   SegmentOperationStatus,
 } from './types/metro';
 import { exportCleanBlueprintPng } from './utils/exportBlueprintPng';
+import { evaluateOperationGrade } from './utils/operationGrade';
 import { computeStationWaitingMetrics } from './utils/trainSimulation';
 
 export default function App() {
   const {
     cityPreset,
+    customCity,
     switchCityPreset,
+    startNewSession,
     basemapId,
     setBasemapId,
     stations,
+    depots,
     lines,
     activeLineId,
     setActiveLineId,
     economyMode,
     setEconomyMode,
+    realism,
     fundsYi,
     constructionLedger,
     budgetAlert,
@@ -54,19 +66,32 @@ export default function App() {
     setInspectorCollapsed,
     snapToGrid,
     setSnapToGrid,
+    mapViewMode,
+    setMapViewMode,
     layerVisibility,
     toggleLayerVisibility,
     odEvaluation,
     addLine,
     updateLine,
+    setLineStandard,
     deleteLine,
     addOrInsertStation,
     placeStandaloneStation,
+    placeDepot,
+    moveDepot,
+    updateDepot,
+    connectDepotToStation,
+    disconnectDepot,
+    deleteDepot,
+    upgradeStationTurnback,
+    upgradeStationTransferType,
+    toggleStationThroughService,
     connectStationsOnLine,
     eraseSegment,
     setSectionOperationStatus,
     moveStation,
     updateStation,
+    upgradeLineStationsPlatformLength,
     regenerateStationCandidates,
     ensureStationCandidates,
     deleteStation,
@@ -87,6 +112,7 @@ export default function App() {
     zoomIn,
     zoomOut,
     flyToCity,
+    flyToLocation,
   } = useViewport(cityPreset);
 
   const {
@@ -98,12 +124,16 @@ export default function App() {
     simDay,
     timePeriod,
     resetClock,
-  } = useSimClock();
+  } = useSimClock(realism.peakTideFlow);
 
+  const [startScreenOpen, setStartScreenOpen] = useState(true);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [financeModalOpen, setFinanceModalOpen] = useState(false);
+  const [gradeModalOpen, setGradeModalOpen] = useState(false);
   const [saveShareModalOpen, setSaveShareModalOpen] = useState(false);
   const [screenshotMode, setScreenshotMode] = useState(false);
   const [toolMode, setToolMode] = useState<EditorToolMode>('select');
+  const [depotBuildTier, setDepotBuildTier] = useState<DepotTier>('depot');
   const [brushBuildStatus, setBrushBuildStatus] =
     useState<SegmentOperationStatus>('operational');
   const [statusToast, setStatusToast] = useState<string | null>(null);
@@ -128,8 +158,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    accrueOperatingMinute(displayMinute, timePeriod.hhmm);
-  }, [accrueOperatingMinute, displayMinute, timePeriod.hhmm]);
+    if (customCity) {
+      flyToLocation(customCity.center, 12, false);
+    }
+    // 仅在首次挂载还原自定义城市草稿视角
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    accrueOperatingMinute(displayMinute, timePeriod.hhmm, simDay);
+  }, [accrueOperatingMinute, displayMinute, simDay, timePeriod.hhmm]);
 
   useEffect(() => {
     if (!budgetAlert) return;
@@ -164,6 +202,7 @@ export default function App() {
       else if (e.key === '2') setToolMode('build-station');
       else if (e.key === '3') setToolMode('draw-line');
       else if (e.key === '4') setToolMode('erase');
+      else if (e.key === '5') setToolMode('build-depot');
       else if (e.key === 'Escape') {
         setToolMode((curr) => {
           if (curr !== 'select') return 'select';
@@ -178,8 +217,15 @@ export default function App() {
 
   const baseStationWaiting = useMemo(
     () =>
-      computeStationWaitingMetrics(lines, stations, odEvaluation, displayMinute),
-    [displayMinute, lines, odEvaluation, stations]
+      computeStationWaitingMetrics(
+        lines,
+        stations,
+        odEvaluation,
+        displayMinute,
+        realism,
+        depots
+      ),
+    [depots, displayMinute, lines, odEvaluation, realism, stations]
   );
 
   const {
@@ -192,9 +238,12 @@ export default function App() {
     todayHealthStatus,
   } = useCityMissions({
     cityPreset,
+    isCustomCity: Boolean(customCity),
     networkEpoch,
     lines,
     stations,
+    depots,
+    realism,
     odEvaluation,
     dailyFinance,
     baseStationWaiting,
@@ -204,10 +253,51 @@ export default function App() {
     onGrantFundsYi: grantFundsYi,
   });
 
+  const operationGradeReport = useMemo(
+    () =>
+      evaluateOperationGrade({
+        lines,
+        stations,
+        odEvaluation,
+        dailyFinance,
+        stationWaiting: effectiveStationWaiting,
+        cityPreset,
+        isCustomCity: Boolean(customCity),
+        cityReputation: gameplayState.cityReputation ?? 78,
+      }),
+    [
+      cityPreset,
+      customCity,
+      dailyFinance,
+      effectiveStationWaiting,
+      gameplayState.cityReputation,
+      lines,
+      odEvaluation,
+      stations,
+    ]
+  );
+
   const handleSelectCity = (targetCity: CityPresetId) => {
     switchCityPreset(targetCity);
     resetClock();
     flyToCity(targetCity, false);
+  };
+
+  const handleStartSession = (opts: {
+    cityPreset: CityPresetId;
+    customCity?: CustomCityLocation | null;
+    economyMode: EconomyMode;
+    realism: RealismConfig;
+    blankCanvas?: boolean;
+  }) => {
+    startNewSession(opts);
+    resetClock();
+    if (opts.customCity) {
+      flyToLocation(opts.customCity.center, 12, false);
+    } else {
+      flyToCity(opts.cityPreset, false);
+    }
+    setStartScreenOpen(false);
   };
 
   const handleResetStarter = () => {
@@ -248,7 +338,12 @@ export default function App() {
     const snap = loadSaveSlot(slotId);
     if (snap) {
       resetClock();
-      flyToCity(snap.cityPreset, false);
+      if (snap.customCity) {
+        flyToLocation(snap.customCity.center, 12, false);
+      } else {
+        flyToCity(snap.cityPreset, false);
+      }
+      setStartScreenOpen(false);
       setStatusToast('已读取本地存档并恢复路网进度');
     }
   };
@@ -257,7 +352,12 @@ export default function App() {
     const res = importBlueprintJson(rawText);
     if (res.ok && res.snapshot) {
       resetClock();
-      flyToCity(res.snapshot.cityPreset, false);
+      if (res.snapshot.customCity) {
+        flyToLocation(res.snapshot.customCity.center, 12, false);
+      } else {
+        flyToCity(res.snapshot.cityPreset, false);
+      }
+      setStartScreenOpen(false);
       setStatusToast('已成功导入共享 JSON 蓝图');
     }
     return { ok: res.ok, error: res.error };
@@ -268,7 +368,9 @@ export default function App() {
     if (!map || screenshotMode) return;
 
     setFinanceModalOpen(false);
+    setGradeModalOpen(false);
     setSaveShareModalOpen(false);
+    setFeedbackModalOpen(false);
     setScreenshotMode(true);
 
     try {
@@ -280,9 +382,11 @@ export default function App() {
       const result = await exportCleanBlueprintPng({
         map,
         cityPreset,
+        customCity,
         basemapMeta,
         lines,
         stations,
+        depots,
         layerVisibility,
         getVectorCanvas: vectorCanvasGetterRef.current ?? undefined,
       });
@@ -296,12 +400,18 @@ export default function App() {
     }
   };
 
+  const currentCityLabel = customCity
+    ? customCity.name
+    : CITY_PRESETS[cityPreset].name;
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-white text-slate-900">
       {!screenshotMode && (
         <TopToolbar
           cityPreset={cityPreset}
+          customCity={customCity}
           onSelectCity={handleSelectCity}
+          onOpenStartScreen={() => setStartScreenOpen(true)}
           basemapId={basemapId}
           onSelectBasemap={setBasemapId}
           lines={lines}
@@ -309,13 +419,19 @@ export default function App() {
           stationCount={Object.keys(stations).length}
           onSelectActiveLine={(lineId) => setActiveLineId(lineId || null)}
           onAddLine={addLine}
+          mapViewMode={mapViewMode}
+          onChangeMapViewMode={setMapViewMode}
           layerVisibility={layerVisibility}
           onToggleLayer={toggleLayerVisibility}
           snapToGrid={snapToGrid}
           onToggleSnapToGrid={() => setSnapToGrid((v) => !v)}
           onZoomIn={zoomIn}
           onZoomOut={zoomOut}
-          onResetView={() => flyToCity(cityPreset, false)}
+          onResetView={() =>
+            customCity
+              ? flyToLocation(customCity.center, 12, false)
+              : flyToCity(cityPreset, false)
+          }
           onResetStarter={handleResetStarter}
           onClearNetwork={handleClearNetwork}
           simSpeed={simSpeed}
@@ -328,6 +444,7 @@ export default function App() {
           dailyNetWan={dailyFinance.dailyNetWan}
           onOpenFinanceModal={() => setFinanceModalOpen(true)}
           onOpenSaveShareModal={() => setSaveShareModalOpen(true)}
+          onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
           onExportScreenshot={() => void handleExportScreenshot()}
           isExportingScreenshot={screenshotMode}
         >
@@ -335,6 +452,10 @@ export default function App() {
             stage={gameplayState.stage}
             simDay={simDay}
             operationScore={gameplayState.operationScore}
+            cityReputation={gameplayState.cityReputation ?? 78}
+            operationGrade={operationGradeReport.grade}
+            operationGradeScore={operationGradeReport.overallScore}
+            onOpenGradeModal={() => setGradeModalOpen(true)}
             economyMode={economyMode}
             missionEvaluations={missionEvaluations}
             claimedMissionIds={claimedMissionIds}
@@ -421,6 +542,8 @@ export default function App() {
       <main className="h-full w-full">
         <LeafletBlueprintMap
           cityPreset={cityPreset}
+          customCity={customCity}
+          realism={realism}
           basemapId={basemapId}
           onChangeBasemap={setBasemapId}
           initialCenter={viewport.center}
@@ -430,14 +553,20 @@ export default function App() {
           onAttachVectorCanvas={attachVectorCanvas}
           onSyncFromMap={syncFromMap}
           stations={stations}
+          depots={depots}
           lines={lines}
           activeLineId={activeLineId}
           toolMode={toolMode}
+          depotBuildTier={depotBuildTier}
           brushBuildStatus={brushBuildStatus}
           selection={selection}
           onSelect={selectTarget}
           onAddOrInsertStation={addOrInsertStation}
           onPlaceStandaloneStation={placeStandaloneStation}
+          onPlaceDepot={placeDepot}
+          onMoveDepot={moveDepot}
+          onDeleteDepot={deleteDepot}
+          onConnectDepotToStation={connectDepotToStation}
           onConnectStations={connectStationsOnLine}
           onEraseSegment={handleEraseSegment}
           onToolFeedback={setStatusToast}
@@ -445,6 +574,8 @@ export default function App() {
           onDeleteStation={deleteStation}
           onUpdateSegmentMeta={updateSegmentMeta}
           layerVisibility={layerVisibility}
+          mapViewMode={mapViewMode}
+          odEvaluation={odEvaluation}
           simSpeed={simSpeed}
           simMinutesRef={simMinutesRef}
           stationWaiting={effectiveStationWaiting}
@@ -460,6 +591,9 @@ export default function App() {
           activeLineId={activeLineId}
           onSelectActiveLine={(lineId) => setActiveLineId(lineId || null)}
           onAddLine={addLine}
+          onSelectLineStandard={setLineStandard}
+          depotBuildTier={depotBuildTier}
+          onChangeDepotBuildTier={setDepotBuildTier}
           brushBuildStatus={brushBuildStatus}
           onChangeBrushBuildStatus={setBrushBuildStatus}
         />
@@ -468,24 +602,39 @@ export default function App() {
       {!screenshotMode && (
         <FloatingInspector
           cityPreset={cityPreset}
+          customCity={customCity}
+          realism={realism}
           selection={selection}
           collapsed={inspectorCollapsed}
           onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
           onClose={() => selectTarget(null)}
+          onSelectTarget={selectTarget}
           stations={stations}
+          depots={depots}
           lines={lines}
           odEvaluation={odEvaluation}
           stationWaiting={effectiveStationWaiting}
           onUpdateStation={updateStation}
+          onUpgradeStationTurnback={upgradeStationTurnback}
+          onUpgradeStationTransferType={upgradeStationTransferType}
+          onToggleThroughService={toggleStationThroughService}
+          onUpgradeLineStationsPlatformLength={
+            upgradeLineStationsPlatformLength
+          }
           onRegenerateCandidates={regenerateStationCandidates}
           onEnsureCandidates={ensureStationCandidates}
           onDeleteStation={deleteStation}
           onUpdateLine={updateLine}
+          onSetLineStandard={setLineStandard}
           onDeleteLine={deleteLine}
           onUpdateSegmentMeta={updateSegmentMeta}
           onSetSectionStatus={setSectionOperationStatus}
           onEraseSegment={handleEraseSegment}
           onInsertStationAt={addOrInsertStation}
+          onUpdateDepot={updateDepot}
+          onConnectDepotToStation={connectDepotToStation}
+          onDisconnectDepot={disconnectDepot}
+          onDeleteDepot={deleteDepot}
         />
       )}
 
@@ -498,6 +647,24 @@ export default function App() {
           fundsYi={fundsYi}
           dailyFinance={dailyFinance}
           constructionLedger={constructionLedger}
+        />
+      )}
+
+      {!screenshotMode && (
+        <OperationGradeModal
+          open={gradeModalOpen}
+          onClose={() => setGradeModalOpen(false)}
+          cityLabel={currentCityLabel}
+          gradeReport={operationGradeReport}
+          cityReputation={gameplayState.cityReputation ?? 78}
+          operationScore={gameplayState.operationScore}
+          odEvaluation={odEvaluation}
+          dailyFinance={dailyFinance}
+          stations={stations}
+          lines={lines}
+          completedMissionsCount={gameplayState.completedCount}
+          totalBonusEarnedYi={gameplayState.totalBonusEarnedYi}
+          onFocusStation={handleFocusEventStation}
         />
       )}
 
@@ -518,8 +685,34 @@ export default function App() {
         />
       )}
 
+      {!screenshotMode && (
+        <StartScreen
+          open={startScreenOpen}
+          onClose={() => setStartScreenOpen(false)}
+          currentCityPreset={cityPreset}
+          currentCustomCity={customCity}
+          currentEconomyMode={economyMode}
+          currentRealism={realism}
+          existingLineCount={lines.length}
+          existingStationCount={Object.keys(stations).length}
+          onPreviewLocation={(center) => flyToLocation(center, 12, false)}
+          onStartSession={handleStartSession}
+          onOpenSaveShareModal={() => setSaveShareModalOpen(true)}
+          onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
+        />
+      )}
+
+      {!screenshotMode && (
+        <FeedbackModal
+          open={feedbackModalOpen}
+          onClose={() => setFeedbackModalOpen(false)}
+          cityLabel={currentCityLabel}
+          exportSnapshot={exportBlueprintSnapshot}
+        />
+      )}
+
       <OnboardingGuide
-        visible={!screenshotMode && !onboardingDismissed}
+        visible={!screenshotMode && !startScreenOpen && !onboardingDismissed}
         shiftLeft={Boolean(selection) && !inspectorCollapsed}
         onDismiss={handleDismissOnboarding}
       />

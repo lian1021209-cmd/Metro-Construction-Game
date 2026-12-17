@@ -4,8 +4,10 @@ import type {
   CityPresetId,
   EconomyMode,
   GameplayNotice,
+  MetroDepot,
   MetroLine,
   MetroStation,
+  RealismConfig,
   SimSpeed,
 } from '../types/metro';
 import {
@@ -14,6 +16,7 @@ import {
   evaluateMissions,
   generateStageMissions,
   pickRandomSurgeEvent,
+  pickZonePairMission,
 } from '../utils/cityMissionsEngine';
 import type { DailyFinanceReport } from '../utils/economicsEngine';
 import type { NetworkOdEvaluation } from '../utils/odFlowEngine';
@@ -54,9 +57,12 @@ function loadStoredGameplay(
 
 interface UseCityMissionsArgs {
   cityPreset: CityPresetId;
+  isCustomCity?: boolean;
   networkEpoch: number;
   lines: MetroLine[];
   stations: Record<string, MetroStation>;
+  depots?: Record<string, MetroDepot>;
+  realism?: Partial<RealismConfig>;
   odEvaluation: NetworkOdEvaluation;
   dailyFinance: DailyFinanceReport;
   baseStationWaiting: Record<string, StationWaitingMetrics>;
@@ -68,9 +74,12 @@ interface UseCityMissionsArgs {
 
 export function useCityMissions({
   cityPreset,
+  isCustomCity = false,
   networkEpoch,
   lines,
   stations,
+  depots,
+  realism,
   odEvaluation,
   dailyFinance,
   baseStationWaiting,
@@ -81,9 +90,10 @@ export function useCityMissions({
 }: UseCityMissionsArgs) {
   const [gameplayState, setGameplayState] = useState<CityGameplayState>(() => {
     const stored = loadStoredGameplay(cityPreset);
-    if (stored) {
+    if (stored && !isCustomCity) {
       return {
         ...stored.state,
+        cityReputation: stored.state.cityReputation ?? 78,
         lastEvaluatedDay: Math.floor(displayTotalMinute / 1440) + 1,
         nextEventTriggerTotalMinute:
           stored.state.activeEvent ||
@@ -97,13 +107,14 @@ export function useCityMissions({
       lines,
       stations,
       odEvaluation,
-      displayTotalMinute
+      displayTotalMinute,
+      isCustomCity
     );
   });
 
   const [claimedMissionIds, setClaimedMissionIds] = useState<string[]>(() => {
     const stored = loadStoredGameplay(cityPreset);
-    return stored ? stored.claimedMissionIds : [];
+    return stored && !isCustomCity ? stored.claimedMissionIds : [];
   });
 
   const [gameplayNotice, setGameplayNotice] = useState<GameplayNotice | null>(
@@ -127,6 +138,8 @@ export function useCityMissions({
   economyModeRef.current = economyMode;
   const onGrantFundsRef = useRef(onGrantFundsYi);
   onGrantFundsRef.current = onGrantFundsYi;
+  const claimedIdsRef = useRef<string[]>(claimedMissionIds);
+  claimedIdsRef.current = claimedMissionIds;
 
   const pushNotice = useCallback(
     (tone: GameplayNotice['tone'], text: string) => {
@@ -176,10 +189,11 @@ export function useCityMissions({
         linesRef.current,
         stationsRef.current,
         odEvalRef.current,
-        displayTotalMinute
+        displayTotalMinute,
+        isCustomCity
       )
     );
-  }, [cityPreset, displayTotalMinute, networkEpoch]);
+  }, [cityPreset, displayTotalMinute, isCustomCity, networkEpoch]);
 
   // 持久化当前委托与评分进度
   useEffect(() => {
@@ -201,9 +215,11 @@ export function useCityMissions({
         baseStationWaiting,
         gameplayState.activeEvent,
         lines,
-        stations
+        stations,
+        depots,
+        realism
       ),
-    [baseStationWaiting, gameplayState.activeEvent, lines, stations]
+    [baseStationWaiting, depots, gameplayState.activeEvent, lines, realism, stations]
   );
 
   const effectiveWaitingRef = useRef(effectiveStationWaiting);
@@ -240,12 +256,14 @@ export function useCityMissions({
     if (newlyCompleted.length > 0) {
       let addFunds = 0;
       let addScore = 0;
+      let addRep = 0;
       const newIds: string[] = [];
 
       for (const ev of newlyCompleted) {
         newIds.push(ev.mission.id);
         addFunds += ev.mission.rewardYi;
         addScore += ev.mission.scoreBonus;
+        addRep += ev.mission.reputationBonus ?? 3;
       }
 
       if (addFunds > 0) {
@@ -256,6 +274,10 @@ export function useCityMissions({
       setGameplayState((prev) => ({
         ...prev,
         operationScore: Math.max(0, Math.min(100, prev.operationScore + addScore)),
+        cityReputation: Math.max(
+          0,
+          Math.min(100, (prev.cityReputation ?? 78) + addRep)
+        ),
         completedCount: prev.completedCount + newlyCompleted.length,
         totalBonusEarnedYi: Number(
           (prev.totalBonusEarnedYi + addFunds).toFixed(2)
@@ -265,8 +287,8 @@ export function useCityMissions({
       const firstTitle = newlyCompleted[0].mission.title;
       const rewardText =
         economyModeRef.current === 'business'
-          ? `专款奖励 +¥${addFunds.toFixed(2)} 亿元`
-          : `运营评分 +${addScore}`;
+          ? `专款奖励 +¥${addFunds.toFixed(2)} 亿元 · 城市声望 +${addRep}`
+          : `运营评分 +${addScore} · 城市声望 +${addRep}`;
       pushNotice(
         'success',
         newlyCompleted.length > 1
@@ -285,6 +307,7 @@ export function useCityMissions({
 
     if (allStageDone && stageAdvanceTimerRef.current === null) {
       const finishedStage = gameplayState.stage;
+      const currentDay = Math.floor(displayTotalMinute / 1440) + 1;
       stageAdvanceTimerRef.current = window.setTimeout(() => {
         stageAdvanceTimerRef.current = null;
         const nextStage = finishedStage + 1;
@@ -293,7 +316,9 @@ export function useCityMissions({
           nextStage,
           linesRef.current,
           stationsRef.current,
-          odEvalRef.current
+          odEvalRef.current,
+          isCustomCity,
+          currentDay
         );
         setClaimedMissionIds([]);
         setGameplayState((prev) => ({
@@ -312,6 +337,7 @@ export function useCityMissions({
     cityPreset,
     claimedMissionIds,
     gameplayState.stage,
+    isCustomCity,
     missionEvaluations,
     pushNotice,
   ]);
@@ -333,7 +359,7 @@ export function useCityMissions({
     setGameplayState((prev) => {
       let next = { ...prev };
 
-      // 1. 跨日考核：正收益且全网站台无爆满
+      // 1. 跨日考核：正收益且全网站台无爆满 + 检查限时委托是否逾期
       if (currentDay > prev.lastEvaluatedDay) {
         const hasOverload = Object.values(effectiveWaitingRef.current).some(
           (w) => w.status === 'overloaded'
@@ -348,6 +374,58 @@ export function useCityMissions({
           next.stableProfitStreakDays = 0;
         }
         next.lastEvaluatedDay = currentDay;
+
+        const claimedSet = new Set(claimedIdsRef.current);
+        let expiredMissionTitle: string | null = null;
+        const refreshedMissions = prev.missions.map((m) => {
+          if (
+            m.deadlineDay &&
+            currentDay > m.deadlineDay &&
+            !claimedSet.has(m.id)
+          ) {
+            expiredMissionTitle = m.title;
+            const exclude = new Set<string>();
+            if (m.zoneA && m.zoneB) {
+              exclude.add(`${m.zoneA.id}::${m.zoneB.id}`);
+            }
+            const replacement =
+              !isCustomCity && m.kind === 'connect_zones'
+                ? pickZonePairMission(
+                    cityPreset,
+                    prev.stage,
+                    linesRef.current,
+                    stationsRef.current,
+                    exclude,
+                    currentDay
+                  ) ??
+                  pickZonePairMission(
+                    cityPreset,
+                    prev.stage,
+                    linesRef.current,
+                    stationsRef.current,
+                    new Set(),
+                    currentDay
+                  )
+                : null;
+            return (
+              replacement ?? {
+                ...m,
+                deadlineDay: currentDay + 3,
+                subtitle: `已宽限延期至第 ${currentDay + 3} 日前达成`,
+              }
+            );
+          }
+          return m;
+        });
+
+        if (expiredMissionTitle) {
+          next.missions = refreshedMissions;
+          next.cityReputation = Math.max(0, (next.cityReputation ?? 78) - 3);
+          pendingNotice = {
+            tone: 'warning',
+            text: `限时委托「${expiredMissionTitle}」已逾期（城市声望 -3），已重新发布新走廊目标`,
+          };
+        }
       }
 
       // 2. 进行中的突发事件跟踪与结束结算
@@ -361,12 +439,20 @@ export function useCityMissions({
             evt.overloadedMinutes += deltaMins;
           }
 
-          if (evt.overloadedMinutes >= 45 && !evt.severePenaltyApplied) {
+          if (
+            economyModeRef.current !== 'sandbox' &&
+            evt.overloadedMinutes >= 45 &&
+            !evt.severePenaltyApplied
+          ) {
             evt.severePenaltyApplied = true;
             next.operationScore = Math.max(0, next.operationScore - 6);
+            next.cityReputation = Math.max(
+              0,
+              (next.cityReputation ?? 78) - 5
+            );
             pendingNotice = {
               tone: 'danger',
-              text: `「${evt.stationName}」站台长期严重超载！运营评分 -6 分，请加密发车间隔或加开列车`,
+              text: `「${evt.stationName}」站台长期严重超载！运营评分 -6 · 城市声望 -5，请加密发车、加开小交路或启用快车`,
             };
           }
 
@@ -378,14 +464,18 @@ export function useCityMissions({
                 100,
                 next.operationScore + evt.scoreBonus
               );
+              next.cityReputation = Math.min(
+                100,
+                (next.cityReputation ?? 78) + 3
+              );
               next.totalBonusEarnedYi = Number(
                 (next.totalBonusEarnedYi + evt.bonusYi).toFixed(2)
               );
               pendingNotice = {
                 tone: 'success',
-                text: `「${evt.title}」疏散成功！客流平稳消化，奖励 +¥${evt.bonusYi.toFixed(
+                text: `「${evt.title}」疏散成功！奖励 +¥${evt.bonusYi.toFixed(
                   2
-                )} 亿元，运营评分 +${evt.scoreBonus}`,
+                )} 亿元 · 运营评分 +${evt.scoreBonus} · 声望 +3`,
               };
             } else {
               pendingNotice = {
@@ -405,7 +495,10 @@ export function useCityMissions({
             next.activeEvent = evt;
           }
         }
-      } else if (displayTotalMinute >= prev.nextEventTriggerTotalMinute) {
+      } else if (
+        economyModeRef.current !== 'sandbox' &&
+        displayTotalMinute >= prev.nextEventTriggerTotalMinute
+      ) {
         const spawned = pickRandomSurgeEvent(
           linesRef.current,
           stationsRef.current,

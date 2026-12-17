@@ -39,28 +39,40 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
     mapRef.current?.zoomOut();
   }, []);
 
-  const flyToCity = useCallback((cityId: CityPresetId, useGcj02 = false) => {
-    const target = CITY_PRESETS[cityId];
-    const displayCenter = useGcj02 ? wgs84ToGcj02(target.center) : target.center;
-    const swWgs: GeoPoint = {
-      lat: target.center.lat - CITY_BOUNDS_DELTA.lat,
-      lng: target.center.lng - CITY_BOUNDS_DELTA.lng,
-    };
-    const neWgs: GeoPoint = {
-      lat: target.center.lat + CITY_BOUNDS_DELTA.lat,
-      lng: target.center.lng + CITY_BOUNDS_DELTA.lng,
-    };
-    const sw = useGcj02 ? wgs84ToGcj02(swWgs) : swWgs;
-    const ne = useGcj02 ? wgs84ToGcj02(neWgs) : neWgs;
+  const flyToLocation = useCallback(
+    (center: GeoPoint, zoom = 12, useGcj02 = false) => {
+      const displayCenter = useGcj02 ? wgs84ToGcj02(center) : center;
+      const swWgs: GeoPoint = {
+        lat: center.lat - CITY_BOUNDS_DELTA.lat,
+        lng: center.lng - CITY_BOUNDS_DELTA.lng,
+      };
+      const neWgs: GeoPoint = {
+        lat: center.lat + CITY_BOUNDS_DELTA.lat,
+        lng: center.lng + CITY_BOUNDS_DELTA.lng,
+      };
+      const sw = useGcj02 ? wgs84ToGcj02(swWgs) : swWgs;
+      const ne = useGcj02 ? wgs84ToGcj02(neWgs) : neWgs;
 
-    setViewport({ center: target.center, zoom: target.zoom });
-    if (mapRef.current) {
-      mapRef.current.setMaxBounds(L.latLngBounds([sw.lat, sw.lng], [ne.lat, ne.lng]));
-      mapRef.current.setView([displayCenter.lat, displayCenter.lng], target.zoom, {
-        animate: false,
-      });
-    }
-  }, []);
+      setViewport({ center, zoom });
+      if (mapRef.current) {
+        mapRef.current.setMaxBounds(
+          L.latLngBounds([sw.lat, sw.lng], [ne.lat, ne.lng])
+        );
+        mapRef.current.setView([displayCenter.lat, displayCenter.lng], zoom, {
+          animate: false,
+        });
+      }
+    },
+    []
+  );
+
+  const flyToCity = useCallback(
+    (cityId: CityPresetId, useGcj02 = false) => {
+      const target = CITY_PRESETS[cityId];
+      flyToLocation(target.center, target.zoom, useGcj02);
+    },
+    [flyToLocation]
+  );
 
   return {
     viewport,
@@ -72,5 +84,6 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
     zoomIn,
     zoomOut,
     flyToCity,
+    flyToLocation,
   };
 }

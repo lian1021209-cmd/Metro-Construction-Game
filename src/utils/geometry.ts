@@ -236,6 +236,111 @@ export function polylineLengthMeters(points: GeoPoint[]): number {
   return sum;
 }
 
+export interface CurveGeometryAnalysis {
+  minRadiusMeters: number;
+  requiredRadiusMeters: number;
+  hasSharpBend: boolean;
+  effectiveSpeedKmh: number;
+  sharpBendSurchargeRate: number;
+}
+
+function getRequiredRadiusForSpeed(speedKmh: number): number {
+  if (speedKmh >= 145) return 1300;
+  if (speedKmh >= 110) return 750;
+  if (speedKmh >= 90) return 500;
+  return 300;
+}
+
+/**
+ * 分析区间曲线的最小平面曲率半径（米），并判断在指定设计时速下是否触发急弯限速与额外工程造价
+ */
+export function analyzeSegmentCurveGeometry(
+  from: GeoPoint,
+  to: GeoPoint,
+  waypoints: GeoPoint[] | undefined,
+  designSpeedKmh: number
+): CurveGeometryAnalysis {
+  const requiredRadiusMeters = getRequiredRadiusForSpeed(designSpeedKmh);
+  if (!waypoints || waypoints.length === 0) {
+    return {
+      minRadiusMeters: Infinity,
+      requiredRadiusMeters,
+      hasSharpBend: false,
+      effectiveSpeedKmh: designSpeedKmh,
+      sharpBendSurchargeRate: 0,
+    };
+  }
+
+  const pts = sampleSegmentCurve(from, to, waypoints, 14);
+  if (pts.length < 3) {
+    return {
+      minRadiusMeters: Infinity,
+      requiredRadiusMeters,
+      hasSharpBend: false,
+      effectiveSpeedKmh: designSpeedKmh,
+      sharpBendSurchargeRate: 0,
+    };
+  }
+
+  const avgLatRad = (((from.lat + to.lat) * 0.5) * Math.PI) / 180;
+  const metersPerLat = 111320;
+  const metersPerLng = Math.max(20000, 111320 * Math.cos(avgLatRad));
+
+  let minRadiusMeters = Infinity;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const p1 = pts[i - 1];
+    const p2 = pts[i];
+    const p3 = pts[i + 1];
+
+    const ax = (p2.lng - p1.lng) * metersPerLng;
+    const ay = (p2.lat - p1.lat) * metersPerLat;
+    const bx = (p3.lng - p2.lng) * metersPerLng;
+    const by = (p3.lat - p2.lat) * metersPerLat;
+    const cx = (p3.lng - p1.lng) * metersPerLng;
+    const cy = (p3.lat - p1.lat) * metersPerLat;
+
+    const a = Math.hypot(ax, ay);
+    const b = Math.hypot(bx, by);
+    const c = Math.hypot(cx, cy);
+    const cross = Math.abs(ax * by - ay * bx);
+
+    if (a < 15 || b < 15 || c < 15 || cross < 1e-3) continue;
+    const radius = (a * b * c) / (2 * cross);
+    if (Number.isFinite(radius) && radius < minRadiusMeters) {
+      minRadiusMeters = radius;
+    }
+  }
+
+  if (!Number.isFinite(minRadiusMeters) || minRadiusMeters >= requiredRadiusMeters) {
+    return {
+      minRadiusMeters: Math.round(minRadiusMeters),
+      requiredRadiusMeters,
+      hasSharpBend: false,
+      effectiveSpeedKmh: designSpeedKmh,
+      sharpBendSurchargeRate: 0,
+    };
+  }
+
+  const ratio = Math.max(0.2, minRadiusMeters / requiredRadiusMeters);
+  const effectiveSpeedKmh = Math.max(
+    45,
+    Math.round(designSpeedKmh * Math.sqrt(ratio))
+  );
+  // 急弯导致特制减振扣件、小半径盾构/特殊轨道结构加价（10%~35%）
+  const sharpBendSurchargeRate = Math.min(
+    0.35,
+    Math.round((1 - ratio) * 0.42 * 100) / 100
+  );
+
+  return {
+    minRadiusMeters: Math.round(minRadiusMeters),
+    requiredRadiusMeters,
+    hasSharpBend: true,
+    effectiveSpeedKmh,
+    sharpBendSurchargeRate,
+  };
+}
+
 export function getOrientedWaypoints(
   waypoints: GeoPoint[] | undefined,
   storedForward: boolean

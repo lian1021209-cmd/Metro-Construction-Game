@@ -5,15 +5,18 @@ import type {
   CityMission,
   CityMissionEvaluation,
   CityPresetId,
+  MetroDepot,
   MetroLine,
   MetroStation,
   RandomSurgeEventType,
+  RealismConfig,
 } from '../types/metro';
 import { haversineDistanceMeters } from './geometry';
 import { getLineOperationalRuns } from './lineSections';
 import type { NetworkOdEvaluation } from './odFlowEngine';
 import {
-  computeLineOperationTiming,
+  computeLineSectionTimings,
+  getStationComfortCapacity,
   type StationWaitingMetrics,
 } from './trainSimulation';
 
@@ -83,6 +86,14 @@ export const CITY_LANDMARK_ZONES: Record<CityPresetId, CityLandmarkZone[]> = {
     { id: 'wh-wcz', name: '武昌火车站', center: { lat: 30.5284, lng: 114.3168 }, radiusKm: 2.6 },
     { id: 'wh-whz', name: '武汉火车站', center: { lat: 30.6069, lng: 114.4242 }, radiusKm: 3.2 },
     { id: 'wh-wjw', name: '王家湾', center: { lat: 30.5582, lng: 114.2054 }, radiusKm: 2.8 },
+  ],
+  nanjing: [
+    { id: 'nj-xjk', name: '新街口', center: { lat: 32.0419, lng: 118.7841 }, radiusKm: 2.0 },
+    { id: 'nj-njz', name: '南京站', center: { lat: 32.0869, lng: 118.7971 }, radiusKm: 2.4 },
+    { id: 'nj-njn', name: '南京南站', center: { lat: 31.9693, lng: 118.7979 }, radiusKm: 3.0 },
+    { id: 'nj-yt', name: '河西元通', center: { lat: 31.9953, lng: 118.7209 }, radiusKm: 2.6 },
+    { id: 'nj-xxk', name: '仙林中心', center: { lat: 32.1045, lng: 118.9261 }, radiusKm: 3.2 },
+    { id: 'nj-jb', name: '江北核心区', center: { lat: 32.0785, lng: 118.6788 }, radiusKm: 3.4 },
   ],
 };
 
@@ -189,12 +200,13 @@ export function computeMaxSingleLineDailyRidership(
   return best;
 }
 
-function pickZonePairMission(
+export function pickZonePairMission(
   cityPreset: CityPresetId,
   stage: number,
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
-  excludePairIds: Set<string>
+  excludePairIds: Set<string>,
+  currentDay = 1
 ): CityMission | null {
   const zones = CITY_LANDMARK_ZONES[cityPreset] ?? [];
   if (zones.length < 2) return null;
@@ -230,18 +242,21 @@ function pickZonePairMission(
   if (candidates.length === 0) return null;
   candidates.sort((x, y) => y.score - x.score);
   const chosen = candidates[0];
+  const deadlineDay = currentDay + 3;
   const rewardYi = Number(
-    Math.min(9.5, 3.2 + stage * 0.85 + chosen.distKm * 0.14).toFixed(2)
+    Math.min(10.5, 4.0 + stage * 0.85 + chosen.distKm * 0.14).toFixed(2)
   );
 
   return {
-    id: `m-zone-${stage}-${chosen.a.id}-${chosen.b.id}`,
+    id: `m-zone-${stage}-${chosen.a.id}-${chosen.b.id}-d${currentDay}`,
     stage,
     kind: 'connect_zones',
-    title: `连通「${chosen.a.name}」与「${chosen.b.name}」`,
-    subtitle: `在两片区 ${chosen.a.radiusKm}/${chosen.b.radiusKm}km 范围内设站并贯通（直连或换乘）`,
+    title: `3日内连通「${chosen.a.name}」与「${chosen.b.name}」`,
+    subtitle: `在两片区 ${chosen.a.radiusKm}/${chosen.b.radiusKm}km 范围内设站并贯通（第 ${deadlineDay} 日前达成）`,
     rewardYi,
-    scoreBonus: 4,
+    scoreBonus: 5,
+    reputationBonus: 5,
+    deadlineDay,
     zoneA: chosen.a,
     zoneB: chosen.b,
     targetValue: 1,
@@ -281,6 +296,31 @@ function pickLineRidershipMission(
     subtitle: '加密核心走廊与换乘衔接以提升单线客运吸引力',
     rewardYi,
     scoreBonus: 4,
+    reputationBonus: 4,
+    targetValue: target,
+  };
+}
+
+function pickCommuteTimeMission(
+  stage: number,
+  odEvaluation: NetworkOdEvaluation
+): CityMission {
+  const cur = odEvaluation.avgCommuteMinutes;
+  const target =
+    cur <= 0
+      ? 28
+      : Math.max(18, Math.min(32, Math.floor(cur - Math.max(1.8, cur * 0.08))));
+  const rewardYi = Number(Math.min(9.5, 3.8 + stage * 0.8).toFixed(2));
+
+  return {
+    id: `m-commute-${stage}-${target}`,
+    stage,
+    kind: 'avg_commute_time',
+    title: `将全网平均通勤时间压至 ${target} 分钟内`,
+    subtitle: '启用同台换乘、跨线贯通或大站快车缩短长途耗时',
+    rewardYi,
+    scoreBonus: 5,
+    reputationBonus: 4,
     targetValue: target,
   };
 }
@@ -295,6 +335,7 @@ function createStableStreakMission(stage: number): CityMission {
     subtitle: '维持日净收益 > 0 万元，且全网各站候车均不出现过载',
     rewardYi,
     scoreBonus: 6,
+    reputationBonus: 5,
     targetValue: 3,
   };
 }
@@ -304,31 +345,48 @@ export function generateStageMissions(
   stage: number,
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
-  odEvaluation: NetworkOdEvaluation
+  odEvaluation: NetworkOdEvaluation,
+  isCustomCity = false,
+  currentDay = 1
 ): CityMission[] {
   const list: CityMission[] = [];
   const usedPairs = new Set<string>();
 
-  const primaryZoneMission = pickZonePairMission(
-    cityPreset,
-    stage,
-    lines,
-    stations,
-    usedPairs
-  );
-  if (primaryZoneMission && primaryZoneMission.zoneA && primaryZoneMission.zoneB) {
-    usedPairs.add(`${primaryZoneMission.zoneA.id}::${primaryZoneMission.zoneB.id}`);
-    list.push(primaryZoneMission);
+  if (!isCustomCity) {
+    const primaryZoneMission = pickZonePairMission(
+      cityPreset,
+      stage,
+      lines,
+      stations,
+      usedPairs,
+      currentDay
+    );
+    if (
+      primaryZoneMission &&
+      primaryZoneMission.zoneA &&
+      primaryZoneMission.zoneB
+    ) {
+      usedPairs.add(
+        `${primaryZoneMission.zoneA.id}::${primaryZoneMission.zoneB.id}`
+      );
+      list.push(primaryZoneMission);
+    }
   }
 
-  if (stage >= 2 && stage % 2 === 0) {
+  if (stage >= 2 && stage % 3 === 2) {
+    list.push(pickCommuteTimeMission(stage, odEvaluation));
+  } else if (stage >= 2 && stage % 3 === 0) {
     list.push(createStableStreakMission(stage));
   } else {
     list.push(pickLineRidershipMission(stage, lines, stations, odEvaluation));
   }
 
   if (list.length < 2) {
-    list.push(createStableStreakMission(stage));
+    if (odEvaluation.connectedStationCount >= 4) {
+      list.push(pickCommuteTimeMission(stage, odEvaluation));
+    } else {
+      list.push(createStableStreakMission(stage));
+    }
   }
 
   return list.slice(0, 2);
@@ -388,6 +446,32 @@ export function evaluateMissions(
       };
     }
 
+    if (mission.kind === 'avg_commute_time') {
+      const avgMin = odEvaluation.avgCommuteMinutes;
+      const hasFlow =
+        odEvaluation.connectedStationCount >= 2 &&
+        odEvaluation.totalDailyRidership > 0 &&
+        avgMin > 0;
+      const completed = hasFlow && avgMin <= mission.targetValue;
+      const pctValue = completed
+        ? 100
+        : hasFlow
+        ? Math.max(
+            12,
+            Math.min(96, Math.round((mission.targetValue / avgMin) * 100))
+          )
+        : 0;
+      return {
+        mission,
+        currentValue: pctValue,
+        targetValue: 100,
+        progressLabel: hasFlow
+          ? `${avgMin.toFixed(1)} / ≤${mission.targetValue} 分`
+          : '待形成客流',
+        completed,
+      };
+    }
+
     const clampedDays = Math.min(mission.targetValue, stableProfitStreakDays);
     return {
       mission,
@@ -404,16 +488,26 @@ export function createInitialCityGameplayState(
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
   odEvaluation: NetworkOdEvaluation,
-  currentTotalMinute: number
+  currentTotalMinute: number,
+  isCustomCity = false
 ): CityGameplayState {
   const currentDay = Math.floor(currentTotalMinute / 1440) + 1;
   return {
     cityPreset,
     stage: 1,
-    missions: generateStageMissions(cityPreset, 1, lines, stations, odEvaluation),
+    missions: generateStageMissions(
+      cityPreset,
+      1,
+      lines,
+      stations,
+      odEvaluation,
+      isCustomCity,
+      currentDay
+    ),
     stableProfitStreakDays: 0,
     lastEvaluatedDay: currentDay,
     operationScore: 85,
+    cityReputation: 78,
     completedCount: 0,
     totalBonusEarnedYi: 0,
     activeEvent: null,
@@ -423,13 +517,15 @@ export function createInitialCityGameplayState(
 
 /**
  * 在不修改基础候车公式的前提下，叠加当前突发客流事件对目标车站的瞬时进站冲击。
- * 加密发车间隔或增加配车会直接降低 combinedHeadwayMin，从而快速消减滞留人群。
+ * 加密发车间隔、加开小交路或启用大站快车（停靠该站）都会直接降低 combinedHeadwayMin，从而快速消减滞留人群。
  */
 export function applySurgeEventToStationWaiting(
   baseWaiting: Record<string, StationWaitingMetrics>,
   activeEvent: ActiveSurgeEvent | null,
   lines: MetroLine[],
-  stations: Record<string, MetroStation>
+  stations: Record<string, MetroStation>,
+  depots?: Record<string, MetroDepot>,
+  realism?: Partial<RealismConfig>
 ): Record<string, StationWaitingMetrics> {
   if (!activeEvent) return baseWaiting;
   const st = stations[activeEvent.stationId];
@@ -437,18 +533,22 @@ export function applySurgeEventToStationWaiting(
   if (!st || !base) return baseWaiting;
 
   const servingTimings = lines
-    .filter((l) =>
-      getLineOperationalRuns(l, stations).some((run) =>
-        run.includes(activeEvent.stationId)
-      )
-    )
-    .map((l) => computeLineOperationTiming(l, stations))
-    .filter((t): t is NonNullable<typeof t> => t !== null);
+    .flatMap((l) => computeLineSectionTimings(l, stations, lines, realism, depots))
+    .filter((timing) => {
+      if (timing.stopStationIds && timing.stopStationIds.length > 0) {
+        return timing.stopStationIds.includes(activeEvent.stationId);
+      }
+      return timing.legs.some(
+        (leg) =>
+          leg.fromId === activeEvent.stationId ||
+          leg.toId === activeEvent.stationId
+      );
+    });
 
   if (servingTimings.length === 0) return baseWaiting;
 
   const trainsPerHourSum = servingTimings.reduce(
-    (sum, t) => sum + 60 / Math.max(1.5, t.headwayMinutes),
+    (sum, t) => sum + 60 / Math.max(1.2, t.headwayMinutes),
     0
   );
   const combinedHeadwayMin = 60 / Math.max(1, trainsPerHourSum);
@@ -456,7 +556,8 @@ export function applySurgeEventToStationWaiting(
     activeEvent.extraBoardingPerMin * combinedHeadwayMin * 0.9
   );
   const waitingPax = base.waitingPax + extraWaiting;
-  const comfortCapacity = 160 + (servingTimings.length - 1) * 70;
+  const distinctLineCount = new Set(servingTimings.map((t) => t.lineId)).size;
+  const comfortCapacity = getStationComfortCapacity(st, distinctLineCount);
   const crowdingRatio = waitingPax / comfortCapacity;
 
   const status =
@@ -525,9 +626,9 @@ export function pickRandomSurgeEvent(
   }> = [
     {
       type: 'concert_dispersal',
-      title: '体育馆演唱会散场',
+      title: '大型演唱会散场',
       makeDesc: (name) =>
-        `周边大型文体活动散场，大批观众集中涌向「${name}」进站乘车`,
+        `周边大型演唱会散场，大批观众集中涌向「${name}」进站乘车`,
       durationMinutes: 150,
       intensity: 0.19,
       bonusYi: 2.2,
@@ -544,9 +645,9 @@ export function pickRandomSurgeEvent(
     },
     {
       type: 'hsr_wave',
-      title: '高铁站集中到发',
+      title: '高铁枢纽晚点集中到达',
       makeDesc: (name) =>
-        `多趟动车组集中到站换乘，导致「${name}」短时进站客流骤增`,
+        `多趟晚点高铁动车组集中到达换乘，导致「${name}」短时客流骤增`,
       durationMinutes: 160,
       intensity: 0.21,
       bonusYi: 2.6,
@@ -569,9 +670,9 @@ export function pickRandomSurgeEvent(
     },
     {
       type: 'extreme_weather',
-      title: '极端天气地面受阻',
+      title: '暴雨导致地面交通瘫痪',
       makeDesc: (name) =>
-        `强降雨致地面公交接驳受阻，通勤客流集中转乘涌入「${name}」`,
+        `强降雨致地面公交接驳瘫痪，通勤客流集中转乘涌入「${name}」`,
       durationMinutes: 180,
       intensity: 0.18,
       bonusYi: 2.4,
@@ -593,7 +694,7 @@ export function pickRandomSurgeEvent(
     1,
     getStationLineCount(targetStation.id, lines, stations)
   );
-  const comfortCapacity = 160 + (servingCount - 1) * 70;
+  const comfortCapacity = getStationComfortCapacity(targetStation, servingCount);
   const extraBoardingPerMin = Math.round(comfortCapacity * tpl.intensity);
 
   return {

@@ -1,19 +1,31 @@
 import {
   CHINA_METRO_PALETTE,
   CITY_PRESETS,
+  DEFAULT_REALISM_CONFIG,
   normalizeBasemapId,
 } from '../data/defaultBlueprint';
 import type {
   CityPresetId,
+  CustomCityLocation,
+  DepotTier,
+  DesignSpeedKmh,
   EconomyMode,
+  LineRollingStockType,
   MetroBlueprintSnapshot,
+  MetroDepot,
   MetroLine,
   MetroSaveSlot,
   MetroStation,
   PlatformLayoutType,
+  RealismConfig,
   SegmentMeta,
+  StationTodState,
+  ThroughServicePair,
   TileBasemapId,
+  TodLevel,
   TrackAlignmentType,
+  TransferType,
+  TurnbackTrackType,
 } from '../types/metro';
 import { INITIAL_BUSINESS_FUNDS_YI } from './economicsEngine';
 
@@ -48,14 +60,17 @@ export interface MetroBlueprintJson {
   schema: typeof BLUEPRINT_SCHEMA_ID;
   exportedAt: string;
   cityPreset: CityPresetId;
+  customCity?: CustomCityLocation | null;
   basemapId?: TileBasemapId;
   activeLineId?: string | null;
   lines: MetroLine[];
   stations: Record<string, MetroStation>;
+  depots?: Record<string, MetroDepot>;
   economy?: {
     economyMode?: EconomyMode;
     fundsYi?: number;
   };
+  realism?: RealismConfig;
 }
 
 export function serializeBlueprintToJson(
@@ -74,6 +89,28 @@ export function serializeBlueprintToJson(
       },
       alignment: st.alignment,
       platformType: st.platformType,
+      ...(st.platformLengthCars === 4 || st.platformLengthCars === 8
+        ? { platformLengthCars: st.platformLengthCars }
+        : {}),
+      ...(st.turnbackType ? { turnbackType: st.turnbackType } : {}),
+      ...(st.transferType ? { transferType: st.transferType } : {}),
+      ...(st.throughServicePairs && st.throughServicePairs.length > 0
+        ? {
+            throughServicePairs: st.throughServicePairs.map((p) => ({
+              lineAId: p.lineAId,
+              lineBId: p.lineBId,
+            })),
+          }
+        : {}),
+      ...(st.todState
+        ? {
+            todState: {
+              level: st.todState.level,
+              score: Number(st.todState.score.toFixed(1)),
+              activeDays: Number(st.todState.activeDays.toFixed(2)),
+            },
+          }
+        : {}),
       ...(st.namingContext
         ? {
             namingContext: {
@@ -88,6 +125,25 @@ export function serializeBlueprintToJson(
     };
   }
 
+  const cleanDepots: Record<string, MetroDepot> = {};
+  for (const [id, dp] of Object.entries(snapshot.depots ?? {})) {
+    cleanDepots[id] = {
+      id: dp.id,
+      name: dp.name,
+      position: {
+        lat: Number(dp.position.lat.toFixed(6)),
+        lng: Number(dp.position.lng.toFixed(6)),
+      },
+      tier: dp.tier,
+      connectedStationId: dp.connectedStationId,
+      ...(dp.connectedLineId ? { connectedLineId: dp.connectedLineId } : {}),
+      ...(dp.leadWaypoints && dp.leadWaypoints.length > 0
+        ? { leadWaypoints: dp.leadWaypoints }
+        : {}),
+      ...(dp.crossesWater ? { crossesWater: true } : {}),
+    };
+  }
+
   const cleanLines: MetroLine[] = snapshot.lines.map((line) => ({
     id: line.id,
     name: line.name,
@@ -97,17 +153,38 @@ export function serializeBlueprintToJson(
       ? { sections: line.sections.map((sec) => [...sec]) }
       : {}),
     segmentMeta: { ...line.segmentMeta },
-    ...(line.operationPlan ? { operationPlan: { ...line.operationPlan } } : {}),
+    ...(line.operationPlan
+      ? {
+          operationPlan: {
+            ...line.operationPlan,
+            ...(line.operationPlan.shortTurn
+              ? { shortTurn: { ...line.operationPlan.shortTurn } }
+              : {}),
+          },
+        }
+      : {}),
   }));
 
   const doc: MetroBlueprintJson = {
     schema: BLUEPRINT_SCHEMA_ID,
     exportedAt: new Date().toISOString(),
     cityPreset: snapshot.cityPreset,
+    ...(snapshot.customCity
+      ? {
+          customCity: {
+            name: snapshot.customCity.name,
+            center: {
+              lat: Number(snapshot.customCity.center.lat.toFixed(5)),
+              lng: Number(snapshot.customCity.center.lng.toFixed(5)),
+            },
+          },
+        }
+      : {}),
     basemapId: snapshot.basemapId,
     activeLineId: snapshot.activeLineId,
     lines: cleanLines,
     stations: cleanStations,
+    ...(Object.keys(cleanDepots).length > 0 ? { depots: cleanDepots } : {}),
     ...(snapshot.economyMode
       ? {
           economy: {
@@ -119,6 +196,7 @@ export function serializeBlueprintToJson(
           },
         }
       : {}),
+    ...(snapshot.realism ? { realism: { ...snapshot.realism } } : {}),
   };
 
   return JSON.stringify(doc, null, pretty ? 2 : 0);
@@ -219,6 +297,78 @@ export function parseAndValidateBlueprintJson(
         ? (rec.namingContext as Record<string, unknown>)
         : undefined;
 
+    const platformLengthCars =
+      rec.platformLengthCars === 4 ||
+      rec.platformLengthCars === 6 ||
+      rec.platformLengthCars === 8
+        ? rec.platformLengthCars
+        : undefined;
+
+    const turnbackType: TurnbackTrackType | undefined =
+      rec.turnbackType === 'double-reversing' ||
+      rec.turnbackType === 'single-crossover'
+        ? rec.turnbackType
+        : undefined;
+
+    const transferType: TransferType | undefined =
+      rec.transferType === 'cross-platform' ||
+      rec.transferType === 'passage' ||
+      rec.transferType === 'out-of-station'
+        ? rec.transferType
+        : undefined;
+
+    const rawThrough = Array.isArray(rec.throughServicePairs)
+      ? rec.throughServicePairs
+      : [];
+    const throughServicePairs: ThroughServicePair[] = rawThrough
+      .filter(
+        (p): p is ThroughServicePair =>
+          Boolean(p) &&
+          typeof p === 'object' &&
+          typeof (p as { lineAId?: unknown }).lineAId === 'string' &&
+          typeof (p as { lineBId?: unknown }).lineBId === 'string' &&
+          (p as { lineAId: string }).lineAId.trim().length > 0 &&
+          (p as { lineBId: string }).lineBId.trim().length > 0 &&
+          (p as { lineAId: string }).lineAId !==
+            (p as { lineBId: string }).lineBId
+      )
+      .slice(0, 12)
+      .map((p) => ({
+        lineAId: p.lineAId.trim(),
+        lineBId: p.lineBId.trim(),
+      }));
+
+    const rawTod =
+      rec.todState && typeof rec.todState === 'object'
+        ? (rec.todState as Record<string, unknown>)
+        : undefined;
+    let todState: StationTodState | undefined;
+    if (
+      rawTod &&
+      typeof rawTod.score === 'number' &&
+      Number.isFinite(rawTod.score)
+    ) {
+      const clampedScore = Math.max(0, Math.min(100, Number(rawTod.score.toFixed(1))));
+      const levelNum =
+        clampedScore >= 90
+          ? 5
+          : clampedScore >= 72
+          ? 4
+          : clampedScore >= 46
+          ? 3
+          : clampedScore >= 22
+          ? 2
+          : 1;
+      todState = {
+        level: levelNum as TodLevel,
+        score: clampedScore,
+        activeDays:
+          typeof rawTod.activeDays === 'number' && Number.isFinite(rawTod.activeDays)
+            ? Math.max(0, Number(rawTod.activeDays.toFixed(2)))
+            : 0,
+      };
+    }
+
     sanitizedStations[stId] = {
       id: stId,
       name: stName,
@@ -226,6 +376,11 @@ export function parseAndValidateBlueprintJson(
       position: { lat: pos.lat, lng: pos.lng },
       alignment,
       platformType,
+      ...(platformLengthCars ? { platformLengthCars } : {}),
+      ...(turnbackType ? { turnbackType } : {}),
+      ...(transferType ? { transferType } : {}),
+      ...(throughServicePairs.length > 0 ? { throughServicePairs } : {}),
+      ...(todState ? { todState } : {}),
       ...(ctx
         ? {
             namingContext: {
@@ -251,6 +406,67 @@ export function parseAndValidateBlueprintJson(
           }
         : {}),
     };
+  }
+
+  const sanitizedDepots: Record<string, MetroDepot> = {};
+  if (obj.depots && typeof obj.depots === 'object' && !Array.isArray(obj.depots)) {
+    for (const [dKey, dItem] of Object.entries(
+      obj.depots as Record<string, unknown>
+    )) {
+      if (!dItem || typeof dItem !== 'object') continue;
+      const dRec = dItem as Record<string, unknown>;
+      const dPos = dRec.position as Record<string, unknown> | undefined;
+      if (
+        !dPos ||
+        typeof dPos.lat !== 'number' ||
+        typeof dPos.lng !== 'number' ||
+        !Number.isFinite(dPos.lat) ||
+        !Number.isFinite(dPos.lng)
+      ) {
+        continue;
+      }
+      const depotId =
+        typeof dRec.id === 'string' && dRec.id.trim() ? dRec.id.trim() : dKey;
+      const tier: DepotTier =
+        dRec.tier === 'stabling-yard' ? 'stabling-yard' : 'depot';
+      const connStation =
+        typeof dRec.connectedStationId === 'string' &&
+        sanitizedStations[dRec.connectedStationId]
+          ? dRec.connectedStationId
+          : null;
+      const rawLeadWps = Array.isArray(dRec.leadWaypoints)
+        ? dRec.leadWaypoints
+        : [];
+      const leadWaypoints = rawLeadWps
+        .filter(
+          (wp): wp is { lat: number; lng: number } =>
+            Boolean(wp) &&
+            typeof wp === 'object' &&
+            typeof (wp as { lat?: unknown }).lat === 'number' &&
+            typeof (wp as { lng?: unknown }).lng === 'number'
+        )
+        .slice(0, 10)
+        .map((wp) => ({
+          lat: Number(wp.lat.toFixed(6)),
+          lng: Number(wp.lng.toFixed(6)),
+        }));
+      sanitizedDepots[depotId] = {
+        id: depotId,
+        name: (
+          typeof dRec.name === 'string' && dRec.name.trim()
+            ? dRec.name.trim()
+            : '车辆段'
+        ).slice(0, 28),
+        position: { lat: dPos.lat, lng: dPos.lng },
+        tier,
+        connectedStationId: connStation,
+        ...(typeof dRec.connectedLineId === 'string'
+          ? { connectedLineId: dRec.connectedLineId }
+          : {}),
+        ...(leadWaypoints.length > 0 ? { leadWaypoints } : {}),
+        ...(dRec.crossesWater === true ? { crossesWater: true } : {}),
+      };
+    }
   }
 
   const sanitizedLines: MetroLine[] = [];
@@ -338,6 +554,7 @@ export function parseAndValidateBlueprintJson(
           designSpeedKmh: speed,
           ...(status ? { status } : {}),
           ...(waypoints.length > 0 ? { waypoints } : {}),
+          ...(mv.crossesWater === true ? { crossesWater: true } : {}),
         };
       }
     }
@@ -345,6 +562,47 @@ export function parseAndValidateBlueprintJson(
     let operationPlan: MetroLine['operationPlan'];
     if (rec.operationPlan && typeof rec.operationPlan === 'object') {
       const op = rec.operationPlan as Record<string, unknown>;
+      let shortTurn: NonNullable<MetroLine['operationPlan']>['shortTurn'];
+      if (op.shortTurn && typeof op.shortTurn === 'object') {
+        const stObj = op.shortTurn as Record<string, unknown>;
+        const startId =
+          typeof stObj.startStationId === 'string'
+            ? stObj.startStationId
+            : '';
+        const endId =
+          typeof stObj.endStationId === 'string' ? stObj.endStationId : '';
+        if (
+          startId &&
+          endId &&
+          sanitizedStations[startId] &&
+          sanitizedStations[endId]
+        ) {
+          const ratio =
+            stObj.ratio === '2:1' || stObj.ratio === '1:2'
+              ? stObj.ratio
+              : ('1:1' as const);
+          shortTurn = {
+            enabled: Boolean(stObj.enabled),
+            startStationId: startId,
+            endStationId: endId,
+            ratio,
+          };
+        }
+      }
+      const stock: LineRollingStockType | undefined =
+        op.rollingStockType === 'A' ||
+        op.rollingStockType === 'B' ||
+        op.rollingStockType === 'D'
+          ? op.rollingStockType
+          : undefined;
+      const defaultSpeed: DesignSpeedKmh | undefined =
+        op.defaultSpeedKmh === 80 ||
+        op.defaultSpeedKmh === 100 ||
+        op.defaultSpeedKmh === 120 ||
+        op.defaultSpeedKmh === 160
+          ? op.defaultSpeedKmh
+          : undefined;
+
       operationPlan = {
         headwayMinutes:
           typeof op.headwayMinutes === 'number' &&
@@ -359,6 +617,10 @@ export function parseAndValidateBlueprintJson(
           typeof op.trainFormation === 'string' && op.trainFormation.trim()
             ? op.trainFormation.trim().slice(0, 12)
             : '6B',
+        ...(stock ? { rollingStockType: stock } : {}),
+        ...(defaultSpeed ? { defaultSpeedKmh: defaultSpeed } : {}),
+        ...(shortTurn ? { shortTurn } : {}),
+        ...(op.expressMode === true ? { expressMode: true } : {}),
       };
     }
 
@@ -377,6 +639,16 @@ export function parseAndValidateBlueprintJson(
       ...(operationPlan ? { operationPlan } : {}),
     });
   });
+
+  const validLineIds = new Set(sanitizedLines.map((l) => l.id));
+  for (const st of Object.values(sanitizedStations)) {
+    if (!st.throughServicePairs?.length) continue;
+    const cleaned = st.throughServicePairs.filter(
+      (p) => validLineIds.has(p.lineAId) && validLineIds.has(p.lineBId)
+    );
+    if (cleaned.length > 0) st.throughServicePairs = cleaned;
+    else delete st.throughServicePairs;
+  }
 
   if (Object.keys(sanitizedStations).length === 0 && sanitizedLines.length === 0) {
     return {
@@ -425,21 +697,71 @@ export function parseAndValidateBlueprintJson(
       ? (obj.economy as Record<string, unknown>)
       : undefined;
   const economyMode: EconomyMode =
-    econObj?.economyMode === 'sandbox' ? 'sandbox' : 'business';
+    econObj?.economyMode === 'sandbox'
+      ? 'sandbox'
+      : econObj?.economyMode === 'planner'
+      ? 'planner'
+      : 'business';
   const fundsYi =
     typeof econObj?.fundsYi === 'number' && Number.isFinite(econObj.fundsYi)
       ? econObj.fundsYi
       : INITIAL_BUSINESS_FUNDS_YI;
 
+  let customCity: CustomCityLocation | null = null;
+  if (obj.customCity && typeof obj.customCity === 'object') {
+    const cc = obj.customCity as Record<string, unknown>;
+    const ccPos = cc.center as Record<string, unknown> | undefined;
+    if (
+      typeof cc.name === 'string' &&
+      cc.name.trim() &&
+      ccPos &&
+      typeof ccPos.lat === 'number' &&
+      typeof ccPos.lng === 'number' &&
+      Number.isFinite(ccPos.lat) &&
+      Number.isFinite(ccPos.lng)
+    ) {
+      customCity = {
+        name: cc.name.trim().slice(0, 24),
+        center: { lat: ccPos.lat, lng: ccPos.lng },
+      };
+    }
+  }
+
+  const rawRealism =
+    obj.realism && typeof obj.realism === 'object'
+      ? (obj.realism as Record<string, unknown>)
+      : undefined;
+  const realism: RealismConfig = {
+    waterCrossingPenalty:
+      typeof rawRealism?.waterCrossingPenalty === 'boolean'
+        ? rawRealism.waterCrossingPenalty
+        : DEFAULT_REALISM_CONFIG.waterCrossingPenalty,
+    peakTideFlow:
+      typeof rawRealism?.peakTideFlow === 'boolean'
+        ? rawRealism.peakTideFlow
+        : DEFAULT_REALISM_CONFIG.peakTideFlow,
+    formationPlatformLimit:
+      typeof rawRealism?.formationPlatformLimit === 'boolean'
+        ? rawRealism.formationPlatformLimit
+        : DEFAULT_REALISM_CONFIG.formationPlatformLimit,
+    todGrowthEnabled:
+      typeof rawRealism?.todGrowthEnabled === 'boolean'
+        ? rawRealism.todGrowthEnabled
+        : DEFAULT_REALISM_CONFIG.todGrowthEnabled,
+  };
+
   return {
     ok: true,
     snapshot: {
       cityPreset,
+      customCity,
       basemapId,
       stations: sanitizedStations,
+      depots: sanitizedDepots,
       lines: sanitizedLines,
       activeLineId,
       economyMode,
+      realism,
       fundsYi,
       constructionLedger: [],
     },
