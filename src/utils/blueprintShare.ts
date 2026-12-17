@@ -609,6 +609,24 @@ export function parseAndValidateBlueprintJson(
           Number.isFinite(op.headwayMinutes)
             ? Math.max(1.5, Math.min(30, op.headwayMinutes))
             : null,
+        ...(typeof op.peakHeadwayMinutes === 'number' &&
+        Number.isFinite(op.peakHeadwayMinutes)
+          ? {
+              peakHeadwayMinutes: Math.max(
+                1.5,
+                Math.min(30, op.peakHeadwayMinutes)
+              ),
+            }
+          : {}),
+        ...(typeof op.offPeakHeadwayMinutes === 'number' &&
+        Number.isFinite(op.offPeakHeadwayMinutes)
+          ? {
+              offPeakHeadwayMinutes: Math.max(
+                1.5,
+                Math.min(30, op.offPeakHeadwayMinutes)
+              ),
+            }
+          : {}),
         fleetCount:
           typeof op.fleetCount === 'number' && Number.isFinite(op.fleetCount)
             ? Math.max(1, Math.min(40, Math.round(op.fleetCount)))

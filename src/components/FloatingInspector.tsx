@@ -1,12 +1,19 @@
 import React from 'react';
 import {
+  ArrowRight,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
+  MapPin,
   Minus,
+  Navigation,
   Plus,
   RefreshCw,
   Scissors,
+  TrainFront,
   Trash2,
+  Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import { CHINA_METRO_PALETTE, CITY_PRESETS } from '../data/defaultBlueprint';
@@ -18,20 +25,29 @@ import type {
   DesignSpeedKmh,
   GeoPoint,
   LineRollingStockType,
+  LiveTrainTelemetry,
   MetroDepot,
   MetroLine,
   MetroStation,
   PlatformLayoutType,
   RealismConfig,
+  SegmentFault,
   SegmentMeta,
   SegmentOperationStatus,
   SelectionTarget,
   ShortTurnRatio,
   TrackAlignmentType,
+  TrackedPassengerLiveState,
+  TrackedPassengerPlan,
   TrainFormationCode,
   TransferType,
+  TripPurpose,
   TurnbackTrackType,
 } from '../types/metro';
+import {
+  findParallelLineForFault,
+  findShortTurnBypassForFault,
+} from '../utils/achievementsAndReports';
 import {
   computeOperationalLineIdsByStation,
   getLineScheduleTags,
@@ -92,6 +108,10 @@ import {
   undirectedSegmentKey,
 } from '../utils/odFlowEngine';
 import {
+  buildStationSampledPassengers,
+  computeStationTopDestinations,
+} from '../utils/passengerTracking';
+import {
   getStationTodMultiplier,
   getStationTodState,
   TOD_LEVEL_SPECS,
@@ -99,12 +119,23 @@ import {
 import {
   computeLineOperationTiming,
   computeLineSectionTimings,
+  findActiveFaultOnSpan,
+  resolveLineHeadwayForPeriod,
+  type SimPeriodLabel,
   type StationWaitingMetrics,
+  type TimePeriodInfo,
 } from '../utils/trainSimulation';
 
 function formatPax(value: number): string {
   return Math.round(value).toLocaleString('zh-CN');
 }
+
+const PURPOSE_BADGE_CLASS: Record<TripPurpose, string> = {
+  通勤: 'border-sky-200 bg-sky-50 text-sky-700',
+  高鐵接駁: 'border-violet-200 bg-violet-50 text-violet-700',
+  商業消費: 'border-amber-200 bg-amber-50 text-amber-800',
+  返家: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+};
 
 interface FloatingInspectorProps {
   cityPreset: CityPresetId;
@@ -120,6 +151,22 @@ interface FloatingInspectorProps {
   lines: MetroLine[];
   odEvaluation: NetworkOdEvaluation;
   stationWaiting: Record<string, StationWaitingMetrics>;
+  timePeriod?: TimePeriodInfo;
+  displayTotalMinute?: number;
+  trackedPassenger?: TrackedPassengerPlan | null;
+  trackedPassengerState?: TrackedPassengerLiveState | null;
+  onTrackRandomPassenger?: (
+    originStationId: string,
+    preferredDestId?: string
+  ) => void;
+  onSelectTrackedPassengerPlan?: (plan: TrackedPassengerPlan) => void;
+  onClearTrackedPassenger?: () => void;
+  liveTrainTelemetry?: LiveTrainTelemetry | null;
+  segmentWear?: Record<string, number>;
+  activeFaults?: SegmentFault[];
+  onRepairFault?: (faultId: string) => void;
+  onDispatchShortTurnBypass?: (faultId: string) => void;
+  onBoostParallelLine?: (faultId: string) => void;
   onUpdateStation: (stationId: string, patch: Partial<MetroStation>) => void;
   onUpgradeStationTurnback?: (
     stationId: string,
@@ -205,6 +252,19 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   lines,
   odEvaluation,
   stationWaiting,
+  timePeriod,
+  displayTotalMinute = 440,
+  trackedPassenger,
+  trackedPassengerState,
+  onTrackRandomPassenger,
+  onSelectTrackedPassengerPlan,
+  onClearTrackedPassenger,
+  liveTrainTelemetry,
+  segmentWear,
+  activeFaults,
+  onRepairFault,
+  onDispatchShortTurnBypass,
+  onBoostParallelLine,
   onUpdateStation,
   onUpgradeStationTurnback,
   onUpgradeStationTransferType,
@@ -245,6 +305,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
 
   if (selection.kind === 'station' && !selectedStation) return null;
   if (selection.kind === 'depot' && !selectedDepot) return null;
+  if (selection.kind === 'train' && !liveTrainTelemetry) return null;
   if (selection.kind === 'segment' && (!selectedLine || !fromStation || !toStation)) {
     return null;
   }
@@ -256,17 +317,19 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
       ? `车站属性 · ${selectedStation.name}`
       : selection.kind === 'depot' && selectedDepot
       ? `段场属性 · ${selectedDepot.name}`
+      : selection.kind === 'train' && liveTrainTelemetry
+      ? `列车载客 · ${liveTrainTelemetry.lineName}`
       : selectedLine && fromStation && toStation
       ? `区间属性 · ${fromStation.name}—${toStation.name}`
       : '属性面板';
 
   if (collapsed) {
     return (
-      <div className="fixed top-20 right-3 z-[900]">
+      <div className="fixed top-16 right-4 z-[900]">
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200/90 bg-white/88 px-3.5 text-xs font-medium text-slate-800 shadow-md backdrop-blur-md transition-colors hover:bg-white cursor-pointer whitespace-nowrap"
+          className="mf-glass inline-flex h-9 items-center gap-2 rounded-full px-4 text-xs font-medium text-slate-800 transition-all hover:bg-white/95 cursor-pointer whitespace-nowrap"
         >
           <ChevronLeft className="h-3.5 w-3.5 text-sky-600 shrink-0" />
           <span className="max-w-[200px] truncate">{collapsedSummary}</span>
@@ -277,34 +340,36 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
 
   return (
     <aside
-      aria-label="悬浮属性面板"
-      className="fixed top-20 right-3 z-[900] flex max-h-[calc(100vh-6.5rem)] w-[348px] flex-col rounded-lg border border-slate-200/90 bg-white/88 text-slate-800 shadow-xl backdrop-blur-md transition-transform duration-150 ease-out"
+      aria-label="智慧属性抽屉"
+      className="mf-glass mf-drawer-slide fixed top-16 right-4 z-[900] flex max-h-[calc(100vh-7.5rem)] w-[348px] flex-col rounded-2xl text-slate-800"
     >
-      <div className="flex items-center justify-between gap-4 border-b border-slate-200/80 px-5 py-3.5">
-        <h2 className="text-sm font-semibold tracking-wide text-slate-900 truncate">
+      <div className="flex items-center justify-between gap-4 border-b border-slate-900/[0.06] px-5 py-3.5">
+        <h2 className="text-sm font-semibold tracking-tight text-slate-900 truncate">
           {selection.kind === 'station'
             ? '车站属性'
             : selection.kind === 'depot'
-            ? '车辆段 / 停车场属性'
-            : '区间/线段属性'}
+            ? '车辆段 / 停车场'
+            : selection.kind === 'train'
+            ? '列车实时载客与预告'
+            : '区间与线路调度'}
         </h2>
 
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={onToggleCollapse}
-            title="收起属性栏"
-            aria-label="收起属性栏"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            title="收起抽屉"
+            aria-label="收起抽屉"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-500 transition-colors hover:bg-slate-900/[0.05] hover:text-slate-900 cursor-pointer"
           >
             <ChevronRight className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={onClose}
-            title="关闭属性栏"
-            aria-label="关闭属性栏"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            title="关闭抽屉"
+            aria-label="关闭抽屉"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-slate-500 transition-colors hover:bg-slate-900/[0.05] hover:text-slate-900 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -312,6 +377,28 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5 text-xs">
+        {trackedPassenger &&
+          trackedPassengerState &&
+          (selection.kind !== 'station' ||
+            selection.stationId !== trackedPassenger.originId) && (
+            <TrackedPassengerLiveCard
+              plan={trackedPassenger}
+              liveState={trackedPassengerState}
+              onSelectTarget={onSelectTarget}
+              onTrackAnother={() =>
+                onTrackRandomPassenger?.(trackedPassenger.originId)
+              }
+              onClear={onClearTrackedPassenger}
+            />
+          )}
+
+        {selection.kind === 'train' && liveTrainTelemetry && (
+          <TrainInspectorBody
+            telemetry={liveTrainTelemetry}
+            onSelectTarget={onSelectTarget}
+          />
+        )}
+
         {selection.kind === 'station' && selectedStation && (
           <StationInspectorBody
             station={selectedStation}
@@ -319,6 +406,16 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             depots={depots}
             lines={lines}
             realism={realism}
+            odEvaluation={odEvaluation}
+            allStationWaiting={stationWaiting}
+            periodLabel={timePeriod?.periodLabel ?? '平峰'}
+            displayTotalMinute={displayTotalMinute}
+            activeFaults={activeFaults}
+            trackedPassenger={trackedPassenger}
+            trackedPassengerState={trackedPassengerState}
+            onTrackRandomPassenger={onTrackRandomPassenger}
+            onSelectTrackedPassengerPlan={onSelectTrackedPassengerPlan}
+            onClearTrackedPassenger={onClearTrackedPassenger}
             stationFlow={odEvaluation.stations[selectedStation.id]}
             topOdPairs={odEvaluation.topOdPairsByStation[selectedStation.id]}
             waitingMetrics={stationWaiting[selectedStation.id]}
@@ -376,6 +473,27 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
                   )
                 ]
               }
+              wearPercent={
+                segmentWear?.[
+                  undirectedSegmentKey(
+                    selectedLine.id,
+                    fromStation.id,
+                    toStation.id
+                  )
+                ] ?? 0
+              }
+              activeFault={findActiveFaultOnSpan(
+                activeFaults,
+                selectedLine.id,
+                fromStation.id,
+                toStation.id
+              )}
+              activeFaults={activeFaults}
+              odEvaluation={odEvaluation}
+              timePeriod={timePeriod}
+              onRepairFault={onRepairFault}
+              onDispatchShortTurnBypass={onDispatchShortTurnBypass}
+              onBoostParallelLine={onBoostParallelLine}
               onSelectTarget={onSelectTarget}
               onUpdateLine={onUpdateLine}
               onSetLineStandard={onSetLineStandard}
@@ -406,12 +524,349 @@ const InfoRow: React.FC<InfoRowProps> = ({ label, value }) => (
   </div>
 );
 
+interface TrackedPassengerLiveCardProps {
+  plan: TrackedPassengerPlan;
+  liveState: TrackedPassengerLiveState;
+  onSelectTarget?: (target: SelectionTarget) => void;
+  onTrackAnother?: () => void;
+  onClear?: () => void;
+}
+
+const TrackedPassengerLiveCard: React.FC<TrackedPassengerLiveCardProps> = ({
+  plan,
+  liveState,
+  onSelectTarget,
+  onTrackAnother,
+  onClear,
+}) => {
+  const statusTone =
+    liveState.status === '已抵達'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+      : liveState.status === '乘車中'
+      ? 'border-sky-200 bg-sky-50 text-sky-700'
+      : liveState.status === '換乘步行中'
+      ? 'border-amber-200 bg-amber-50 text-amber-800'
+      : 'border-slate-200 bg-white text-slate-700';
+
+  const satTone =
+    plan.satisfactionLabel === '滿意'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+      : plan.satisfactionLabel === '尚可'
+      ? 'border-amber-200 bg-amber-50 text-amber-800'
+      : 'border-rose-200 bg-rose-50 text-rose-700';
+
+  const usedThrough = plan.legs.some((l) => l.isThroughService);
+
+  return (
+    <div className="rounded-md border border-sky-300/90 bg-sky-50/55 p-3 space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Crosshair className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+          <span className="font-semibold text-slate-900 truncate">
+            {plan.personaLabel}
+          </span>
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 ${
+              PURPOSE_BADGE_CLASS[plan.purpose]
+            }`}
+          >
+            {plan.purpose}
+          </span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          {onTrackAnother && (
+            <button
+              type="button"
+              onClick={onTrackAnother}
+              title="换一位乘客"
+              className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              换一位
+            </button>
+          )}
+          {onClear && (
+            <button
+              type="button"
+              onClick={onClear}
+              title="取消追踪"
+              className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              结束
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1 text-[11px] font-medium text-slate-800">
+        <button
+          type="button"
+          onClick={() =>
+            onSelectTarget?.({ kind: 'station', stationId: plan.originId })
+          }
+          className="rounded bg-white px-1.5 py-0.5 border border-slate-200 hover:border-sky-300 hover:text-sky-700 cursor-pointer"
+        >
+          {plan.originName}
+        </button>
+        {plan.transferStationNames.map((tName, idx) => (
+          <React.Fragment key={`${tName}-${idx}`}>
+            <ArrowRight className="h-3 w-3 text-slate-400 shrink-0" />
+            <span className="rounded bg-amber-50 px-1.5 py-0.5 border border-amber-200 text-amber-800 text-[10px]">
+              换乘·{tName}
+            </span>
+          </React.Fragment>
+        ))}
+        {plan.transferStationNames.length === 0 && usedThrough && (
+          <>
+            <ArrowRight className="h-3 w-3 text-slate-400 shrink-0" />
+            <span className="rounded bg-emerald-50 px-1.5 py-0.5 border border-emerald-200 text-emerald-700 text-[10px]">
+              贯通免换乘
+            </span>
+          </>
+        )}
+        <ArrowRight className="h-3 w-3 text-slate-400 shrink-0" />
+        <button
+          type="button"
+          onClick={() =>
+            onSelectTarget?.({ kind: 'station', stationId: plan.destinationId })
+          }
+          className="rounded bg-white px-1.5 py-0.5 border border-slate-200 hover:border-sky-300 hover:text-sky-700 cursor-pointer"
+        >
+          {plan.destinationName}
+        </button>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${statusTone}`}
+          >
+            {liveState.status}
+          </span>
+          <span className="font-mono-tabular text-[11px] text-slate-600">
+            总耗时 {plan.estimatedTotalMinutes.toFixed(1)} 分 · 余{' '}
+            {liveState.remainingMinutes.toFixed(1)} 分
+          </span>
+        </div>
+        <p className="text-[11px] leading-snug text-slate-700">
+          {liveState.detailText}
+        </p>
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+          <div
+            className="h-full rounded-full bg-sky-600 transition-all duration-200"
+            style={{ width: `${liveState.progressPercent}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+        <span
+          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold font-mono-tabular whitespace-nowrap ${satTone}`}
+        >
+          {plan.satisfactionLabel} · {plan.satisfactionScore}分
+        </span>
+        {plan.satisfactionReasons.map((reason) => (
+          <span
+            key={reason}
+            className="rounded border border-slate-200 bg-white/90 px-1.5 py-0.5 text-[10px] text-slate-600"
+          >
+            {reason}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+interface TrainInspectorBodyProps {
+  telemetry: LiveTrainTelemetry;
+  onSelectTarget?: (target: SelectionTarget) => void;
+}
+
+const TrainInspectorBody: React.FC<TrainInspectorBodyProps> = ({
+  telemetry,
+  onSelectTarget,
+}) => {
+  const loadPct = Math.round(telemetry.loadFactor * 1000) / 10;
+  const loadTone =
+    telemetry.loadFactor >= 0.95
+      ? { bar: 'bg-rose-500', text: 'text-rose-700', badge: 'border-rose-200 bg-rose-50 text-rose-700', label: '超载拥挤' }
+      : telemetry.loadFactor >= 0.7
+      ? { bar: 'bg-amber-500', text: 'text-amber-700', badge: 'border-amber-200 bg-amber-50 text-amber-800', label: '高峰繁忙' }
+      : { bar: 'bg-emerald-500', text: 'text-emerald-700', badge: 'border-emerald-200 bg-emerald-50 text-emerald-700', label: '乘坐舒适' };
+
+  const roleLabel =
+    telemetry.serviceRole === 'express'
+      ? '大站快车'
+      : telemetry.serviceRole === 'short-turn'
+      ? '小交路区间车'
+      : '大交路全程车';
+
+  return (
+    <div className="space-y-4">
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className="inline-block h-3 w-3 rounded-xs shrink-0"
+              style={{ backgroundColor: telemetry.lineColor }}
+            />
+            <span className="text-sm font-semibold text-slate-900 truncate">
+              {telemetry.lineName}
+            </span>
+          </div>
+          <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 whitespace-nowrap shrink-0">
+            {telemetry.formationCode} · {roleLabel}
+          </span>
+        </div>
+
+        <InfoRow
+          label="当前运行状态"
+          value={
+            <span className="font-medium text-slate-800">
+              {telemetry.isDwelling
+                ? `停靠中：${telemetry.currentStationName ?? telemetry.toStationName}`
+                : `${telemetry.fromStationName} → ${telemetry.toStationName}`}
+            </span>
+          }
+        />
+        <InfoRow
+          label="开往终点站"
+          value={
+            <span className="inline-flex items-center gap-1 font-medium text-slate-900">
+              <Navigation className="h-3 w-3 text-sky-600" />
+              {telemetry.terminusName}
+            </span>
+          }
+        />
+      </section>
+
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+            <TrainFront className="h-3.5 w-3.5 text-sky-600" />
+            实时车厢载客量
+          </span>
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${loadTone.badge}`}
+          >
+            {loadTone.label}
+          </span>
+        </div>
+
+        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="font-mono-tabular text-base font-semibold text-slate-900">
+              {formatPax(telemetry.onboardPax)}{' '}
+              <span className="text-xs font-normal text-slate-500">
+                / {formatPax(telemetry.capacityPax)} 人
+              </span>
+            </span>
+            <span className={`font-mono-tabular text-xs font-semibold ${loadTone.text}`}>
+              满载率 {loadPct.toFixed(1)}%
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+            <div
+              className={`h-full rounded-full transition-all duration-200 ${loadTone.bar}`}
+              style={{ width: `${Math.min(100, loadPct)}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="rounded-md border border-indigo-200 bg-indigo-50/60 p-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-indigo-950">
+              即将下一站下车预告
+            </span>
+            <span className="font-mono-tabular text-[10px] text-indigo-700">
+              {telemetry.isDwelling
+                ? '正在本站上下客'
+                : `约 ${telemetry.etaNextMinutes.toFixed(1)} 分到站`}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onSelectTarget?.({
+                  kind: 'station',
+                  stationId: telemetry.nextStationId,
+                })
+              }
+              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-900 hover:underline cursor-pointer truncate"
+            >
+              <MapPin className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+              {telemetry.nextStationName}
+            </button>
+            <span className="font-mono-tabular text-xs font-semibold text-indigo-700 whitespace-nowrap shrink-0">
+              预计下车约 {formatPax(telemetry.alightingNextPax)} 人
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <section className="border-t border-slate-200/80 pt-4 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-900">
+            车内乘客主要终点分布
+          </span>
+          <span className="text-[10px] text-slate-500">点击站点跳转</span>
+        </div>
+        <div className="space-y-1.5">
+          {telemetry.downstreamDestinations.map((dest) => (
+            <button
+              key={dest.stationId}
+              type="button"
+              onClick={() =>
+                onSelectTarget?.({
+                  kind: 'station',
+                  stationId: dest.stationId,
+                })
+              }
+              className="flex w-full items-center justify-between gap-2 rounded border border-slate-200/80 bg-white px-2.5 py-1.5 text-[11px] text-slate-700 hover:border-sky-300 hover:bg-sky-50/40 cursor-pointer"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="truncate font-medium text-slate-900">
+                  {dest.stationName}
+                </span>
+                <span
+                  className={`rounded border px-1 py-0.2 text-[9px] font-medium whitespace-nowrap shrink-0 ${
+                    PURPOSE_BADGE_CLASS[dest.purpose]
+                  }`}
+                >
+                  {dest.purpose}
+                </span>
+              </div>
+              <span className="font-mono-tabular font-semibold text-slate-800 whitespace-nowrap shrink-0">
+                {formatPax(dest.paxCount)} 人 · {dest.sharePercent.toFixed(0)}%
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+};
+
 interface StationInspectorBodyProps {
   station: MetroStation;
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
   lines: MetroLine[];
   realism?: RealismConfig;
+  odEvaluation: NetworkOdEvaluation;
+  allStationWaiting: Record<string, StationWaitingMetrics>;
+  periodLabel: SimPeriodLabel;
+  displayTotalMinute: number;
+  activeFaults?: SegmentFault[];
+  trackedPassenger?: TrackedPassengerPlan | null;
+  trackedPassengerState?: TrackedPassengerLiveState | null;
+  onTrackRandomPassenger?: (
+    originStationId: string,
+    preferredDestId?: string
+  ) => void;
+  onSelectTrackedPassengerPlan?: (plan: TrackedPassengerPlan) => void;
+  onClearTrackedPassenger?: () => void;
   stationFlow?: StationOdFlow;
   topOdPairs?: StationOdPairFlow[];
   waitingMetrics?: StationWaitingMetrics;
@@ -454,6 +909,16 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   depots,
   lines,
   realism,
+  odEvaluation,
+  allStationWaiting,
+  periodLabel,
+  displayTotalMinute,
+  activeFaults,
+  trackedPassenger,
+  trackedPassengerState,
+  onTrackRandomPassenger,
+  onSelectTrackedPassengerPlan,
+  onClearTrackedPassenger,
   stationFlow,
   topOdPairs,
   waitingMetrics,
@@ -476,6 +941,35 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   );
   const operationalServingLines = servingLines.filter((l) =>
     isStationOperationalOnLine(l, station.id, stations)
+  );
+  const topDestinations = React.useMemo(
+    () =>
+      computeStationTopDestinations(
+        station.id,
+        stations,
+        odEvaluation,
+        periodLabel,
+        5
+      ),
+    [odEvaluation, periodLabel, station.id, stations]
+  );
+  const sampledPassengers = React.useMemo(
+    () =>
+      operationalServingLines.length > 0 && topDestinations.length > 0
+        ? buildStationSampledPassengers({
+            originId: station.id,
+            lines,
+            stations,
+            odEvaluation,
+            stationWaiting: allStationWaiting,
+            currentSimTotalMinute: displayTotalMinute,
+            periodLabel,
+            activeFaults,
+          })
+        : [],
+    // 僅隨站點、路網結構與時段變動抽樣，避免隨模擬分鐘跳動刷新列表
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [station.id, odEvaluation, periodLabel, operationalServingLines.length]
   );
   const candidateNames = station.namingContext?.candidates ?? [];
   const isNamingLoading = Boolean(station.namingContext?.isLoading);
@@ -1059,36 +1553,180 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
           }
         />
 
-        {topOdPairs && topOdPairs.length > 0 && (
-          <div className="mt-2 rounded-md border border-indigo-200/80 bg-indigo-50/50 p-2.5 space-y-1.5">
+        {topDestinations.length > 0 ? (
+          <div className="mt-2 rounded-md border border-indigo-200/80 bg-indigo-50/50 p-2.5 space-y-2">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-800">主要 OD 客流聯繫</span>
-              <span className="text-[10px] text-indigo-700">雙向日均人次</span>
+              <span className="font-semibold text-slate-900">
+                即时目的地排行 Top 5
+              </span>
+              <span className="text-[10px] text-indigo-700">
+                地图已高亮 OD 流向弧线
+              </span>
             </div>
-            <div className="space-y-1">
-              {topOdPairs.slice(0, 4).map((pair) => {
-                const partner = stations[pair.partnerStationId];
-                if (!partner) return null;
-                return (
+            <div className="space-y-1.5">
+              {topDestinations.map((dest, idx) => (
+                <div
+                  key={dest.destinationId}
+                  className="flex items-center justify-between gap-1.5 rounded bg-white/95 px-2 py-1.5 text-[11px] border border-indigo-100"
+                >
                   <button
-                    key={pair.partnerStationId}
                     type="button"
                     onClick={() =>
                       onSelectTarget?.({
                         kind: 'station',
-                        stationId: partner.id,
+                        stationId: dest.destinationId,
                       })
                     }
-                    className="flex w-full items-center justify-between rounded bg-white/90 px-2 py-1 text-[11px] text-slate-700 transition-colors hover:bg-indigo-100/70 hover:text-indigo-900 cursor-pointer"
+                    className="flex items-center gap-1.5 min-w-0 text-left hover:text-indigo-700 cursor-pointer"
                   >
-                    <span className="truncate font-medium">⇄ {partner.name}</span>
-                    <span className="font-mono-tabular font-semibold text-indigo-700 shrink-0">
-                      {formatPax(pair.totalTrips)} 人次
+                    <span className="font-mono-tabular text-[10px] font-semibold text-indigo-600 w-4 shrink-0">
+                      #{idx + 1}
+                    </span>
+                    <span className="truncate font-medium text-slate-800">
+                      {dest.destinationName}
+                    </span>
+                    <span
+                      className={`rounded border px-1 py-0.2 text-[9px] font-medium whitespace-nowrap shrink-0 ${
+                        PURPOSE_BADGE_CLASS[dest.purpose]
+                      }`}
+                    >
+                      {dest.purpose}
                     </span>
                   </button>
-                );
-              })}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="font-mono-tabular text-[10px] font-semibold text-indigo-700 whitespace-nowrap">
+                      {dest.sharePercent.toFixed(1)}% · {formatPax(dest.outboundTrips)}
+                    </span>
+                    {onTrackRandomPassenger && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onTrackRandomPassenger(station.id, dest.destinationId)
+                        }
+                        title={`追踪前往 ${dest.destinationName} 的乘客`}
+                        className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[9px] font-medium text-sky-700 hover:bg-sky-100 cursor-pointer whitespace-nowrap"
+                      >
+                        追踪
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
+          </div>
+        ) : (
+          topOdPairs &&
+          topOdPairs.length > 0 && (
+            <div className="mt-2 rounded-md border border-indigo-200/80 bg-indigo-50/50 p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-800">主要 OD 客流联系</span>
+                <span className="text-[10px] text-indigo-700">双向日均人次</span>
+              </div>
+              <div className="space-y-1">
+                {topOdPairs.slice(0, 4).map((pair) => {
+                  const partner = stations[pair.partnerStationId];
+                  if (!partner) return null;
+                  return (
+                    <button
+                      key={pair.partnerStationId}
+                      type="button"
+                      onClick={() =>
+                        onSelectTarget?.({
+                          kind: 'station',
+                          stationId: partner.id,
+                        })
+                      }
+                      className="flex w-full items-center justify-between rounded bg-white/90 px-2 py-1 text-[11px] text-slate-700 transition-colors hover:bg-indigo-100/70 hover:text-indigo-900 cursor-pointer"
+                    >
+                      <span className="truncate font-medium">⇄ {partner.name}</span>
+                      <span className="font-mono-tabular font-semibold text-indigo-700 shrink-0">
+                        {formatPax(pair.totalTrips)} 人次
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )
+        )}
+
+        {operationalServingLines.length > 0 && topDestinations.length > 0 && (
+          <div className="mt-2 rounded-md border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-900">
+                <Users className="h-3.5 w-3.5 text-sky-600" />
+                个别乘客行程追踪
+              </span>
+              {onTrackRandomPassenger && (
+                <button
+                  type="button"
+                  onClick={() => onTrackRandomPassenger(station.id)}
+                  className="inline-flex h-6 items-center gap-1 rounded bg-sky-600 px-2 text-[10px] font-medium text-white hover:bg-sky-700 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Crosshair className="h-3 w-3" />
+                  随机追踪一位乘客
+                </button>
+              )}
+            </div>
+
+            {trackedPassenger &&
+              trackedPassenger.originId === station.id &&
+              trackedPassengerState && (
+                <TrackedPassengerLiveCard
+                  plan={trackedPassenger}
+                  liveState={trackedPassengerState}
+                  onSelectTarget={onSelectTarget}
+                  onTrackAnother={() => onTrackRandomPassenger?.(station.id)}
+                  onClear={onClearTrackedPassenger}
+                />
+              )}
+
+            {sampledPassengers.length > 0 && (
+              <div className="space-y-1">
+                <span className="block text-[10px] text-slate-500">
+                  站台抽样候车乘客（点击追踪实时动态）：
+                </span>
+                {sampledPassengers.map((pax) => {
+                  const isActive =
+                    trackedPassenger?.originId === pax.originId &&
+                    trackedPassenger?.destinationId === pax.destinationId &&
+                    trackedPassenger?.personaLabel === pax.personaLabel;
+                  return (
+                    <button
+                      key={pax.id}
+                      type="button"
+                      onClick={() =>
+                        onSelectTrackedPassengerPlan
+                          ? onSelectTrackedPassengerPlan(pax)
+                          : onTrackRandomPassenger?.(station.id, pax.destinationId)
+                      }
+                      className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-[11px] transition-colors cursor-pointer ${
+                        isActive
+                          ? 'border-sky-300 bg-sky-50 text-sky-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-sky-200 hover:bg-sky-50/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="truncate font-medium">
+                          {pax.personaLabel}
+                        </span>
+                        <span className="text-slate-400">→</span>
+                        <span className="truncate text-slate-800">
+                          {pax.destinationName}
+                        </span>
+                      </div>
+                      <span
+                        className={`rounded border px-1 py-0.2 text-[9px] font-medium whitespace-nowrap shrink-0 ${
+                          PURPOSE_BADGE_CLASS[pax.purpose]
+                        }`}
+                      >
+                        {pax.purpose}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1209,6 +1847,14 @@ interface SegmentInspectorBodyProps {
   sectionIndex: number;
   segmentIndex: number;
   segmentFlow?: SegmentOdFlow;
+  wearPercent?: number;
+  activeFault?: SegmentFault | null;
+  activeFaults?: SegmentFault[];
+  odEvaluation: NetworkOdEvaluation;
+  timePeriod?: TimePeriodInfo;
+  onRepairFault?: (faultId: string) => void;
+  onDispatchShortTurnBypass?: (faultId: string) => void;
+  onBoostParallelLine?: (faultId: string) => void;
   onSelectTarget?: (target: SelectionTarget) => void;
   onUpdateLine: (lineId: string, patch: Partial<MetroLine>) => void;
   onSetLineStandard?: (
@@ -1261,6 +1907,14 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   sectionIndex,
   segmentIndex,
   segmentFlow,
+  wearPercent = 0,
+  activeFault = null,
+  activeFaults,
+  odEvaluation,
+  timePeriod,
+  onRepairFault,
+  onDispatchShortTurnBypass,
+  onBoostParallelLine,
   onSelectTarget,
   onUpdateLine,
   onSetLineStandard,
@@ -1775,6 +2429,95 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           }
         />
 
+        {operational && (
+          <InfoRow
+            label="轨面磨耗状态"
+            value={
+              <span
+                className={`font-mono-tabular font-semibold ${
+                  wearPercent >= 70
+                    ? 'text-rose-700'
+                    : wearPercent >= 40
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {Math.round(wearPercent)}%（{wearPercent >= 70 ? '待大修' : wearPercent >= 40 ? '中等磨损' : '良好'}）
+              </span>
+            }
+          />
+        )}
+
+        {activeFault && (() => {
+          const bypass = findShortTurnBypassForFault(
+            activeFault,
+            lines,
+            stations,
+            odEvaluation
+          );
+          const parallel = findParallelLineForFault(
+            activeFault,
+            lines,
+            stations
+          );
+          const isBlock = activeFault.type === 'single-track-block';
+          return (
+            <div
+              className={`rounded-md border p-2.5 space-y-2 ${
+                isBlock
+                  ? 'border-rose-300 bg-rose-50/90 text-rose-950'
+                  : 'border-amber-300 bg-amber-50/90 text-amber-950'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                <span className="inline-flex items-center gap-1.5">
+                  <Wrench className="h-3.5 w-3.5 shrink-0" />
+                  <span>{activeFault.title}</span>
+                </span>
+                <span className="font-mono-tabular text-[11px] font-medium">
+                  抢修 ¥{activeFault.repairCostYi.toFixed(2)}亿
+                </span>
+              </div>
+              <p className="text-[11px] leading-snug opacity-90">
+                {activeFault.description}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onRepairFault && (
+                  <button
+                    type="button"
+                    onClick={() => onRepairFault(activeFault.id)}
+                    className={`inline-flex h-7 items-center gap-1 rounded px-2.5 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap shrink-0 ${
+                      isBlock
+                        ? 'bg-rose-600 hover:bg-rose-500'
+                        : 'bg-amber-600 hover:bg-amber-500'
+                    }`}
+                  >
+                    派员抢修
+                  </button>
+                )}
+                {bypass && onDispatchShortTurnBypass && (
+                  <button
+                    type="button"
+                    onClick={() => onDispatchShortTurnBypass(activeFault.id)}
+                    className="inline-flex h-7 items-center rounded border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    一键小交路绕行
+                  </button>
+                )}
+                {parallel && onBoostParallelLine && (
+                  <button
+                    type="button"
+                    onClick={() => onBoostParallelLine(activeFault.id)}
+                    className="inline-flex h-7 items-center rounded border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    加密{parallel.lineName}
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {(() => {
           const opRuns = getLineOperationalRuns(line, stations);
           const matchingRun =
@@ -1793,19 +2536,30 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             [];
           const matchingRunIndex = Math.max(0, opRuns.indexOf(matchingRun));
 
+          const activePeriodLabel = timePeriod?.periodLabel ?? '平峰';
           const sectionTimings = computeLineSectionTimings(
             line,
             stations,
             lines,
             realism,
-            depots
+            depots,
+            activePeriodLabel,
+            activeFaults
           );
           const runTimings = sectionTimings.filter(
             (t) => t.sectionRunIndex === matchingRunIndex
           );
           const normalRunTiming =
             runTimings.find((t) => (t.serviceRole ?? 'normal') === 'normal') ??
-            computeLineOperationTiming(line, stations, lines, realism, depots);
+            computeLineOperationTiming(
+              line,
+              stations,
+              lines,
+              realism,
+              depots,
+              activePeriodLabel,
+              activeFaults
+            );
           const formationLimitEnabled =
             realism?.formationPlatformLimit !== false;
           const runFormationInfo = resolveEffectiveRunFormation(
@@ -1847,22 +2601,6 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
           const hourlyCapacity =
             runTimings.reduce((s, t) => s + t.hourlyCapacity, 0) ||
             (normalRunTiming?.hourlyCapacity ?? 14400);
-
-          const applyHeadway = (targetMin: number) => {
-            const clamped = Math.max(minHeadwayLimitMin, Math.min(20, targetMin));
-            const nextFleet = Math.max(
-              1,
-              Math.min(fleetCap, Math.round(cycleMinutes / clamped))
-            );
-            onUpdateLine(line.id, {
-              operationPlan: {
-                ...line.operationPlan,
-                headwayMinutes: clamped,
-                fleetCount: nextFleet,
-                trainFormation: line.operationPlan?.trainFormation ?? '6B',
-              },
-            });
-          };
 
           const applyFleet = (nextFleetRaw: number) => {
             const nextFleet = Math.max(1, Math.min(40, nextFleetRaw));
@@ -1967,25 +2705,94 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             return Number((60 / Math.max(1, tph)).toFixed(1));
           })();
 
+          const peakHeadwayVal = resolveLineHeadwayForPeriod(line, '早高峰');
+          const offPeakHeadwayVal = resolveLineHeadwayForPeriod(line, '平峰');
+
+          const applyPeakHeadway = (targetMin: number) => {
+            const clamped = Math.max(minHeadwayLimitMin, Math.min(20, targetMin));
+            const nextFleet = Math.max(
+              1,
+              Math.min(fleetCap, Math.round(cycleMinutes / clamped))
+            );
+            onUpdateLine(line.id, {
+              operationPlan: {
+                ...line.operationPlan,
+                headwayMinutes: line.operationPlan?.headwayMinutes ?? offPeakHeadwayVal,
+                peakHeadwayMinutes: clamped,
+                offPeakHeadwayMinutes: offPeakHeadwayVal,
+                fleetCount: nextFleet,
+                trainFormation: line.operationPlan?.trainFormation ?? '6B',
+              },
+            });
+          };
+
+          const applyOffPeakHeadway = (targetMin: number) => {
+            const clamped = Math.max(minHeadwayLimitMin, Math.min(20, targetMin));
+            const nextFleet = Math.max(
+              1,
+              Math.min(fleetCap, Math.round(cycleMinutes / clamped))
+            );
+            onUpdateLine(line.id, {
+              operationPlan: {
+                ...line.operationPlan,
+                headwayMinutes: clamped,
+                peakHeadwayMinutes: peakHeadwayVal,
+                offPeakHeadwayMinutes: clamped,
+                fleetCount: nextFleet,
+                trainFormation: line.operationPlan?.trainFormation ?? '6B',
+              },
+            });
+          };
+
           return (
             <div className="pt-2 space-y-3 border-t border-slate-200/70">
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-xs">
                   <span className="font-medium text-slate-500">
-                    发车间隔（大交路基准）
+                    高峰发车间隔（07:30–09:30 / 17:30–19:30）
                   </span>
-                  <span className="font-mono-tabular font-medium text-sky-700">
-                    {currentHeadway} 分钟
+                  <span className="font-mono-tabular font-medium text-amber-700">
+                    {peakHeadwayVal.toFixed(1)} 分钟
                   </span>
                 </div>
                 <div className="grid grid-cols-5 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
                   {HEADWAY_PRESETS.map((min) => {
-                    const active = Math.abs(currentHeadway - min) < 0.6;
+                    const active = Math.abs(peakHeadwayVal - min) < 0.6;
                     return (
                       <button
-                        key={min}
+                        key={`peak-${min}`}
                         type="button"
-                        onClick={() => applyHeadway(min)}
+                        onClick={() => applyPeakHeadway(min)}
+                        className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-amber-50 text-amber-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {min}分
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-500">
+                    平峰/低谷间隔（当前：{activePeriodLabel} {currentHeadway.toFixed(1)}分）
+                  </span>
+                  <span className="font-mono-tabular font-medium text-sky-700">
+                    {offPeakHeadwayVal.toFixed(1)} 分钟
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+                  {HEADWAY_PRESETS.map((min) => {
+                    const active = Math.abs(offPeakHeadwayVal - min) < 0.6;
+                    return (
+                      <button
+                        key={`off-${min}`}
+                        type="button"
+                        onClick={() => applyOffPeakHeadway(min)}
                         className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
                           active
                             ? 'bg-white text-slate-900 shadow-xs'

@@ -23,6 +23,7 @@ import type {
   MetroSaveSlot,
   MetroStation,
   RealismConfig,
+  SegmentFault,
   SegmentMeta,
   SegmentOperationStatus,
   SelectionTarget,
@@ -30,6 +31,11 @@ import type {
   TransferType,
   TurnbackTrackType,
 } from '../types/metro';
+import {
+  getTimePeriodInfo,
+  resolveLineHeadwayForPeriod,
+  type SimPeriodLabel,
+} from '../utils/trainSimulation';
 import { computeOperationalLineIdsByStation } from '../utils/dispatchSchedules';
 import { stepStationTodGrowth } from '../utils/todProsperity';
 import {
@@ -282,6 +288,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const [snapToGrid, setSnapToGrid] = useState<boolean>(false);
   const [networkEpoch, setNetworkEpoch] = useState<number>(0);
   const [todSimDay, setTodSimDay] = useState<number>(1);
+  const [runtimePeriodLabel, setRuntimePeriodLabel] =
+    useState<SimPeriodLabel>('早高峰');
+  const [runtimeFaults, setRuntimeFaults] = useState<SegmentFault[]>([]);
 
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
@@ -446,16 +455,36 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
               : '';
           }
         }
+        let clampedMsg: string | null = null;
         if (
           typeof nextOp.headwayMinutes === 'number' &&
           nextOp.headwayMinutes < strictestMin
         ) {
           nextOp.headwayMinutes = strictestMin;
-          setBudgetAlert(
-            `「${limitingName || '折返端站'}」为站前单渡线，最小发车间隔受限于 ${strictestMin.toFixed(
-              1
-            )} 分钟；点击该站升级「站后双折返线」可加密至 2.0 分钟。`
-          );
+          clampedMsg = `「${limitingName || '折返端站'}」为站前单渡线，最小发车间隔受限于 ${strictestMin.toFixed(
+            1
+          )} 分钟；点击该站升级「站后双折返线」可加密至 2.0 分钟。`;
+        }
+        if (
+          typeof nextOp.peakHeadwayMinutes === 'number' &&
+          nextOp.peakHeadwayMinutes < strictestMin
+        ) {
+          nextOp.peakHeadwayMinutes = strictestMin;
+          clampedMsg = `「${limitingName || '折返端站'}」为站前单渡线，高峰最小间隔受限于 ${strictestMin.toFixed(
+            1
+          )} 分钟；升级「站后双折返线」可加密至 2.0 分钟。`;
+        }
+        if (
+          typeof nextOp.offPeakHeadwayMinutes === 'number' &&
+          nextOp.offPeakHeadwayMinutes < strictestMin
+        ) {
+          nextOp.offPeakHeadwayMinutes = strictestMin;
+          clampedMsg =
+            clampedMsg ??
+            `「${limitingName || '折返端站'}」最小间隔受限于 ${strictestMin.toFixed(1)} 分钟。`;
+        }
+        if (clampedMsg) {
+          setBudgetAlert(clampedMsg);
         }
 
         // 2. 车辆段配车上限检验
@@ -627,7 +656,12 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     });
 
     setSelection((prevSel) => {
-      if (prevSel?.kind === 'segment' && prevSel.lineId === lineId) return null;
+      if (
+        (prevSel?.kind === 'segment' || prevSel?.kind === 'train') &&
+        prevSel.lineId === lineId
+      ) {
+        return null;
+      }
       return prevSel;
     });
   }, []);
@@ -2323,6 +2357,25 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setFundsYi(nextFunds);
   }, []);
 
+  const spendOperationFundsYi = useCallback(
+    (amountYi: number, label: string): boolean => {
+      return trySpendConstruction(amountYi, label, 'upgrade');
+    },
+    [trySpendConstruction]
+  );
+
+  const syncRuntimeFaults = useCallback((faults: SegmentFault[]) => {
+    setRuntimeFaults((prev) => {
+      if (
+        prev.length === faults.length &&
+        prev.every((f, idx) => f.id === faults[idx]?.id)
+      ) {
+        return prev;
+      }
+      return faults;
+    });
+  }, []);
+
   const resetEconomyLedger = useCallback(() => {
     todAccumMinsRef.current = 0;
     fundsYiRef.current = INITIAL_BUSINESS_FUNDS_YI;
@@ -2417,16 +2470,35 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         realism,
         simDay: todSimDay,
         depots,
+        timePeriodLabel: runtimePeriodLabel,
+        activeFaults: runtimeFaults,
       }),
-    [cityPreset, customCity, depots, lines, realism, stations, todSimDay]
+    [
+      cityPreset,
+      customCity,
+      depots,
+      lines,
+      realism,
+      runtimeFaults,
+      runtimePeriodLabel,
+      stations,
+      todSimDay,
+    ]
   );
   const odEvalRef = useRef(odEvaluation);
   odEvalRef.current = odEvaluation;
 
   const dailyFinance = useMemo(
     () =>
-      computeDailyFinanceReport(lines, stations, odEvaluation, realism, depots),
-    [depots, lines, odEvaluation, realism, stations]
+      computeDailyFinanceReport(
+        lines,
+        stations,
+        odEvaluation,
+        realism,
+        depots,
+        runtimeFaults
+      ),
+    [depots, lines, odEvaluation, realism, runtimeFaults, stations]
   );
   const dailyFinanceRef = useRef(dailyFinance);
   dailyFinanceRef.current = dailyFinance;
@@ -2435,6 +2507,12 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     (simMinuteOfDay: number, hhmm: string, simDay = 1) => {
       simTimeHHMMRef.current = hhmm;
       setTodSimDay((prev) => (prev === simDay ? prev : simDay));
+      const peakTide = realismRef.current.peakTideFlow;
+      const periodInfo = getTimePeriodInfo(simMinuteOfDay, peakTide);
+      setRuntimePeriodLabel((prev) =>
+        prev === periodInfo.periodLabel ? prev : periodInfo.periodLabel
+      );
+
       const prevMin = lastSimMinuteRef.current;
       lastSimMinuteRef.current = simMinuteOfDay;
       if (prevMin === null || prevMin === simMinuteOfDay) return;
@@ -2443,7 +2521,6 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       if (deltaMins <= 0 || deltaMins > 60) return;
 
       let totalDeltaYi = 0;
-      const peakTide = realismRef.current.peakTideFlow;
       for (let step = 0; step < deltaMins; step += 1) {
         const minuteSample = (prevMin + step + 1) % 1440;
         totalDeltaYi += computeMinuteNetDeltaYi(
@@ -2499,7 +2576,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
               let hwCount = 0;
               for (const lid of servingIds) {
                 const line = lineById.get(lid);
-                hwSum += line?.operationPlan?.headwayMinutes ?? 6;
+                hwSum += line ? resolveLineHeadwayForPeriod(line, '平峰') : 6;
                 hwCount += 1;
               }
               const avgHeadwayMin = hwCount > 0 ? hwSum / hwCount : 6;
@@ -2744,6 +2821,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     deleteStation,
     updateSegmentMeta,
     grantFundsYi,
+    spendOperationFundsYi,
+    runtimeFaults,
+    syncRuntimeFaults,
     networkEpoch,
     resetToStarter,
     clearNetwork,

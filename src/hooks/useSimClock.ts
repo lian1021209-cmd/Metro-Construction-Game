@@ -42,6 +42,24 @@ export function useSimClock(peakTideFlow = true) {
     setDisplayTotalMinute(INITIAL_SIM_MINUTES);
   }, []);
 
+  const skipNightMaintenance = useCallback(() => {
+    const curTotal = totalSimMinutesRef.current;
+    const mod = ((curTotal % 1440) + 1440) % 1440;
+    const targetMorningMin = 5 * 60 + 30; // 05:30 首班車發車
+    let delta = 0;
+    if (mod >= 1410) {
+      delta = 1440 - mod + targetMorningMin;
+    } else if (mod < targetMorningMin) {
+      delta = targetMorningMin - mod;
+    } else {
+      return;
+    }
+    const nextTotal = Math.floor(curTotal + delta);
+    totalSimMinutesRef.current = nextTotal;
+    simMinutesRef.current = nextTotal % 1440;
+    setDisplayTotalMinute(nextTotal);
+  }, []);
+
   const displayMinute = displayTotalMinute % 1440;
   const simDay = Math.floor(displayTotalMinute / 1440) + 1;
 
@@ -59,5 +77,6 @@ export function useSimClock(peakTideFlow = true) {
     simDay,
     timePeriod,
     resetClock,
+    skipNightMaintenance,
   };
 }

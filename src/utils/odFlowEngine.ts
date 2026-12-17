@@ -5,6 +5,7 @@ import type {
   MetroLine,
   MetroStation,
   RealismConfig,
+  SegmentFault,
 } from '../types/metro';
 import { CITY_PRESETS } from '../data/defaultBlueprint';
 import {
@@ -28,14 +29,18 @@ import {
 } from './lineSections';
 import {
   computeLineDepotCapacity,
+  computeStationEffectiveTransferPenaltyMin,
   getRollingStockSpec,
   getRunMinHeadwayLimit,
-  getStationTransferType,
   isThroughServiceEnabledAtStation,
   resolveLineSpeedAndStock,
-  TRANSFER_TYPE_SPECS,
 } from './lineStandards';
 import { getStationTodMultiplier } from './todProsperity';
+import {
+  findActiveFaultOnSpan,
+  resolveLineHeadwayForPeriod,
+  type SimPeriodLabel,
+} from './trainSimulation';
 
 export type LandUseCategory = 'residential' | 'business' | 'hub' | 'civic';
 
@@ -53,6 +58,8 @@ export interface StationOdFlow {
   /** 换乘客流占总集散客流比例 (0~1) */
   transferShare: number;
   landUse: StationLandUseProfile;
+  /** 高架桥经过低繁荣/居住区产生的景观与噪音微弱负面影响 */
+  elevatedNoiseImpact?: boolean;
 }
 
 export interface SegmentOdFlow {
@@ -254,6 +261,8 @@ export interface EvaluateOdNetworkOptions {
   realism?: Partial<RealismConfig>;
   simDay?: number;
   depots?: Record<string, MetroDepot>;
+  timePeriodLabel?: SimPeriodLabel;
+  activeFaults?: SegmentFault[];
 }
 
 /**
@@ -268,12 +277,36 @@ export function evaluateOdNetworkFlow(
   const todEnabled = opts?.realism?.todGrowthEnabled !== false;
   const formationLimitEnabled = opts?.realism?.formationPlatformLimit !== false;
   const simDay = Math.max(1, opts?.simDay ?? 1);
+  const rawPeriodLabel = opts?.timePeriodLabel ?? '平峰';
+  const effectivePeriod: SimPeriodLabel =
+    rawPeriodLabel === '夜間檢修' ? '平峰' : rawPeriodLabel;
+  const activeFaults = opts?.activeFaults;
 
   const lineIdsByStation = computeOperationalLineIdsByStation(lines, stations);
   const stationFlows: Record<string, StationOdFlow> = {};
   const landUseById: Record<string, StationLandUseProfile> = {};
 
   const simDayBonus = Math.min(0.12, Math.max(0, simDay - 1) * 0.012);
+
+  const cityCenter = opts?.customCityCenter ?? CITY_PRESETS[cityPreset].center;
+  const elevatedStationIds = new Set<string>();
+  const nonElevatedStationIds = new Set<string>();
+  for (const line of lines) {
+    for (const runIds of getLineOperationalRuns(line, stations)) {
+      for (let i = 0; i < runIds.length - 1; i += 1) {
+        const a = runIds[i];
+        const b = runIds[i + 1];
+        const meta = resolveLineSegmentMeta(line.segmentMeta, a, b);
+        if (meta.alignment === 'elevated') {
+          elevatedStationIds.add(a);
+          elevatedStationIds.add(b);
+        } else {
+          nonElevatedStationIds.add(a);
+          nonElevatedStationIds.add(b);
+        }
+      }
+    }
+  }
 
   for (const st of Object.values(stations)) {
     const profile = inferStationLandUse(
@@ -287,6 +320,16 @@ export function evaluateOdNetworkFlow(
       todEnabled && servingCount > 0
         ? todInfo.catchmentMultiplier + simDayBonus
         : 1;
+
+    const distKm = haversineDistanceMeters(st.position, cityCenter) / 1000;
+    const isPredominantlyElevated =
+      st.alignment === 'elevated' ||
+      (elevatedStationIds.has(st.id) && !nonElevatedStationIds.has(st.id));
+    const elevatedNoiseImpact =
+      servingCount > 0 &&
+      isPredominantlyElevated &&
+      (todInfo.level <= 2 || profile.primaryType === 'residential' || distKm > 4.2);
+    const elevatedNoiseFactor = elevatedNoiseImpact ? 0.94 : 1.0;
 
     // 隨 TOD 等級成熟，車站周邊商業/文教活力同步抬升
     const boostBiz = todInfo.commercialSynergyBoost;
@@ -310,7 +353,9 @@ export function evaluateOdNetworkFlow(
     const effectiveProfile: StationLandUseProfile = {
       ...profile,
       weights: nextWeights,
-      catchmentPop: Math.round((profile.catchmentPop * todMultiplier) / 100) * 100,
+      catchmentPop:
+        Math.round((profile.catchmentPop * todMultiplier * elevatedNoiseFactor) / 100) *
+        100,
     };
     landUseById[st.id] = effectiveProfile;
     stationFlows[st.id] = {
@@ -320,6 +365,7 @@ export function evaluateOdNetworkFlow(
       transferVolume: 0,
       transferShare: 0,
       landUse: effectiveProfile,
+      elevatedNoiseImpact: elevatedNoiseImpact || undefined,
     };
   }
 
@@ -331,6 +377,7 @@ export function evaluateOdNetworkFlow(
   const segmentHeadways: Record<string, number> = {};
   const segmentTrainsPerHour: Record<string, number> = {};
   const segmentCapacityPax: Record<string, number> = {};
+  const segmentFaultCapFactor: Record<string, number> = {};
   const segmentFlowsAccum: Record<string, number> = {};
 
   const ensureAdj = (node: string): GraphEdge[] => {
@@ -347,7 +394,11 @@ export function evaluateOdNetworkFlow(
     if (opRuns.length === 0) continue;
     activeLineCount += 1;
 
-    const rawHeadway = line.operationPlan?.headwayMinutes ?? 6;
+    const rawHeadway = resolveLineHeadwayForPeriod(line, effectivePeriod);
+    const peakHw = resolveLineHeadwayForPeriod(line, '早高峰');
+    const offPeakHw = resolveLineHeadwayForPeriod(line, '平峰');
+    const isPeakPeriod =
+      effectivePeriod === '早高峰' || effectivePeriod === '晚高峰';
     const requestedFleet = line.operationPlan?.fleetCount;
     const { rollingStockType } = resolveLineSpeedAndStock(line);
     const stockCapFactor = getRollingStockSpec(rollingStockType).capacityMultiplier;
@@ -384,6 +435,7 @@ export function evaluateOdNetworkFlow(
 
       const segDistMeters: number[] = [];
       const segSpeedKmh: number[] = [];
+      const segFaultDelayMin: number[] = [];
       let oneWayRunMin = 1.2;
       for (let i = 0; i < runIds.length - 1; i += 1) {
         const fromId = runIds[i];
@@ -393,22 +445,37 @@ export function evaluateOdNetworkFlow(
         if (!stA || !stB) {
           segDistMeters.push(0);
           segSpeedKmh.push(80);
+          segFaultDelayMin.push(0);
           continue;
         }
         const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
         const distMeters = polylineLengthMeters(
           sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
         );
-        const speedKmh = analyzeSegmentCurveGeometry(
+        let speedKmh = analyzeSegmentCurveGeometry(
           stA.position,
           stB.position,
           meta.waypoints,
           meta.designSpeedKmh ?? 80
         ).effectiveSpeedKmh;
+
+        const fault = findActiveFaultOnSpan(activeFaults, line.id, fromId, toId);
+        let extraDelay = 0;
+        if (fault) {
+          if (fault.type === 'signal-degrade') {
+            speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 45);
+          } else if (fault.type === 'single-track-block') {
+            speedKmh = Math.min(speedKmh, 50);
+            extraDelay = 3.2;
+          }
+        }
+
         segDistMeters.push(distMeters);
         segSpeedKmh.push(speedKmh);
+        segFaultDelayMin.push(extraDelay);
         const effMPerMin = (speedKmh * 0.56 * 1000) / 60;
-        const rideOnly = Math.max(0.35, distMeters / Math.max(200, effMPerMin));
+        const rideOnly =
+          Math.max(0.35, distMeters / Math.max(200, effMPerMin)) + extraDelay;
         const dwell = i === runIds.length - 2 ? 1.2 : 0.55;
         oneWayRunMin += rideOnly + dwell;
       }
@@ -417,10 +484,22 @@ export function evaluateOdNetworkFlow(
         2,
         Math.round(normalCycleMin / Math.max(1.5, constrainedHeadway))
       );
-      const rawFleet =
-        opRuns.length === 1 && requestedFleet && requestedFleet >= 1
-          ? Math.max(1, Math.min(40, Math.round(requestedFleet)))
-          : idealFleet;
+      let rawFleet = idealFleet;
+      if (opRuns.length === 1 && requestedFleet && requestedFleet >= 1) {
+        if (isPeakPeriod || Math.abs(peakHw - offPeakHw) < 0.25) {
+          rawFleet = Math.max(1, Math.min(40, Math.round(requestedFleet)));
+        } else {
+          rawFleet = Math.max(
+            1,
+            Math.min(
+              40,
+              Math.round(
+                requestedFleet * (Math.max(1.5, peakHw) / Math.max(1.5, offPeakHw))
+              )
+            )
+          );
+        }
+      }
       const baseFleet = Math.min(effectiveFleetCap, rawFleet);
 
       const shortTurn = resolveShortTurnForRun(runIds, line);
@@ -449,10 +528,9 @@ export function evaluateOdNetworkFlow(
         let expOneWay = 1.2;
         for (let i = 0; i < runIds.length - 1; i += 1) {
           const effExpMPerMin = (segSpeedKmh[i] * 0.78 * 1000) / 60;
-          const rideOnly = Math.max(
-            0.35,
-            segDistMeters[i] / Math.max(200, effExpMPerMin)
-          );
+          const rideOnly =
+            Math.max(0.35, segDistMeters[i] / Math.max(200, effExpMPerMin)) +
+            segFaultDelayMin[i];
           const isLast = i === runIds.length - 2;
           const dwell = isLast
             ? 1.2
@@ -471,10 +549,9 @@ export function evaluateOdNetworkFlow(
           const pairKey = makeUndirectedPairKey(runIds[i], runIds[i + 1]);
           if (!shortTurn.coveredPairKeys.has(pairKey)) continue;
           const effMPerMin = (segSpeedKmh[i] * 0.56 * 1000) / 60;
-          const rideOnly = Math.max(
-            0.35,
-            segDistMeters[i] / Math.max(200, effMPerMin)
-          );
+          const rideOnly =
+            Math.max(0.35, segDistMeters[i] / Math.max(200, effMPerMin)) +
+            segFaultDelayMin[i];
           shortOneWay += rideOnly + 0.55;
         }
         shortHeadway = Math.max(
@@ -495,9 +572,19 @@ export function evaluateOdNetworkFlow(
         const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
         const baseRideMin =
           distMeters / Math.max(200, effectiveSpeedMPerMin) +
-          DWELL_SECONDS_PER_STOP / 60;
+          DWELL_SECONDS_PER_STOP / 60 +
+          segFaultDelayMin[i];
 
         const uKey = undirectedSegmentKey(line.id, fromId, toId);
+        const spanFault = findActiveFaultOnSpan(
+          activeFaults,
+          line.id,
+          fromId,
+          toId
+        );
+        if (spanFault?.type === 'single-track-block') {
+          segmentFaultCapFactor[uKey] = spanFault.capacityFactor ?? 0.45;
+        }
         const pairKey = makeUndirectedPairKey(fromId, toId);
         const coveredByShortTurn = Boolean(
           shortTurn?.coveredPairKeys.has(pairKey)
@@ -571,12 +658,18 @@ export function evaluateOdNetworkFlow(
 
           const spanKeys: string[] = [];
           let expRideMin = DWELL_SECONDS_PER_STOP / 60;
+          let minSpanSpeed = 160;
           for (let k = idxA; k < idxB; k += 1) {
             const kFrom = runIds[k];
             const kTo = runIds[k + 1];
             spanKeys.push(undirectedSegmentKey(line.id, kFrom, kTo));
+            if (segSpeedKmh[k] < minSpanSpeed) {
+              minSpanSpeed = segSpeedKmh[k];
+            }
             const expSpeedMPerMin = (segSpeedKmh[k] * 0.78 * 1000) / 60;
-            expRideMin += segDistMeters[k] / Math.max(200, expSpeedMPerMin);
+            expRideMin +=
+              segDistMeters[k] / Math.max(200, expSpeedMPerMin) +
+              segFaultDelayMin[k];
           }
 
           const expNodeA = `${stopA}::${line.id}::exp`;
@@ -585,32 +678,35 @@ export function evaluateOdNetworkFlow(
             toNode: expNodeB,
             costMin: expRideMin,
             expressSpanKeys: spanKeys,
-            speedKmh: 120,
+            speedKmh: minSpanSpeed,
           });
           ensureAdj(expNodeB).push({
             toNode: expNodeA,
             costMin: expRideMin,
             expressSpanKeys: spanKeys,
-            speedKmh: 120,
+            speedKmh: minSpanSpeed,
           });
         }
       }
     }
   }
 
-  // 换乘站跨线连接边（依换乘类型与是否启用跨线贯通运营动态赋权）
+  // 换乘站跨线连接边（依换乘类型、立体埋深差与跨线贯通运营动态赋权）
   let transferStationCount = 0;
   for (const [sid, lineIds] of linesAtStation.entries()) {
     if (lineIds.length < 2) continue;
     transferStationCount += 1;
     const st = stations[sid];
-    const transferPenalty =
-      TRANSFER_TYPE_SPECS[getStationTransferType(st)].transferPenaltyMin;
     for (let i = 0; i < lineIds.length; i += 1) {
       for (let j = i + 1; j < lineIds.length; j += 1) {
         const lineAId = lineIds[i];
         const lineBId = lineIds[j];
         const isThrough = isThroughServiceEnabledAtStation(
+          st,
+          lineAId,
+          lineBId
+        );
+        const transferPenalty = computeStationEffectiveTransferPenaltyMin(
           st,
           lineAId,
           lineBId
@@ -845,6 +941,30 @@ export function evaluateOdNetworkFlow(
       const decay = Math.exp(-0.065 * speedDecayRelax * Math.max(0, distKm - 1.5));
       const gravity = ramp * decay;
 
+      // 潮汐高峰方向权重偏移：早高峰住宅→商办/枢纽增强，晚高峰反向回流增强
+      let tidalDirFactor = 1.0;
+      if (opts?.realism?.peakTideFlow !== false) {
+        if (rawPeriodLabel === '早高峰') {
+          const inboundScore =
+            luO.weights.residential * (luD.weights.business + luD.weights.hub);
+          const reverseScore =
+            (luO.weights.business + luO.weights.hub) * luD.weights.residential;
+          tidalDirFactor = Math.max(
+            0.72,
+            Math.min(1.36, 1 + 0.56 * inboundScore - 0.34 * reverseScore)
+          );
+        } else if (rawPeriodLabel === '晚高峰') {
+          const returnScore =
+            (luO.weights.business + luO.weights.hub) * luD.weights.residential;
+          const reverseScore =
+            luO.weights.residential * (luD.weights.business + luD.weights.hub);
+          tidalDirFactor = Math.max(
+            0.74,
+            Math.min(1.34, 1 + 0.54 * returnScore - 0.32 * reverseScore)
+          );
+        }
+      }
+
       const rawTrips =
         BASE_OD_SCALE *
         emitPower *
@@ -852,7 +972,8 @@ export function evaluateOdNetworkFlow(
         synergy *
         gravity *
         modeShare *
-        networkFactor;
+        networkFactor *
+        tidalDirFactor;
 
       if (rawTrips < 1) continue;
 
@@ -901,7 +1022,7 @@ export function evaluateOdNetworkFlow(
     flow.transferShare = denom > 0 ? flow.transferVolume / denom : 0;
   }
 
-  // 汇总区间日均断面与高峰小时满载率（计入大小交路与快慢车叠加运力）
+  // 汇总区间日均断面与高峰小时满载率（计入大小交路、快慢车与故障限流）
   const segments: Record<string, SegmentOdFlow> = {};
   for (const [uKey, rawFlow] of Object.entries(segmentFlowsAccum)) {
     const dailySectionFlow = Math.round(rawFlow);
@@ -912,7 +1033,8 @@ export function evaluateOdNetworkFlow(
     const trainsPerHour =
       segmentTrainsPerHour[uKey] ?? 60 / Math.max(1.2, headwayMinutes);
     const capPax = segmentCapacityPax[uKey] ?? TRAIN_CAPACITY_PAX;
-    const hourlyCapacity = trainsPerHour * capPax;
+    const faultCap = segmentFaultCapFactor[uKey] ?? 1;
+    const hourlyCapacity = trainsPerHour * capPax * faultCap;
     const loadFactor = hourlyCapacity > 0 ? peakHourFlow / hourlyCapacity : 0;
 
     segments[uKey] = {

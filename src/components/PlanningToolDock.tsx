@@ -1,6 +1,9 @@
 import React from 'react';
 import {
+  Activity,
   Eraser,
+  GitBranch,
+  Map as MapIcon,
   MapPin,
   MousePointer2,
   PenTool,
@@ -12,6 +15,7 @@ import type {
   DesignSpeedKmh,
   EditorToolMode,
   LineRollingStockType,
+  MapViewMode,
   MetroLine,
   SegmentOperationStatus,
 } from '../types/metro';
@@ -28,6 +32,8 @@ import {
 interface PlanningToolDockProps {
   toolMode: EditorToolMode;
   onChangeToolMode: (mode: EditorToolMode) => void;
+  mapViewMode: MapViewMode;
+  onChangeMapViewMode: (mode: MapViewMode) => void;
   lines: MetroLine[];
   activeLineId: string | null;
   onSelectActiveLine: (lineId: string) => void;
@@ -45,51 +51,63 @@ interface PlanningToolDockProps {
 
 const TOOL_ITEMS: ReadonlyArray<{
   mode: EditorToolMode;
-  label: string;
-  shortcut: string;
-  hint: string;
+  tooltip: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   {
     mode: 'select',
-    label: '选择',
-    shortcut: '1',
-    hint: '选中站点/区间/车辆段、拖拽移位或调整弯道（快捷键 1）',
+    tooltip: '选取与拖拽 (1)',
     icon: MousePointer2,
   },
   {
     mode: 'build-station',
-    label: '建车站',
-    shortcut: '2',
-    hint: '点击地图任意位置放置未通车独立站（快捷键 2）',
+    tooltip: '建造车站 (2)',
     icon: MapPin,
   },
   {
     mode: 'draw-line',
-    label: '画笔连线',
-    shortcut: '3',
-    hint: '拖曳直连或依次点站点连线；先点空地加弯点可无级沿街绕弯（快捷键 3）',
+    tooltip: '画笔连线 (3)',
     icon: PenTool,
   },
   {
     mode: 'erase',
-    label: '拆线橡皮擦',
-    shortcut: '4',
-    hint: '点击区间拆除连线（保留站点），或点击删除车站/车辆段（快捷键 4）',
+    tooltip: '拆线橡皮擦 (4)',
     icon: Eraser,
   },
   {
     mode: 'build-depot',
-    label: '建车辆段',
-    shortcut: '5',
-    hint: '在郊区低地价地块建造车辆段/停车场并用画笔拉线接驳正线，扩容配车上限（快捷键 5）',
+    tooltip: '建造车辆段 (5)',
     icon: Warehouse,
+  },
+];
+
+const VIEW_ITEMS: ReadonlyArray<{
+  mode: MapViewMode;
+  tooltip: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  {
+    mode: 'standard',
+    tooltip: '标准路网视图',
+    icon: MapIcon,
+  },
+  {
+    mode: 'congestion',
+    tooltip: '断面拥挤热力图',
+    icon: Activity,
+  },
+  {
+    mode: 'od-flow',
+    tooltip: '全网 OD 流向视图',
+    icon: GitBranch,
   },
 ];
 
 export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
   toolMode,
   onChangeToolMode,
+  mapViewMode,
+  onChangeMapViewMode,
   lines,
   activeLineId,
   onSelectActiveLine,
@@ -104,99 +122,55 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
   const isLoop = activeLine ? isLineHasLoop(activeLine) : false;
   const activeStandard = activeLine
     ? resolveLineSpeedAndStock(activeLine)
-    : { rollingStockType: 'B' as LineRollingStockType, defaultSpeedKmh: 80 as DesignSpeedKmh };
+    : {
+        rollingStockType: 'B' as LineRollingStockType,
+        defaultSpeedKmh: 80 as DesignSpeedKmh,
+      };
   const activePresetId = `${activeStandard.rollingStockType}-${activeStandard.defaultSpeedKmh}`;
 
   return (
-    <div
-      role="toolbar"
-      aria-label="路网规划工具栏"
-      className="fixed bottom-4 left-1/2 z-[880] flex -translate-x-1/2 items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white/94 p-1 text-xs text-slate-800 shadow-lg backdrop-blur-md max-w-[96vw] overflow-x-auto"
-    >
-      <div className="flex items-center gap-1 shrink-0">
-        {TOOL_ITEMS.map(({ mode, label, shortcut, hint, icon: Icon }) => {
-          const active = toolMode === mode;
-          const isErase = mode === 'erase';
-          return (
-            <button
-              key={mode}
-              type="button"
-              title={hint}
-              aria-pressed={active}
-              onClick={() => onChangeToolMode(mode)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                active
-                  ? isErase
-                    ? 'bg-rose-600 text-white shadow-xs'
-                    : 'bg-sky-600 text-white shadow-xs'
-                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
-              <span>{label}</span>
-              <span
-                className={`font-mono-tabular text-[10px] ${
-                  active ? 'text-white/80' : 'text-slate-400'
-                }`}
-              >
-                {shortcut}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
+    <div className="pointer-events-none fixed bottom-5 left-1/2 z-[880] flex -translate-x-1/2 flex-col items-center gap-2 max-w-[96vw]">
+      {/* 上下文极简二级胶囊（仅在画笔或建段模式下展开） */}
       {toolMode === 'build-depot' && onChangeDepotBuildTier && (
-        <div className="flex items-center gap-1.5 border-l border-slate-200 pl-2 pr-1 shrink-0">
-          <div
-            role="group"
-            aria-label="车辆段规模"
-            className="flex items-center rounded border border-slate-200 bg-slate-100 p-0.5"
+        <div className="mf-fade-up mf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-slate-700">
+          <button
+            type="button"
+            onClick={() => onChangeDepotBuildTier('depot')}
+            className={`h-6 rounded-full px-2.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              depotBuildTier === 'depot'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
           >
-            <button
-              type="button"
-              title="综合车辆段：扩充 +22 列配车上限，郊区建造更划算"
-              onClick={() => onChangeDepotBuildTier('depot')}
-              className={`h-6 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                depotBuildTier === 'depot'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              综合车辆段 +22列
-            </button>
-            <button
-              type="button"
-              title="小型停车场：造价低，扩充 +10 列配车上限"
-              onClick={() => onChangeDepotBuildTier('stabling-yard')}
-              className={`h-6 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                depotBuildTier === 'stabling-yard'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500 hover:text-slate-900'
-              }`}
-            >
-              停车场 +10列
-            </button>
-          </div>
-          <span className="text-[11px] text-slate-500 whitespace-nowrap">
-            郊区建段省 42% 地价
-          </span>
+            综合车辆段 +22列
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeDepotBuildTier('stabling-yard')}
+            className={`h-6 rounded-full px-2.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              depotBuildTier === 'stabling-yard'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            停车场 +10列
+          </button>
         </div>
       )}
 
       {toolMode === 'draw-line' && (
-        <div className="flex items-center gap-1.5 border-l border-slate-200 pl-2 pr-1 shrink-0">
+        <div className="mf-fade-up mf-glass pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-full px-3 py-1 text-[11px] text-slate-800">
           {activeLine ? (
-            <div className="flex items-center gap-1.5">
+            <>
               <span
-                className="inline-block h-2.5 w-2.5 rounded-xs shrink-0"
+                className="inline-block h-2.5 w-2.5 rounded-full shrink-0"
                 style={{ backgroundColor: activeLine.color }}
               />
               <select
                 aria-label="画笔当前绘制线路"
                 value={activeLine.id}
                 onChange={(e) => onSelectActiveLine(e.target.value)}
-                className="h-7 max-w-[122px] rounded border border-slate-200 bg-slate-50 px-1.5 text-[11px] font-medium text-slate-800 focus:border-sky-500 focus:outline-none cursor-pointer"
+                className="h-6 max-w-[120px] rounded-full bg-transparent px-1 font-medium text-slate-900 focus:outline-none cursor-pointer"
               >
                 {lines.map((line) => {
                   const uniqCount = getLineUniqueStationIds(line).length;
@@ -212,7 +186,6 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
               {onSelectLineStandard && (
                 <select
                   aria-label="线路制式与设计时速"
-                  title="选择车辆制式与设计时速（80/100/120/160 km/h）"
                   value={
                     LINE_STANDARD_PRESETS.some((p) => p.id === activePresetId)
                       ? activePresetId
@@ -230,7 +203,7 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
                       );
                     }
                   }}
-                  className="h-7 rounded border border-slate-200 bg-slate-50 px-1.5 text-[11px] font-medium text-slate-800 focus:border-sky-500 focus:outline-none cursor-pointer"
+                  className="h-6 rounded-full border border-slate-900/[0.08] bg-white/80 px-2 font-medium text-slate-800 focus:outline-none cursor-pointer"
                 >
                   {LINE_STANDARD_PRESETS.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -246,27 +219,24 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
               )}
 
               {isLoop && (
-                <span className="text-[11px] font-medium text-emerald-700 whitespace-nowrap">
+                <span className="text-[10px] font-medium text-emerald-700 whitespace-nowrap">
                   已成环
                 </span>
               )}
-            </div>
+            </>
           ) : (
-            <span className="text-[11px] text-slate-500 whitespace-nowrap">
-              拖曳或点击站点建 1号线
+            <span className="px-1 text-slate-500 whitespace-nowrap">
+              拖曳或点站建 1号线
             </span>
           )}
 
-          <div
-            role="group"
-            aria-label="画笔默认区段状态"
-            className="flex items-center rounded border border-slate-200 bg-slate-100 p-0.5"
-          >
+          <span className="h-3.5 w-px bg-slate-900/[0.08]" aria-hidden="true" />
+
+          <div className="flex items-center gap-0.5 rounded-full bg-slate-900/[0.04] p-0.5">
             <button
               type="button"
-              title="连线后直接正式通车运营"
               onClick={() => onChangeBrushBuildStatus('operational')}
-              className={`h-6 rounded px-1.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 brushBuildStatus === 'operational'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
@@ -276,9 +246,8 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
             </button>
             <button
               type="button"
-              title="连线先设为虚线在建/预留区段（暂不发车、不收维护费）"
               onClick={() => onChangeBrushBuildStatus('under-construction')}
-              className={`h-6 rounded px-1.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
                 brushBuildStatus === 'under-construction'
                   ? 'bg-amber-500 text-white shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
@@ -291,14 +260,87 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
           <button
             type="button"
             onClick={onAddLine}
-            title="新建下一条线路并用画笔绘制"
-            className="inline-flex h-7 items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[11px] font-medium text-slate-700 transition-colors hover:border-sky-400 hover:bg-sky-50 hover:text-sky-700 whitespace-nowrap shrink-0 cursor-pointer"
+            title="新建线路"
+            className="inline-flex h-6 items-center gap-1 rounded-full bg-slate-900 px-2.5 text-[10px] font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
           >
             <Plus className="h-3 w-3" />
-            新线
+            <span>新线</span>
           </button>
         </div>
       )}
+
+      {/* 极简线型图标悬浮工具岛（Hover 显示简短提示） */}
+      <div
+        role="toolbar"
+        aria-label="路网规划工具岛"
+        className="mf-glass pointer-events-auto flex items-center gap-1 rounded-full p-1.5"
+      >
+        {TOOL_ITEMS.map(({ mode, tooltip, icon: Icon }) => {
+          const active = toolMode === mode;
+          const isErase = mode === 'erase';
+          return (
+            <div key={mode} className="group relative">
+              <button
+                type="button"
+                aria-label={tooltip}
+                aria-pressed={active}
+                onClick={() => onChangeToolMode(mode)}
+                className={`inline-flex h-10 w-10 items-center justify-center rounded-full transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+                  active
+                    ? isErase
+                      ? 'bg-rose-600 text-white shadow-sm'
+                      : 'bg-slate-900 text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-950'
+                }`}
+              >
+                <Icon className="h-[18px] w-[18px] stroke-[1.75]" />
+              </button>
+              <span
+                role="tooltip"
+                className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 rounded-full bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 shadow-md backdrop-blur-sm transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 whitespace-nowrap"
+              >
+                {tooltip}
+              </span>
+            </div>
+          );
+        })}
+
+        <span
+          className="mx-0.5 h-5 w-px bg-slate-900/[0.09] shrink-0"
+          aria-hidden="true"
+        />
+
+        {VIEW_ITEMS.map(({ mode, tooltip, icon: Icon }) => {
+          const active = mapViewMode === mode;
+          return (
+            <div key={mode} className="group relative">
+              <button
+                type="button"
+                aria-label={tooltip}
+                aria-pressed={active}
+                onClick={() => onChangeMapViewMode(mode)}
+                className={`inline-flex h-10 w-10 items-center justify-center rounded-full transition-all duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+                  active
+                    ? mode === 'congestion'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : mode === 'od-flow'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'bg-sky-600 text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-900/[0.06] hover:text-slate-950'
+                }`}
+              >
+                <Icon className="h-[18px] w-[18px] stroke-[1.75]" />
+              </button>
+              <span
+                role="tooltip"
+                className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 rounded-full bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 shadow-md backdrop-blur-sm transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 whitespace-nowrap"
+              >
+                {tooltip}
+              </span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 };

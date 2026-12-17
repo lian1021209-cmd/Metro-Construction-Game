@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
-import { CityMissionBar } from './components/CityMissionBar';
+import { AchievementsModal } from './components/AchievementsModal';
+import { AnnualReportModal } from './components/AnnualReportModal';
+import {
+  CityMissionBar,
+  CityMissionSummaryContent,
+} from './components/CityMissionBar';
 import { FeedbackModal } from './components/FeedbackModal';
 import { FinanceModal } from './components/FinanceModal';
 import { FloatingInspector } from './components/FloatingInspector';
 import { LeafletBlueprintMap } from './components/LeafletBlueprintMap';
-import { OnboardingGuide } from './components/OnboardingGuide';
 import { OperationGradeModal } from './components/OperationGradeModal';
 import { PlanningToolDock } from './components/PlanningToolDock';
 import { SaveShareModal } from './components/SaveShareModal';
@@ -24,10 +28,19 @@ import type {
   EditorToolMode,
   GeoPoint,
   RealismConfig,
+  SegmentFault,
   SegmentOperationStatus,
+  TrackedPassengerPlan,
 } from './types/metro';
+import { ACHIEVEMENT_SPECS } from './utils/achievementsAndReports';
 import { exportCleanBlueprintPng } from './utils/exportBlueprintPng';
+import { getLineSections } from './utils/lineSections';
 import { evaluateOperationGrade } from './utils/operationGrade';
+import {
+  computeLiveTrainTelemetry,
+  evaluateTrackedPassengerLiveState,
+  sampleTrackedPassengerPlan,
+} from './utils/passengerTracking';
 import { computeStationWaitingMetrics } from './utils/trainSimulation';
 
 export default function App() {
@@ -97,6 +110,9 @@ export default function App() {
     deleteStation,
     updateSegmentMeta,
     grantFundsYi,
+    spendOperationFundsYi,
+    runtimeFaults,
+    syncRuntimeFaults,
     networkEpoch,
     resetToStarter,
     clearNetwork,
@@ -124,38 +140,24 @@ export default function App() {
     simDay,
     timePeriod,
     resetClock,
+    skipNightMaintenance,
   } = useSimClock(realism.peakTideFlow);
 
   const [startScreenOpen, setStartScreenOpen] = useState(true);
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [financeModalOpen, setFinanceModalOpen] = useState(false);
   const [gradeModalOpen, setGradeModalOpen] = useState(false);
+  const [achievementsModalOpen, setAchievementsModalOpen] = useState(false);
+  const [annualReportModalOpen, setAnnualReportModalOpen] = useState(false);
   const [saveShareModalOpen, setSaveShareModalOpen] = useState(false);
   const [screenshotMode, setScreenshotMode] = useState(false);
   const [toolMode, setToolMode] = useState<EditorToolMode>('select');
   const [depotBuildTier, setDepotBuildTier] = useState<DepotTier>('depot');
   const [brushBuildStatus, setBrushBuildStatus] =
     useState<SegmentOperationStatus>('operational');
+  const [trackedPassenger, setTrackedPassenger] =
+    useState<TrackedPassengerPlan | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
-  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
-    try {
-      return (
-        window.localStorage.getItem('metroforge_onboarding_dismissed_v1') ===
-        '1'
-      );
-    } catch {
-      return false;
-    }
-  });
-
-  const handleDismissOnboarding = () => {
-    setOnboardingDismissed(true);
-    try {
-      window.localStorage.setItem('metroforge_onboarding_dismissed_v1', '1');
-    } catch {
-      // 静默忽略浏览器存储受限环境
-    }
-  };
 
   useEffect(() => {
     if (customCity) {
@@ -215,6 +217,10 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectTarget]);
 
+  const currentCityLabel = customCity
+    ? customCity.name
+    : CITY_PRESETS[cityPreset].name;
+
   const baseStationWaiting = useMemo(
     () =>
       computeStationWaitingMetrics(
@@ -223,9 +229,24 @@ export default function App() {
         odEvaluation,
         displayMinute,
         realism,
-        depots
+        depots,
+        runtimeFaults
       ),
-    [depots, displayMinute, lines, odEvaluation, realism, stations]
+    [depots, displayMinute, lines, odEvaluation, realism, runtimeFaults, stations]
+  );
+
+  const baseGradeReport = useMemo(
+    () =>
+      evaluateOperationGrade({
+        lines,
+        stations,
+        odEvaluation,
+        dailyFinance,
+        stationWaiting: baseStationWaiting,
+        cityPreset,
+        isCustomCity: Boolean(customCity),
+      }),
+    [baseStationWaiting, cityPreset, customCity, dailyFinance, lines, odEvaluation, stations]
   );
 
   const {
@@ -236,8 +257,23 @@ export default function App() {
     gameplayNotice,
     dismissGameplayNotice,
     todayHealthStatus,
+    segmentWear,
+    avgSegmentWear,
+    nightMaintenanceCostYi,
+    activeFaults,
+    repairSegmentFault,
+    dispatchShortTurnBypass,
+    boostParallelLine,
+    executeNightMaintenance,
+    unlockedAchievements,
+    noOverloadStreakDays,
+    completedAnnualReports,
+    currentYearSummary,
+    pendingAnnualReport,
+    dismissAnnualReport,
   } = useCityMissions({
     cityPreset,
+    cityLabel: currentCityLabel,
     isCustomCity: Boolean(customCity),
     networkEpoch,
     lines,
@@ -246,12 +282,19 @@ export default function App() {
     realism,
     odEvaluation,
     dailyFinance,
+    operationGradeReport: baseGradeReport,
     baseStationWaiting,
     displayTotalMinute,
     simSpeed,
     economyMode,
     onGrantFundsYi: grantFundsYi,
+    onSpendOperationFundsYi: spendOperationFundsYi,
+    onUpdateLine: updateLine,
   });
+
+  useEffect(() => {
+    syncRuntimeFaults(activeFaults);
+  }, [activeFaults, syncRuntimeFaults]);
 
   const operationGradeReport = useMemo(
     () =>
@@ -276,6 +319,75 @@ export default function App() {
       stations,
     ]
   );
+
+  useEffect(() => {
+    setTrackedPassenger(null);
+  }, [networkEpoch]);
+
+  const trackedPassengerState = useMemo(() => {
+    if (!trackedPassenger) return null;
+    if (!stations[trackedPassenger.originId] || !stations[trackedPassenger.destinationId]) {
+      return null;
+    }
+    return evaluateTrackedPassengerLiveState(
+      trackedPassenger,
+      displayTotalMinute,
+      stations,
+      lines
+    );
+  }, [displayTotalMinute, lines, stations, trackedPassenger]);
+
+  const liveTrainTelemetry = useMemo(() => {
+    if (selection?.kind !== 'train') return null;
+    return computeLiveTrainTelemetry({
+      trainId: selection.trainId,
+      lines,
+      stations,
+      odEvaluation,
+      simMinutes: displayMinute,
+      realism,
+      depots,
+      activeFaults,
+    });
+  }, [
+    activeFaults,
+    depots,
+    displayMinute,
+    lines,
+    odEvaluation,
+    realism,
+    selection,
+    stations,
+  ]);
+
+  const handleTrackRandomPassenger = (
+    originStationId: string,
+    preferredDestId?: string
+  ) => {
+    const plan = sampleTrackedPassengerPlan({
+      originId: originStationId,
+      preferredDestId,
+      lines,
+      stations,
+      odEvaluation,
+      stationWaiting: effectiveStationWaiting,
+      currentSimTotalMinute: displayTotalMinute,
+      periodLabel: timePeriod.periodLabel,
+      activeFaults,
+    });
+    if (!plan) {
+      setStatusToast('当前站点暂无可通达的运营目的地客流，请先连通更多运营区间');
+      return;
+    }
+    setTrackedPassenger(plan);
+  };
+
+  const handleSelectTrackedPassengerPlan = (plan: TrackedPassengerPlan) => {
+    setTrackedPassenger({
+      ...plan,
+      spawnTotalMinute: displayTotalMinute,
+    });
+  };
 
   const handleSelectCity = (targetCity: CityPresetId) => {
     switchCityPreset(targetCity);
@@ -334,6 +446,42 @@ export default function App() {
     selectTarget({ kind: 'station', stationId });
   };
 
+  const handleFocusFaultSegment = (fault: SegmentFault) => {
+    const stA = stations[fault.fromId];
+    const stB = stations[fault.toId];
+    if (stA && stB) {
+      mapRef.current?.panTo(
+        [
+          (stA.position.lat + stB.position.lat) / 2,
+          (stA.position.lng + stB.position.lng) / 2,
+        ],
+        { animate: true }
+      );
+    }
+    const line = lines.find((l) => l.id === fault.lineId);
+    if (!line) return;
+    const sections = getLineSections(line);
+    for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+      const sec = sections[sIdx];
+      for (let i = 0; i < sec.length - 1; i += 1) {
+        if (
+          (sec[i] === fault.fromId && sec[i + 1] === fault.toId) ||
+          (sec[i] === fault.toId && sec[i + 1] === fault.fromId)
+        ) {
+          selectTarget({
+            kind: 'segment',
+            lineId: fault.lineId,
+            fromId: sec[i],
+            toId: sec[i + 1],
+            sectionIndex: sIdx,
+            segmentIndex: i,
+          });
+          return;
+        }
+      }
+    }
+  };
+
   const handleLoadSlot = (slotId: string) => {
     const snap = loadSaveSlot(slotId);
     if (snap) {
@@ -369,6 +517,8 @@ export default function App() {
 
     setFinanceModalOpen(false);
     setGradeModalOpen(false);
+    setAchievementsModalOpen(false);
+    setAnnualReportModalOpen(false);
     setSaveShareModalOpen(false);
     setFeedbackModalOpen(false);
     setScreenshotMode(true);
@@ -400,10 +550,6 @@ export default function App() {
     }
   };
 
-  const currentCityLabel = customCity
-    ? customCity.name
-    : CITY_PRESETS[cityPreset].name;
-
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-white text-slate-900">
       {!screenshotMode && (
@@ -419,8 +565,6 @@ export default function App() {
           stationCount={Object.keys(stations).length}
           onSelectActiveLine={(lineId) => setActiveLineId(lineId || null)}
           onAddLine={addLine}
-          mapViewMode={mapViewMode}
-          onChangeMapViewMode={setMapViewMode}
           layerVisibility={layerVisibility}
           onToggleLayer={toggleLayerVisibility}
           snapToGrid={snapToGrid}
@@ -438,33 +582,57 @@ export default function App() {
           onSelectSimSpeed={setSimSpeed}
           simDay={simDay}
           timePeriod={timePeriod}
+          onSkipNightMaintenance={skipNightMaintenance}
           economyMode={economyMode}
           onChangeEconomyMode={setEconomyMode}
           fundsYi={fundsYi}
           dailyNetWan={dailyFinance.dailyNetWan}
+          totalDailyRidership={odEvaluation.totalDailyRidership}
+          operationGrade={operationGradeReport.grade}
+          operationGradeScore={operationGradeReport.overallScore}
+          unlockedBadgeCount={unlockedAchievements.length}
+          totalBadgeCount={ACHIEVEMENT_SPECS.length}
           onOpenFinanceModal={() => setFinanceModalOpen(true)}
+          onOpenGradeModal={() => setGradeModalOpen(true)}
+          onOpenAchievementsModal={() => setAchievementsModalOpen(true)}
+          onOpenAnnualReportModal={() => setAnnualReportModalOpen(true)}
           onOpenSaveShareModal={() => setSaveShareModalOpen(true)}
           onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
           onExportScreenshot={() => void handleExportScreenshot()}
           isExportingScreenshot={screenshotMode}
+          missionSummaryContent={
+            <CityMissionSummaryContent
+              stage={gameplayState.stage}
+              simDay={simDay}
+              operationScore={gameplayState.operationScore}
+              cityReputation={gameplayState.cityReputation ?? 78}
+              economyMode={economyMode}
+              missionEvaluations={missionEvaluations}
+              claimedMissionIds={claimedMissionIds}
+              todayHealthStatus={todayHealthStatus}
+              onFocusGeoPoint={handleFocusGeoPoint}
+            />
+          }
         >
           <CityMissionBar
-            stage={gameplayState.stage}
-            simDay={simDay}
-            operationScore={gameplayState.operationScore}
-            cityReputation={gameplayState.cityReputation ?? 78}
-            operationGrade={operationGradeReport.grade}
-            operationGradeScore={operationGradeReport.overallScore}
-            onOpenGradeModal={() => setGradeModalOpen(true)}
+            timePeriod={timePeriod}
             economyMode={economyMode}
-            missionEvaluations={missionEvaluations}
-            claimedMissionIds={claimedMissionIds}
-            todayHealthStatus={todayHealthStatus}
             activeEvent={gameplayState.activeEvent}
+            activeFaults={activeFaults}
+            avgSegmentWear={avgSegmentWear}
+            nightMaintenanceCostYi={nightMaintenanceCostYi}
+            lines={lines}
+            stations={stations}
+            odEvaluation={odEvaluation}
             displayTotalMinute={displayTotalMinute}
             effectiveStationWaiting={effectiveStationWaiting}
-            onFocusGeoPoint={handleFocusGeoPoint}
             onFocusEventStation={handleFocusEventStation}
+            onFocusFaultSegment={handleFocusFaultSegment}
+            onRepairFault={repairSegmentFault}
+            onDispatchShortTurnBypass={dispatchShortTurnBypass}
+            onBoostParallelLine={boostParallelLine}
+            onExecuteNightMaintenance={executeNightMaintenance}
+            onSkipNightMaintenance={skipNightMaintenance}
           />
         </TopToolbar>
       )}
@@ -472,17 +640,17 @@ export default function App() {
       {!screenshotMode && budgetAlert && (
         <div
           role="alert"
-          className="fixed top-20 left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2.5 rounded-lg border border-rose-200 bg-white/95 px-4 py-2.5 text-xs text-rose-800 shadow-lg backdrop-blur-md"
+          className="mf-glass fixed top-16 left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-rose-800"
         >
-          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
-          <span className="leading-relaxed">{budgetAlert}</span>
+          <AlertTriangle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
+          <span className="truncate">{budgetAlert}</span>
           <button
             type="button"
             onClick={dismissBudgetAlert}
             aria-label="关闭资金提示"
-            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-rose-500 hover:bg-rose-50 cursor-pointer shrink-0"
+            className="ml-1 inline-flex h-5 w-5 items-center justify-center rounded-full text-rose-500 hover:bg-rose-50 cursor-pointer shrink-0"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       )}
@@ -490,33 +658,33 @@ export default function App() {
       {!screenshotMode && gameplayNotice && !budgetAlert && (
         <div
           role="status"
-          className={`fixed top-20 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2.5 rounded-lg border bg-white/95 px-4 py-2 text-xs shadow-lg backdrop-blur-md ${
+          className={`mf-glass fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs ${
             gameplayNotice.tone === 'success'
-              ? 'border-emerald-200 text-emerald-800'
+              ? 'text-emerald-800'
               : gameplayNotice.tone === 'danger'
-              ? 'border-rose-200 text-rose-800'
-              : 'border-amber-300 text-amber-900'
+              ? 'text-rose-800'
+              : 'text-amber-900'
           }`}
         >
           {gameplayNotice.tone === 'success' ? (
-            <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
           ) : (
             <AlertTriangle
-              className={`h-4 w-4 shrink-0 ${
+              className={`h-3.5 w-3.5 shrink-0 ${
                 gameplayNotice.tone === 'danger'
                   ? 'text-rose-600'
                   : 'text-amber-600'
               }`}
             />
           )}
-          <span className="leading-relaxed">{gameplayNotice.text}</span>
+          <span className="truncate">{gameplayNotice.text}</span>
           <button
             type="button"
             onClick={dismissGameplayNotice}
             aria-label="关闭委托与事件提示"
-            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0"
+            className="ml-1 inline-flex h-5 w-5 items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 cursor-pointer shrink-0"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       )}
@@ -524,22 +692,22 @@ export default function App() {
       {!screenshotMode && statusToast && !budgetAlert && !gameplayNotice && (
         <div
           role="status"
-          className="fixed top-20 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2.5 rounded-lg border border-emerald-200 bg-white/95 px-4 py-2 text-xs text-emerald-800 shadow-lg backdrop-blur-md"
+          className="mf-glass fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-emerald-800"
         >
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
-          <span className="leading-relaxed">{statusToast}</span>
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+          <span className="truncate">{statusToast}</span>
           <button
             type="button"
             onClick={() => setStatusToast(null)}
             aria-label="关闭提示"
-            className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded text-emerald-500 hover:bg-emerald-50 cursor-pointer shrink-0"
+            className="ml-1 inline-flex h-5 w-5 items-center justify-center rounded-full text-emerald-500 hover:bg-emerald-50 cursor-pointer shrink-0"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       )}
 
-      <main className="h-full w-full">
+      <main className={`h-full w-full ${startScreenOpen ? 'mf-ambient-map' : ''}`}>
         <LeafletBlueprintMap
           cityPreset={cityPreset}
           customCity={customCity}
@@ -579,6 +747,9 @@ export default function App() {
           simSpeed={simSpeed}
           simMinutesRef={simMinutesRef}
           stationWaiting={effectiveStationWaiting}
+          activeFaults={activeFaults}
+          trackedPassenger={trackedPassenger}
+          trackedPassengerState={trackedPassengerState}
           hideUiForScreenshot={screenshotMode}
         />
       </main>
@@ -587,6 +758,8 @@ export default function App() {
         <PlanningToolDock
           toolMode={toolMode}
           onChangeToolMode={setToolMode}
+          mapViewMode={mapViewMode}
+          onChangeMapViewMode={setMapViewMode}
           lines={lines}
           activeLineId={activeLineId}
           onSelectActiveLine={(lineId) => setActiveLineId(lineId || null)}
@@ -614,6 +787,19 @@ export default function App() {
           lines={lines}
           odEvaluation={odEvaluation}
           stationWaiting={effectiveStationWaiting}
+          timePeriod={timePeriod}
+          displayTotalMinute={displayTotalMinute}
+          trackedPassenger={trackedPassenger}
+          trackedPassengerState={trackedPassengerState}
+          onTrackRandomPassenger={handleTrackRandomPassenger}
+          onSelectTrackedPassengerPlan={handleSelectTrackedPassengerPlan}
+          onClearTrackedPassenger={() => setTrackedPassenger(null)}
+          liveTrainTelemetry={liveTrainTelemetry}
+          segmentWear={segmentWear}
+          activeFaults={activeFaults}
+          onRepairFault={repairSegmentFault}
+          onDispatchShortTurnBypass={dispatchShortTurnBypass}
+          onBoostParallelLine={boostParallelLine}
           onUpdateStation={updateStation}
           onUpgradeStationTurnback={upgradeStationTurnback}
           onUpgradeStationTransferType={upgradeStationTransferType}
@@ -669,6 +855,30 @@ export default function App() {
       )}
 
       {!screenshotMode && (
+        <AchievementsModal
+          open={achievementsModalOpen}
+          onClose={() => setAchievementsModalOpen(false)}
+          cityLabel={currentCityLabel}
+          unlockedRecords={unlockedAchievements}
+          noOverloadStreakDays={noOverloadStreakDays}
+          cityReputation={gameplayState.cityReputation ?? 78}
+        />
+      )}
+
+      {!screenshotMode && !startScreenOpen && (
+        <AnnualReportModal
+          open={annualReportModalOpen || Boolean(pendingAnnualReport)}
+          onClose={() => {
+            setAnnualReportModalOpen(false);
+            dismissAnnualReport();
+          }}
+          pendingReport={pendingAnnualReport}
+          currentYearSummary={currentYearSummary}
+          completedReports={completedAnnualReports}
+        />
+      )}
+
+      {!screenshotMode && (
         <SaveShareModal
           open={saveShareModalOpen}
           onClose={() => setSaveShareModalOpen(false)}
@@ -711,11 +921,6 @@ export default function App() {
         />
       )}
 
-      <OnboardingGuide
-        visible={!screenshotMode && !startScreenOpen && !onboardingDismissed}
-        shiftLeft={Boolean(selection) && !inspectorCollapsed}
-        onDismiss={handleDismissOnboarding}
-      />
     </div>
   );
 }

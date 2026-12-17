@@ -6,6 +6,7 @@ import type {
   MetroLine,
   MetroStation,
   ThroughServicePair,
+  TrackAlignmentType,
   TransferType,
   TurnbackTrackType,
 } from '../types/metro';
@@ -224,10 +225,124 @@ export const TRANSFER_TYPE_SPECS: Record<
   },
 };
 
+export const TRACK_ALIGNMENT_SPECS: Record<
+  TrackAlignmentType,
+  {
+    label: string;
+    shortLabel: string;
+    defaultDepthMeters: number;
+    description: string;
+  }
+> = {
+  underground: {
+    label: '地下盾构',
+    shortLabel: '盾构',
+    defaultDepthMeters: -14,
+    description: '全地下盾构敷设，不占地面且噪音零影响，造价与工期较高',
+  },
+  elevated: {
+    label: '高架桥梁',
+    shortLabel: '高架',
+    defaultDepthMeters: 9,
+    description: '高架桥墩敷设，造价约地下一半且施工更快，低繁荣区有轻微景观/噪音影响',
+  },
+  'at-grade': {
+    label: '地面线路',
+    shortLabel: '地面',
+    defaultDepthMeters: 0,
+    description: '地面封闭路基，造价与工期最低，不可直接穿过核心商圈与主干道密集区',
+  },
+};
+
+export const UNDERGROUND_DEPTH_TIERS = [-14, -22, -32] as const;
+
 export function getStationTransferType(
   station?: MetroStation | null
 ): TransferType {
   return station?.transferType ?? 'passage';
+}
+
+export function getStationLineDepthMeters(
+  station?: MetroStation | null,
+  lineId?: string | null,
+  fallbackAlignment?: TrackAlignmentType
+): number {
+  if (!station) {
+    return TRACK_ALIGNMENT_SPECS[fallbackAlignment ?? 'underground'].defaultDepthMeters;
+  }
+  if (lineId && station.lineDepthsMeters && typeof station.lineDepthsMeters[lineId] === 'number') {
+    return station.lineDepthsMeters[lineId];
+  }
+  if (typeof station.depthMeters === 'number') {
+    return station.depthMeters;
+  }
+  return TRACK_ALIGNMENT_SPECS[station.alignment ?? fallbackAlignment ?? 'underground'].defaultDepthMeters;
+}
+
+export function computeDepthDiffTransferPenalty(
+  station: MetroStation | undefined | null,
+  lineAId: string,
+  lineBId: string
+): {
+  depthA: number;
+  depthB: number;
+  depthGapMeters: number;
+  extraWalkMinutes: number;
+  isDeepLongPassage: boolean;
+} {
+  const depthA = getStationLineDepthMeters(station, lineAId);
+  const depthB = getStationLineDepthMeters(station, lineBId);
+  const depthGapMeters = Math.abs(depthA - depthB);
+  let extraWalkMinutes = 0;
+  if (depthGapMeters >= 24) extraWalkMinutes = 2.6;
+  else if (depthGapMeters >= 16) extraWalkMinutes = 1.9;
+  else if (depthGapMeters >= 11) extraWalkMinutes = 1.2;
+  else if (depthGapMeters >= 7) extraWalkMinutes = 0.6;
+
+  return {
+    depthA,
+    depthB,
+    depthGapMeters,
+    extraWalkMinutes,
+    isDeepLongPassage: depthGapMeters >= 12,
+  };
+}
+
+export function computeStationEffectiveTransferPenaltyMin(
+  station: MetroStation | undefined | null,
+  lineAId: string,
+  lineBId: string
+): number {
+  const base = TRANSFER_TYPE_SPECS[getStationTransferType(station)].transferPenaltyMin;
+  const depthDiff = computeDepthDiffTransferPenalty(station, lineAId, lineBId);
+  return Number((base + depthDiff.extraWalkMinutes).toFixed(1));
+}
+
+export function assignDepthForLineAtStation(
+  station: MetroStation,
+  lineId: string,
+  alignment: TrackAlignmentType
+): Record<string, number> {
+  const currentMap = { ...(station.lineDepthsMeters ?? {}) };
+  if (typeof currentMap[lineId] === 'number') {
+    return currentMap;
+  }
+  if (alignment === 'elevated') {
+    currentMap[lineId] = 9;
+    return currentMap;
+  }
+  if (alignment === 'at-grade') {
+    currentMap[lineId] = 0;
+    return currentMap;
+  }
+  const usedDepths = new Set<number>(Object.values(currentMap));
+  if (typeof station.depthMeters === 'number' && station.depthMeters < 0) {
+    usedDepths.add(station.depthMeters);
+  }
+  const candidates = [-14, -22, -32, -38];
+  const picked = candidates.find((d) => !usedDepths.has(d)) ?? -32;
+  currentMap[lineId] = picked;
+  return currentMap;
 }
 
 export function canonicalThroughServicePair(

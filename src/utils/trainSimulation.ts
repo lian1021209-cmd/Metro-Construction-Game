@@ -4,6 +4,7 @@ import type {
   MetroLine,
   MetroStation,
   RealismConfig,
+  SegmentFault,
 } from '../types/metro';
 import {
   computeOperationalLineIdsByStation,
@@ -34,12 +35,15 @@ import {
 } from './lineStandards';
 import type { NetworkOdEvaluation } from './odFlowEngine';
 
+export type SimPeriodLabel = '早高峰' | '晚高峰' | '平峰' | '低谷' | '夜間檢修';
+
 export interface TimePeriodInfo {
   minutesOfDay: number;
   hhmm: string;
-  periodLabel: '早高峰' | '晚高峰' | '平峰' | '低谷';
+  periodLabel: SimPeriodLabel;
   demandMultiplier: number;
   isPeak: boolean;
+  isMaintenanceWindow: boolean;
 }
 
 export interface LineSegmentSchedule {
@@ -100,10 +104,36 @@ export function formatSimClockHHMM(simMinutes: number): string {
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
+export function findActiveFaultOnSpan(
+  activeFaults: SegmentFault[] | undefined,
+  lineId: string,
+  a: string,
+  b: string
+): SegmentFault | undefined {
+  if (!activeFaults || activeFaults.length === 0) return undefined;
+  return activeFaults.find(
+    (f) =>
+      f.lineId === lineId &&
+      ((f.fromId === a && f.toId === b) || (f.fromId === b && f.toId === a))
+  );
+}
+
+export function resolveLineHeadwayForPeriod(
+  line: MetroLine,
+  periodLabel: SimPeriodLabel = '平峰'
+): number {
+  const base = line.operationPlan?.headwayMinutes ?? 6;
+  if (periodLabel === '早高峰' || periodLabel === '晚高峰') {
+    return line.operationPlan?.peakHeadwayMinutes ?? base;
+  }
+  return line.operationPlan?.offPeakHeadwayMinutes ?? base;
+}
+
 /**
- * 依据模拟时刻返回早晚高峰 / 平峰客流波动系数
- * - 开启早晚高峰潮汐大客流时：早高峰最高 1.85x / 晚高峰最高 1.75x / 平峰 0.85–0.98x
- * - 关闭时：全天维持 1.0x 均衡客流
+ * 依据模拟时刻返回早晚高峰 / 平峰 / 夜間檢修客流波动系数
+ * - 23:30–05:30 為夜間停運檢修窗口（列車入庫保養，demandMultiplier = 0）
+ * - 開啟早晚高峰潮汐大客流時：早高峰最高 1.85x / 晚高峰最高 1.75x / 平峰 0.85–0.98x
+ * - 關閉時：白天營運時段維持 1.0x 均衡客流
  */
 export function getTimePeriodInfo(
   simMinutes: number,
@@ -112,6 +142,18 @@ export function getTimePeriodInfo(
   const minutesOfDay = ((simMinutes % 1440) + 1440) % 1440;
   const hhmm = formatSimClockHHMM(minutesOfDay);
 
+  // 夜間停運檢修窗口：23:30 (1410) - 05:30 (330)
+  if (minutesOfDay >= 1410 || minutesOfDay < 330) {
+    return {
+      minutesOfDay,
+      hhmm,
+      periodLabel: '夜間檢修',
+      demandMultiplier: 0,
+      isPeak: false,
+      isMaintenanceWindow: true,
+    };
+  }
+
   if (!peakTideFlow) {
     return {
       minutesOfDay,
@@ -119,6 +161,7 @@ export function getTimePeriodInfo(
       periodLabel: '平峰',
       demandMultiplier: 1.0,
       isPeak: false,
+      isMaintenanceWindow: false,
     };
   }
 
@@ -132,6 +175,7 @@ export function getTimePeriodInfo(
       periodLabel: '早高峰',
       demandMultiplier: Number((1.35 + 0.5 * bell).toFixed(2)),
       isPeak: true,
+      isMaintenanceWindow: false,
     };
   }
 
@@ -145,6 +189,7 @@ export function getTimePeriodInfo(
       periodLabel: '晚高峰',
       demandMultiplier: Number((1.3 + 0.45 * bell).toFixed(2)),
       isPeak: true,
+      isMaintenanceWindow: false,
     };
   }
 
@@ -160,27 +205,31 @@ export function getTimePeriodInfo(
       periodLabel: '平峰',
       demandMultiplier: isEveningShoulder ? 0.85 : 0.98,
       isPeak: false,
+      isMaintenanceWindow: false,
     };
   }
 
-  // 早间出车过渡 (06:00-07:30)
-  if (minutesOfDay >= 360 && minutesOfDay < 450) {
-    const ramp = (minutesOfDay - 360) / 90;
+  // 早间出车过渡 (05:30-07:30)
+  if (minutesOfDay >= 330 && minutesOfDay < 450) {
+    const ramp = (minutesOfDay - 330) / 120;
     return {
       minutesOfDay,
       hhmm,
       periodLabel: '低谷',
       demandMultiplier: Number((0.45 + 0.65 * ramp).toFixed(2)),
       isPeak: false,
+      isMaintenanceWindow: false,
     };
   }
 
+  // 晚间收车过渡 (21:30-23:30)
   return {
     minutesOfDay,
     hhmm,
     periodLabel: '低谷',
-    demandMultiplier: minutesOfDay >= 1290 || minutesOfDay < 330 ? 0.25 : 0.45,
+    demandMultiplier: 0.42,
     isPeak: false,
+    isMaintenanceWindow: false,
   };
 }
 
@@ -189,16 +238,19 @@ function buildCycleLegs(
   validIds: string[],
   stations: Record<string, MetroStation>,
   speedFactor: number,
-  stopSet?: Set<string>
+  stopSet?: Set<string>,
+  activeFaults?: SegmentFault[]
 ): {
   legs: LineSegmentSchedule[];
   oneWayMinutes: number;
   cycleMinutes: number;
+  faultCapacityFactor: number;
 } | null {
   if (validIds.length < 2) return null;
 
   const forwardLegs: LineSegmentSchedule[] = [];
   let oneWayMinutes = TERMINAL_TURN_MIN;
+  let faultCapacityFactor = 1.0;
 
   for (let i = 0; i < validIds.length - 1; i += 1) {
     const fromId = validIds[i];
@@ -213,17 +265,32 @@ function buildCycleLegs(
       meta.waypoints
     );
     const distMeters = polylineLengthMeters(curvePoints);
-    const speedKmh = analyzeSegmentCurveGeometry(
+    let speedKmh = analyzeSegmentCurveGeometry(
       stA.position,
       stB.position,
       meta.waypoints,
       meta.designSpeedKmh ?? 80
     ).effectiveSpeedKmh;
+
+    const fault = findActiveFaultOnSpan(activeFaults, line.id, fromId, toId);
+    let faultExtraMin = 0;
+    if (fault) {
+      if (fault.type === 'signal-degrade') {
+        speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 45);
+      } else if (fault.type === 'single-track-block') {
+        speedKmh = Math.min(speedKmh, 50);
+        faultExtraMin = 2.6;
+        faultCapacityFactor = Math.min(
+          faultCapacityFactor,
+          fault.capacityFactor ?? 0.45
+        );
+      }
+    }
+
     const effectiveMPerMin = (speedKmh * speedFactor * 1000) / 60;
-    const rideMinutes = Math.max(
-      0.35,
-      distMeters / Math.max(200, effectiveMPerMin)
-    );
+    const rideMinutes =
+      Math.max(0.35, distMeters / Math.max(200, effectiveMPerMin)) +
+      faultExtraMin;
     const isLast = i === validIds.length - 2;
     const dwellAtEndMinutes = isLast
       ? TERMINAL_TURN_MIN
@@ -257,17 +324,28 @@ function buildCycleLegs(
       meta.waypoints
     );
     const distMeters = polylineLengthMeters(curvePoints);
-    const speedKmh = analyzeSegmentCurveGeometry(
+    let speedKmh = analyzeSegmentCurveGeometry(
       stA.position,
       stB.position,
       meta.waypoints,
       meta.designSpeedKmh ?? 80
     ).effectiveSpeedKmh;
+
+    const fault = findActiveFaultOnSpan(activeFaults, line.id, fromId, toId);
+    let faultExtraMin = 0;
+    if (fault) {
+      if (fault.type === 'signal-degrade') {
+        speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 45);
+      } else if (fault.type === 'single-track-block') {
+        speedKmh = Math.min(speedKmh, 50);
+        faultExtraMin = 2.6;
+      }
+    }
+
     const effectiveMPerMin = (speedKmh * speedFactor * 1000) / 60;
-    const rideMinutes = Math.max(
-      0.35,
-      distMeters / Math.max(200, effectiveMPerMin)
-    );
+    const rideMinutes =
+      Math.max(0.35, distMeters / Math.max(200, effectiveMPerMin)) +
+      faultExtraMin;
     const isLast = i === 1;
     const dwellAtEndMinutes = isLast
       ? TERMINAL_TURN_MIN
@@ -294,7 +372,7 @@ function buildCycleLegs(
     0
   );
 
-  return { legs, oneWayMinutes, cycleMinutes };
+  return { legs, oneWayMinutes, cycleMinutes, faultCapacityFactor };
 }
 
 function computeRunOperationTimings(
@@ -306,9 +384,18 @@ function computeRunOperationTimings(
   allLines: MetroLine[],
   lineIdsByStation: Record<string, Set<string>>,
   realism?: Partial<RealismConfig>,
-  depots?: Record<string, MetroDepot>
+  depots?: Record<string, MetroDepot>,
+  periodLabel: SimPeriodLabel = '平峰',
+  activeFaults?: SegmentFault[]
 ): LineOperationTiming[] {
-  const normalSchedule = buildCycleLegs(line, validIds, stations, 0.56);
+  const normalSchedule = buildCycleLegs(
+    line,
+    validIds,
+    stations,
+    0.56,
+    undefined,
+    activeFaults
+  );
   if (!normalSchedule) return [];
 
   const formationInfo = resolveEffectiveRunFormation(
@@ -331,7 +418,11 @@ function computeRunOperationTimings(
   );
   const effectiveFleetCap = depots ? depotCapInfo.fleetCap : 40;
 
-  const rawHeadway = line.operationPlan?.headwayMinutes ?? 6;
+  const rawHeadway = resolveLineHeadwayForPeriod(line, periodLabel);
+  const peakHw = resolveLineHeadwayForPeriod(line, '早高峰');
+  const offPeakHw = resolveLineHeadwayForPeriod(line, '平峰');
+  const isPeakPeriod = periodLabel === '早高峰' || periodLabel === '晚高峰';
+
   const constrainedHeadway = Math.max(turnbackLimit.minHeadwayLimitMin, rawHeadway);
   const cappedByTurnback = rawHeadway < turnbackLimit.minHeadwayLimitMin;
 
@@ -340,10 +431,18 @@ function computeRunOperationTimings(
     2,
     Math.round(normalSchedule.cycleMinutes / Math.max(1.5, constrainedHeadway))
   );
-  const rawBaseFleet =
-    totalRuns === 1 && requestedFleet && requestedFleet >= 1
-      ? Math.max(1, Math.min(40, Math.round(requestedFleet)))
-      : idealFleetFromHeadway;
+
+  let rawBaseFleet = idealFleetFromHeadway;
+  if (totalRuns === 1 && requestedFleet && requestedFleet >= 1) {
+    if (isPeakPeriod || Math.abs(peakHw - offPeakHw) < 0.25) {
+      rawBaseFleet = Math.max(1, Math.min(40, Math.round(requestedFleet)));
+    } else {
+      const scaled = Math.round(
+        requestedFleet * (Math.max(1.5, peakHw) / Math.max(1.5, offPeakHw))
+      );
+      rawBaseFleet = Math.max(1, Math.min(40, scaled));
+    }
+  }
 
   const baseFleetCount = Math.min(effectiveFleetCap, rawBaseFleet);
   const cappedByDepot = depots ? rawBaseFleet > effectiveFleetCap : false;
@@ -372,6 +471,8 @@ function computeRunOperationTimings(
       ? constrainedHeadway
       : localEffectiveHeadway;
 
+  const capFactor = normalSchedule.faultCapacityFactor;
+
   result.push({
     lineId: line.id,
     sectionRunIndex,
@@ -381,7 +482,9 @@ function computeRunOperationTimings(
     cycleMinutes: normalSchedule.cycleMinutes,
     headwayMinutes: reportedLocalHeadway,
     fleetCount: split.mainLocalFleet,
-    hourlyCapacity: Math.round((60 / reportedLocalHeadway) * trainCapacityPax),
+    hourlyCapacity: Math.round(
+      (60 / reportedLocalHeadway) * trainCapacityPax * capFactor
+    ),
     legs: normalSchedule.legs,
     minHeadwayLimitMin: turnbackLimit.minHeadwayLimitMin,
     limitingStationId: turnbackLimit.limitingStationId,
@@ -397,7 +500,8 @@ function computeRunOperationTimings(
       validIds,
       stations,
       0.78,
-      expressInfo.expressStopIds
+      expressInfo.expressStopIds,
+      activeFaults
     );
     if (expressSchedule) {
       const expressHeadway = Math.max(
@@ -413,7 +517,11 @@ function computeRunOperationTimings(
         cycleMinutes: expressSchedule.cycleMinutes,
         headwayMinutes: expressHeadway,
         fleetCount: split.expressFleet,
-        hourlyCapacity: Math.round((60 / expressHeadway) * trainCapacityPax),
+        hourlyCapacity: Math.round(
+          (60 / expressHeadway) *
+            trainCapacityPax *
+            expressSchedule.faultCapacityFactor
+        ),
         legs: expressSchedule.legs,
       });
     }
@@ -424,7 +532,9 @@ function computeRunOperationTimings(
       line,
       shortTurn.shortRunIds,
       stations,
-      0.56
+      0.56,
+      undefined,
+      activeFaults
     );
     if (shortSchedule) {
       const shortHeadway = Math.max(
@@ -440,7 +550,11 @@ function computeRunOperationTimings(
         cycleMinutes: shortSchedule.cycleMinutes,
         headwayMinutes: shortHeadway,
         fleetCount: split.shortFleet,
-        hourlyCapacity: Math.round((60 / shortHeadway) * trainCapacityPax),
+        hourlyCapacity: Math.round(
+          (60 / shortHeadway) *
+            trainCapacityPax *
+            shortSchedule.faultCapacityFactor
+        ),
         legs: shortSchedule.legs,
       });
     }
@@ -457,7 +571,9 @@ export function computeLineSectionTimings(
   stations: Record<string, MetroStation>,
   allLines?: MetroLine[],
   realism?: Partial<RealismConfig>,
-  depots?: Record<string, MetroDepot>
+  depots?: Record<string, MetroDepot>,
+  periodLabel: SimPeriodLabel = '平峰',
+  activeFaults?: SegmentFault[]
 ): LineOperationTiming[] {
   const opRuns = getLineOperationalRuns(line, stations);
   if (opRuns.length === 0) return [];
@@ -477,7 +593,9 @@ export function computeLineSectionTimings(
       networkLines,
       lineIdsByStation,
       realism,
-      depots
+      depots,
+      periodLabel,
+      activeFaults
     );
     timings.push(...runTimings);
   });
@@ -492,14 +610,18 @@ export function computeLineOperationTiming(
   stations: Record<string, MetroStation>,
   allLines?: MetroLine[],
   realism?: Partial<RealismConfig>,
-  depots?: Record<string, MetroDepot>
+  depots?: Record<string, MetroDepot>,
+  periodLabel: SimPeriodLabel = '平峰',
+  activeFaults?: SegmentFault[]
 ): LineOperationTiming | null {
   const timings = computeLineSectionTimings(
     line,
     stations,
     allLines,
     realism,
-    depots
+    depots,
+    periodLabel,
+    activeFaults
   );
   if (timings.length === 0) return null;
   if (timings.length === 1) return timings[0];
@@ -546,13 +668,21 @@ export function computeLineOperationTiming(
 
 /**
  * 采样指定模拟时刻下全网各条线路独立运营区段上的向量小列车实时位置与朝向
+ * - 夜間檢修窗口（23:30–05:30）全網列車回庫停運，返回空陣列
  */
 export function sampleTrainsOnNetwork(
   lines: MetroLine[],
   stations: Record<string, MetroStation>,
   simMinutes: number,
-  depots?: Record<string, MetroDepot>
+  depots?: Record<string, MetroDepot>,
+  peakTideFlow = true,
+  activeFaults?: SegmentFault[]
 ): SimulatedTrainSample[] {
+  const period = getTimePeriodInfo(simMinutes, peakTideFlow);
+  if (period.isMaintenanceWindow) {
+    return [];
+  }
+
   const samples: SimulatedTrainSample[] = [];
 
   for (const line of lines) {
@@ -561,7 +691,9 @@ export function sampleTrainsOnNetwork(
       stations,
       lines,
       undefined,
-      depots
+      depots,
+      period.periodLabel,
+      activeFaults
     );
     for (const timing of timings) {
       if (timing.cycleMinutes <= 0) continue;
@@ -626,7 +758,7 @@ export function getStationComfortCapacity(
 }
 
 /**
- * 计算各站点实时候车人数与站台拥挤度（受 OD 客流、早晚高峰系数与大小交路/大站快车停靠频次影响）
+ * 计算各站点实时候车人数与站台拥挤度（受 OD 客流、早晚高峰系数、时刻表间隔与设备故障影响）
  */
 export function computeStationWaitingMetrics(
   lines: MetroLine[],
@@ -634,10 +766,20 @@ export function computeStationWaitingMetrics(
   odEvaluation: NetworkOdEvaluation,
   simMinutes: number,
   realism?: Partial<RealismConfig>,
-  depots?: Record<string, MetroDepot>
+  depots?: Record<string, MetroDepot>,
+  activeFaults?: SegmentFault[]
 ): Record<string, StationWaitingMetrics> {
   const peakTideEnabled = realism?.peakTideFlow !== false;
   const period = getTimePeriodInfo(simMinutes, peakTideEnabled);
+
+  if (period.isMaintenanceWindow) {
+    const idle: Record<string, StationWaitingMetrics> = {};
+    for (const st of Object.values(stations)) {
+      idle[st.id] = { waitingPax: 0, crowdingRatio: 0, status: 'normal' };
+    }
+    return idle;
+  }
+
   const servingTimingsByStation: Record<string, LineOperationTiming[]> = {};
 
   for (const line of lines) {
@@ -646,7 +788,9 @@ export function computeStationWaitingMetrics(
       stations,
       lines,
       realism,
-      depots
+      depots,
+      period.periodLabel,
+      activeFaults
     );
     for (const timing of runTimings) {
       const stopStations = new Set<string>(timing.stopStationIds ?? []);
@@ -660,6 +804,21 @@ export function computeStationWaitingMetrics(
         if (!servingTimingsByStation[sid]) servingTimingsByStation[sid] = [];
         servingTimingsByStation[sid].push(timing);
       }
+    }
+  }
+
+  const faultedStationPenalty = new Map<string, number>();
+  if (activeFaults) {
+    for (const f of activeFaults) {
+      const mult = f.type === 'single-track-block' ? 1.38 : 1.15;
+      faultedStationPenalty.set(
+        f.fromId,
+        Math.max(faultedStationPenalty.get(f.fromId) ?? 1, mult)
+      );
+      faultedStationPenalty.set(
+        f.toId,
+        Math.max(faultedStationPenalty.get(f.toId) ?? 1, mult)
+      );
     }
   }
 
@@ -687,11 +846,12 @@ export function computeStationWaitingMetrics(
     );
     const combinedHeadwayMin = 60 / Math.max(1, trainsPerHourSum);
 
-    // 站台每波平均集结候车人数（含轻微滞留放大）
-    const rawWaiting = currentArrivalPerMin * combinedHeadwayMin * 0.85;
+    const faultMult = faultedStationPenalty.get(st.id) ?? 1;
+    const rawWaiting =
+      currentArrivalPerMin * combinedHeadwayMin * 0.85 * faultMult;
     const waitingPax = Math.round(rawWaiting);
 
-    // 站台舒适候车阈值按独立服务线路数与换乘型态计算（同一条线路拆分大小交路/快慢车不虚增站台土建容量）
+    // 站台舒适候车阈值按独立服务线路数与换乘型态计算
     const distinctLineCount = new Set(timings.map((t) => t.lineId)).size;
     const comfortCapacity = getStationComfortCapacity(st, distinctLineCount);
     const crowdingRatio = waitingPax / comfortCapacity;
@@ -712,3 +872,4 @@ export function computeStationWaitingMetrics(
 
   return out;
 }
+

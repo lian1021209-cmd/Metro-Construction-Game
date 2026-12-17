@@ -23,11 +23,14 @@ import type {
   MetroLine,
   MetroStation,
   RealismConfig,
+  SegmentFault,
   SegmentMeta,
   SegmentOperationStatus,
   SelectionTarget,
   SimSpeed,
   TileBasemapId,
+  TrackedPassengerLiveState,
+  TrackedPassengerPlan,
 } from '../types/metro';
 import { computeOperationalLineIdsByStation } from '../utils/dispatchSchedules';
 import {
@@ -56,6 +59,7 @@ import {
 import { loadTerrainFirstOsmStyle } from '../utils/osmVectorStyle';
 import { getStationTodMultiplier } from '../utils/todProsperity';
 import {
+  findActiveFaultOnSpan,
   sampleTrainsOnNetwork,
   type StationWaitingMetrics,
 } from '../utils/trainSimulation';
@@ -221,16 +225,24 @@ function buildTrainIconHtml(
   color: string,
   bearingDeg: number,
   isDwelling: boolean,
-  serviceRole: 'normal' | 'short-turn' | 'express' = 'normal'
+  serviceRole: 'normal' | 'short-turn' | 'express' = 'normal',
+  isSelected = false
 ): string {
-  const fill = serviceRole === 'express' ? '#fffbeb' : '#ffffff';
-  const borderStroke =
-    serviceRole === 'express'
-      ? '#d97706'
-      : serviceRole === 'short-turn'
-      ? '#0284c7'
-      : '#334155';
-  const ring = isDwelling
+  const fill = isSelected
+    ? '#f0f9ff'
+    : serviceRole === 'express'
+    ? '#fffbeb'
+    : '#ffffff';
+  const borderStroke = isSelected
+    ? '#0284c7'
+    : serviceRole === 'express'
+    ? '#d97706'
+    : serviceRole === 'short-turn'
+    ? '#0284c7'
+    : '#334155';
+  const ring = isSelected
+    ? 'filter: drop-shadow(0 0 5px rgba(2,132,199,0.95)) drop-shadow(0 1px 2px rgba(15,23,42,0.35));'
+    : isDwelling
     ? `filter: drop-shadow(0 0 4px ${color}) drop-shadow(0 1px 2px rgba(15,23,42,0.32));`
     : 'filter: drop-shadow(0 1px 2.5px rgba(15,23,42,0.28));';
   const innerMarkup =
@@ -251,11 +263,13 @@ function buildTrainIconHtml(
         <path d="M15 2.6L17.6 5L15 7.4V2.6Z" fill="${color}"/>
       `;
   return `
-    <div data-train-rot style="width:20px;height:12px;display:flex;align-items:center;justify-content:center;transform:rotate(${bearingDeg.toFixed(
+    <div data-train-rot style="width:22px;height:14px;display:flex;align-items:center;justify-content:center;transform:rotate(${bearingDeg.toFixed(
       1
-    )}deg);transform-origin:center center;${ring}">
+    )}deg);transform-origin:center center;cursor:pointer;${ring}">
       <svg width="20" height="10" viewBox="0 0 20 10" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <rect x="1" y="1" width="18" height="8" rx="3.5" fill="${fill}" stroke="${borderStroke}" stroke-width="1.35"/>
+        <rect x="1" y="1" width="18" height="8" rx="3.5" fill="${fill}" stroke="${borderStroke}" stroke-width="${
+    isSelected ? '1.8' : '1.35'
+  }"/>
         ${innerMarkup}
       </svg>
     </div>
@@ -331,13 +345,20 @@ function buildTrainIcon(
   color: string,
   bearingDeg: number,
   isDwelling: boolean,
-  serviceRole: 'normal' | 'short-turn' | 'express' = 'normal'
+  serviceRole: 'normal' | 'short-turn' | 'express' = 'normal',
+  isSelected = false
 ): L.DivIcon {
   return L.divIcon({
     className: 'metro-train-div-icon',
-    iconSize: [20, 12],
-    iconAnchor: [10, 6],
-    html: buildTrainIconHtml(color, bearingDeg, isDwelling, serviceRole),
+    iconSize: [22, 14],
+    iconAnchor: [11, 7],
+    html: buildTrainIconHtml(
+      color,
+      bearingDeg,
+      isDwelling,
+      serviceRole,
+      isSelected
+    ),
   });
 }
 
@@ -415,6 +436,9 @@ interface LeafletBlueprintMapProps {
   simSpeed: SimSpeed;
   simMinutesRef: React.RefObject<number>;
   stationWaiting: Record<string, StationWaitingMetrics>;
+  activeFaults?: SegmentFault[];
+  trackedPassenger?: TrackedPassengerPlan | null;
+  trackedPassengerState?: TrackedPassengerLiveState | null;
   hideUiForScreenshot?: boolean;
 }
 
@@ -457,6 +481,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   simSpeed,
   simMinutesRef,
   stationWaiting,
+  activeFaults,
+  trackedPassenger = null,
+  trackedPassengerState = null,
   hideUiForScreenshot = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -484,6 +511,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         color: string;
         isDwelling: boolean;
         serviceRole: 'normal' | 'short-turn' | 'express';
+        isSelected: boolean;
       }
     >
   >(new Map());
@@ -595,6 +623,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     layerVisibility,
     mapViewMode,
     odEvaluation,
+    activeFaults,
   });
 
   latestRef.current = {
@@ -629,6 +658,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     layerVisibility,
     mapViewMode,
     odEvaluation,
+    activeFaults,
   };
 
   const syncVectorCamera = useCallback((map: L.Map) => {
@@ -1026,6 +1056,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       selection: curSelection,
       mapViewMode: curMapViewMode,
       odEvaluation: curOdEval,
+      activeFaults: curFaults,
       toDisplay: convertDisplay,
       fromDisplay: convertCanonical,
       onSelect: selectFn,
@@ -1200,6 +1231,66 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             lineJoin: 'round',
             interactive: false,
           }).addTo(group);
+
+          const segFault = findActiveFaultOnSpan(
+            curFaults,
+            line.id,
+            fromId,
+            toId
+          );
+
+          if (segFault) {
+            const faultColor =
+              segFault.type === 'single-track-block' ? '#e11d48' : '#d97706';
+            L.polyline(pts, {
+              pane: 'metro-lines-pane',
+              color: faultColor,
+              weight: baseWeight + 8,
+              opacity: 0.72,
+              dashArray: '8 8',
+              lineCap: 'round',
+              lineJoin: 'round',
+              interactive: false,
+            }).addTo(group);
+
+            const midGeo =
+              curveGeoPts[Math.floor(curveGeoPts.length / 2)] ??
+              computeCurveSpanMidpoint(
+                fromSt.position,
+                toSt.position,
+                activeWaypoints ?? [],
+                Math.floor((activeWaypoints?.length ?? 0) / 2)
+              );
+            const faultLabel =
+              segFault.type === 'single-track-block'
+                ? '⚠ 单向中断'
+                : '⚠ 限速45';
+            const faultBadge = L.marker(convertDisplay(midGeo), {
+              pane: 'metro-handles-pane',
+              icon: L.divIcon({
+                className: 'metro-fault-badge',
+                iconSize: [74, 20],
+                iconAnchor: [37, 10],
+                html: `<div style="display:inline-flex;align-items:center;justify-content:center;padding:1px 6px;border-radius:4px;background:${
+                  segFault.type === 'single-track-block'
+                    ? 'rgba(225,29,72,0.94)'
+                    : 'rgba(217,119,6,0.94)'
+                };color:#ffffff;border:1.5px solid #ffffff;box-shadow:0 2px 5px rgba(15,23,42,0.28);font-size:10px;font-weight:700;white-space:nowrap;cursor:pointer;">${faultLabel}</div>`,
+              }),
+              zIndexOffset: 280,
+            }).addTo(group);
+            faultBadge.on('click', (e: L.LeafletMouseEvent) => {
+              L.DomEvent.stopPropagation(e);
+              selectFn({
+                kind: 'segment',
+                lineId: line.id,
+                fromId,
+                toId,
+                sectionIndex,
+                segmentIndex: idx,
+              });
+            });
+          }
 
           // 主线路色彩芯线（在建/预留区段虚线半透明显示）
           const coreLine = L.polyline(pts, {
@@ -2148,6 +2239,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     toolMode,
     mapViewMode,
     odEvaluation,
+    activeFaults,
     renderLinesLayer,
   ]);
 
@@ -2199,103 +2291,169 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     toDisplay,
   ]);
 
-  // 渲染 OD 客流流向弧線視圖（點選任意車站即顯示該站前幾大客流去向弧線）
+  // 渲染單站 OD 客流去向弧線（點選任意車站即在底圖以柔和半透明弧線顯示主要目的地分佈，並標記追蹤中的個別乘客）
   useEffect(() => {
     const odGroup = odLayerRef.current;
     if (!odGroup) return;
     odGroup.clearLayers();
 
-    if (
-      hideUiForScreenshot ||
-      mapViewMode !== 'od-flow' ||
-      selection?.kind !== 'station'
-    ) {
+    if (hideUiForScreenshot) {
       return;
     }
 
-    const focusStation = stations[selection.stationId];
-    if (!focusStation) return;
-    const pairs = odEvaluation.topOdPairsByStation[selection.stationId] ?? [];
-    if (pairs.length === 0) return;
+    if (selection?.kind === 'station') {
+      const focusStation = stations[selection.stationId];
+      const pairs = odEvaluation.topOdPairsByStation[selection.stationId] ?? [];
+      if (focusStation && pairs.length > 0) {
+        const isOdViewMode = mapViewMode === 'od-flow';
+        const sortedOutbound = [...pairs]
+          .map((p) => ({
+            pair: p,
+            trips:
+              p.outboundTrips > 0
+                ? p.outboundTrips
+                : Math.round(p.totalTrips * 0.5),
+          }))
+          .filter((item) => item.trips > 0 && Boolean(stations[item.pair.partnerStationId]))
+          .sort((a, b) => b.trips - a.trips);
 
-    const maxTrips = Math.max(1, ...pairs.map((p) => p.totalTrips));
-    pairs.forEach((pair, idx) => {
-      const partner = stations[pair.partnerStationId];
-      if (!partner) return;
+        const displayItems = isOdViewMode
+          ? sortedOutbound.slice(0, 10)
+          : sortedOutbound.slice(0, 5);
 
-      const ratio = pair.totalTrips / maxTrips;
-      const arcWeight = 2.0 + ratio * 5.2;
-      const arcColor =
-        ratio >= 0.65 ? '#4338ca' : ratio >= 0.3 ? '#4f46e5' : '#6366f1';
-      const arcOpacity = 0.45 + ratio * 0.45;
-      const bendSide = idx % 2 === 0 ? 'left' : 'right';
-      const bendOffset = 0.14 + (idx % 3) * 0.04;
-      const ctrl = createOffsetBendPoint(
-        focusStation.position,
-        partner.position,
-        bendSide,
-        bendOffset
-      );
-      const curvePts = sampleSegmentCurve(
-        focusStation.position,
-        partner.position,
-        [ctrl],
-        28
-      );
-      const latLngs = curvePts.map((pt) => toDisplay(pt));
+        const totalPool = Math.max(
+          odEvaluation.stations[selection.stationId]?.dailyBoardings ?? 0,
+          sortedOutbound.reduce((sum, item) => sum + item.trips, 0),
+          1
+        );
+        const maxTrips = Math.max(1, ...displayItems.map((d) => d.trips));
 
-      L.polyline(latLngs, {
-        pane: 'metro-od-pane',
-        color: '#ffffff',
-        weight: arcWeight + 2.8,
-        opacity: 0.72,
-        lineCap: 'round',
-        interactive: false,
-      }).addTo(odGroup);
+        displayItems.forEach(({ pair, trips }, idx) => {
+          const partner = stations[pair.partnerStationId];
+          if (!partner) return;
 
-      L.polyline(latLngs, {
-        pane: 'metro-od-pane',
-        color: arcColor,
-        weight: arcWeight,
-        opacity: arcOpacity,
-        lineCap: 'round',
-        interactive: false,
-      }).addTo(odGroup);
+          const ratio = trips / maxTrips;
+          const pct = Math.min(99.9, Math.max(0.1, (trips / totalPool) * 100));
+          const arcWeight = isOdViewMode ? 2.2 + ratio * 5.2 : 1.8 + ratio * 4.2;
+          const arcColor =
+            ratio >= 0.65 ? '#4338ca' : ratio >= 0.3 ? '#4f46e5' : '#6366f1';
+          const arcOpacity = isOdViewMode
+            ? 0.48 + ratio * 0.42
+            : 0.28 + ratio * 0.36;
+          const bendSide = idx % 2 === 0 ? 'left' : 'right';
+          const bendOffset = 0.14 + (idx % 3) * 0.04;
+          const ctrl = createOffsetBendPoint(
+            focusStation.position,
+            partner.position,
+            bendSide,
+            bendOffset
+          );
+          const curvePts = sampleSegmentCurve(
+            focusStation.position,
+            partner.position,
+            [ctrl],
+            28
+          );
+          const latLngs = curvePts.map((pt) => toDisplay(pt));
 
-      L.circleMarker(toDisplay(partner.position), {
-        pane: 'metro-od-pane',
-        radius: 5 + ratio * 4.5,
-        color: '#ffffff',
-        weight: 2,
-        fillColor: arcColor,
-        fillOpacity: 0.9,
-        interactive: false,
-      }).addTo(odGroup);
+          L.polyline(latLngs, {
+            pane: 'metro-od-pane',
+            color: '#ffffff',
+            weight: arcWeight + 2.4,
+            opacity: isOdViewMode ? 0.7 : 0.45,
+            lineCap: 'round',
+            interactive: false,
+          }).addTo(odGroup);
 
-      if (idx < 5) {
-        const midGeo = curvePts[Math.floor(curvePts.length / 2)] ?? partner.position;
-        const badgeIcon = L.divIcon({
-          className: 'metro-od-flow-badge',
-          iconSize: [130, 22],
-          iconAnchor: [65, 11],
-          html: `<div style="display:inline-flex;align-items:center;justify-content:center;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.94);border:1px solid rgba(79,70,229,0.45);box-shadow:0 1px 3px rgba(15,23,42,0.16);font-size:10px;font-weight:600;color:#312e81;white-space:nowrap;pointer-events:none;">${escapeHtml(
-            partner.name
-          )} · ${pair.totalTrips.toLocaleString('zh-CN')}人</div>`,
+          L.polyline(latLngs, {
+            pane: 'metro-od-pane',
+            color: arcColor,
+            weight: arcWeight,
+            opacity: arcOpacity,
+            lineCap: 'round',
+            interactive: false,
+          }).addTo(odGroup);
+
+          L.circleMarker(toDisplay(partner.position), {
+            pane: 'metro-od-pane',
+            radius: 4.5 + ratio * 4,
+            color: '#ffffff',
+            weight: 1.8,
+            fillColor: arcColor,
+            fillOpacity: isOdViewMode ? 0.9 : 0.72,
+            interactive: false,
+          }).addTo(odGroup);
+
+          if (idx < 5) {
+            const midGeo =
+              curvePts[Math.floor(curvePts.length / 2)] ?? partner.position;
+            const badgeText = isOdViewMode
+              ? `${escapeHtml(partner.name)} · ${trips.toLocaleString('zh-CN')}人`
+              : `${escapeHtml(partner.name)} ${pct.toFixed(0)}%`;
+            const badgeIcon = L.divIcon({
+              className: 'metro-od-flow-badge',
+              iconSize: [120, 20],
+              iconAnchor: [60, 10],
+              html: `<div style="display:inline-flex;align-items:center;justify-content:center;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.92);border:1px solid rgba(79,70,229,0.38);box-shadow:0 1px 2px rgba(15,23,42,0.12);font-size:10px;font-weight:600;color:#312e81;white-space:nowrap;pointer-events:none;">${badgeText}</div>`,
+            });
+            L.marker(toDisplay(midGeo), {
+              pane: 'metro-od-pane',
+              icon: badgeIcon,
+              interactive: false,
+            }).addTo(odGroup);
+          }
         });
-        L.marker(toDisplay(midGeo), {
+      }
+    }
+
+    // 若有正在追蹤的個別乘客，於地圖標記其即時所在位置與目的連線
+    if (trackedPassenger && trackedPassengerState) {
+      const destSt = stations[trackedPassenger.destinationId];
+      if (destSt) {
+        L.circleMarker(toDisplay(destSt.position), {
           pane: 'metro-od-pane',
-          icon: badgeIcon,
+          radius: 10,
+          color: '#059669',
+          weight: 2,
+          dashArray: '4 3',
+          fillOpacity: 0.08,
           interactive: false,
         }).addTo(odGroup);
       }
-    });
+
+      const pos = trackedPassengerState.currentPosition;
+      if (pos.lat !== 0 || pos.lng !== 0) {
+        const paxBadge = L.divIcon({
+          className: 'metro-tracked-pax-pin',
+          iconSize: [148, 34],
+          iconAnchor: [74, 30],
+          html: `<div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;">
+            <div style="padding:1px 6px;border-radius:4px;background:#0f172a;color:#ffffff;border:1.5px solid #38bdf8;box-shadow:0 2px 6px rgba(15,23,42,0.28);font-size:10px;font-weight:600;white-space:nowrap;">
+              ${escapeHtml(trackedPassenger.personaLabel)} · ${escapeHtml(
+            trackedPassengerState.status
+          )}
+            </div>
+            <div style="width:9px;height:9px;margin-top:2px;border-radius:9999px;background:#0284c7;border:2px solid #ffffff;box-shadow:0 1px 4px rgba(15,23,42,0.35);"></div>
+          </div>`,
+        });
+        L.marker(toDisplay(pos), {
+          pane: 'metro-handles-pane',
+          icon: paxBadge,
+          interactive: false,
+          zIndexOffset: 320,
+        }).addTo(odGroup);
+      }
+    }
   }, [
     hideUiForScreenshot,
     mapViewMode,
+    odEvaluation.stations,
     odEvaluation.topOdPairsByStation,
     selection,
     stations,
     toDisplay,
+    trackedPassenger,
+    trackedPassengerState,
   ]);
 
   // 选中区间时渲染可拖拽弯曲控制点（● 拖动/右键删除）与新增弯点（+ 拖动或点击弯曲）
@@ -2488,6 +2646,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       lines: curLines,
       stations: curStations,
       depots: curDepots,
+      realism: curRealism,
+      activeFaults: curFaults,
+      selection: curSelection,
       toDisplay: convertDisplay,
     } = latestRef.current;
 
@@ -2495,9 +2656,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       curLines,
       curStations,
       simMinutesRef.current ?? 440,
-      curDepots
+      curDepots,
+      curRealism?.peakTideFlow !== false,
+      curFaults
     );
 
+    const selectedTrainId =
+      curSelection?.kind === 'train' ? curSelection.trainId : null;
     const trainMap = trainMarkerByIdRef.current;
     const activeIds = new Set(samples.map((s) => s.trainId));
 
@@ -2511,6 +2676,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     for (const sample of samples) {
       const displayLatLng = convertDisplay(sample.position);
       const role = sample.serviceRole ?? 'normal';
+      const isSelected = selectedTrainId === sample.trainId;
       const existing = trainMap.get(sample.trainId);
       if (!existing) {
         const marker = L.marker(displayLatLng, {
@@ -2519,10 +2685,20 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             sample.color,
             sample.bearingDeg,
             sample.isDwelling,
-            role
+            role,
+            isSelected
           ),
-          interactive: false,
-          zIndexOffset: role === 'express' ? 255 : 240,
+          interactive: true,
+          zIndexOffset: isSelected ? 290 : role === 'express' ? 255 : 240,
+        });
+        marker.on('click', (e: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(e);
+          if (latestRef.current.toolMode === 'erase') return;
+          latestRef.current.onSelect({
+            kind: 'train',
+            trainId: sample.trainId,
+            lineId: sample.lineId,
+          });
         });
         marker.addTo(trainsGroup);
         trainMap.set(sample.trainId, {
@@ -2530,25 +2706,32 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           color: sample.color,
           isDwelling: sample.isDwelling,
           serviceRole: role,
+          isSelected,
         });
       } else {
         existing.marker.setLatLng(displayLatLng);
         if (
           existing.color !== sample.color ||
           existing.isDwelling !== sample.isDwelling ||
-          existing.serviceRole !== role
+          existing.serviceRole !== role ||
+          existing.isSelected !== isSelected
         ) {
           existing.marker.setIcon(
             buildTrainIcon(
               sample.color,
               sample.bearingDeg,
               sample.isDwelling,
-              role
+              role,
+              isSelected
             )
+          );
+          existing.marker.setZIndexOffset(
+            isSelected ? 290 : role === 'express' ? 255 : 240
           );
           existing.color = sample.color;
           existing.isDwelling = sample.isDwelling;
           existing.serviceRole = role;
+          existing.isSelected = isSelected;
         } else {
           const rotEl = existing.marker
             .getElement()
@@ -2596,7 +2779,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     };
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [simSpeed, lines, stations, depots, basemapId, syncTrainsLayer]);
+  }, [simSpeed, lines, stations, depots, basemapId, selection, syncTrainsLayer]);
 
   // 同步车站节点 Marker（持久化实例以保证拖拽丝滑不中断，并响应当前工具模式）
   useEffect(() => {

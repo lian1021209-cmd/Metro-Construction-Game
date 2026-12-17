@@ -60,6 +60,10 @@ export interface MetroStation {
   platformType: PlatformLayoutType;
   /** 站台有效長度支持編組節數（預設 6 節；影響 8 節大編組列車開行） */
   platformLengthCars?: 4 | 6 | 8;
+  /** 車站主體埋深（公尺）：地下負值（-14 / -22 / -32），高架 +9，地面 0 */
+  depthMeters?: number;
+  /** 各條線路在本站的站台埋深（公尺），用於計算立體垂直換乘步行時間 */
+  lineDepthsMeters?: Record<string, number>;
   /** 折返線（渡線）配置：站前單渡線(最小4分/班) vs 站後雙折返線(最小2分/班) */
   turnbackType?: TurnbackTrackType;
   /** 換乘類型：同台換乘(1.6分) / 通道換乘(4.5分) / 出站換乘(7.8分) */
@@ -97,6 +101,10 @@ export interface SegmentMeta {
   designSpeedKmh: number;
   /** 区间运营状态：正式运营 / 在建预留（默认 operational） */
   status?: SegmentOperationStatus;
+  /** 真实工期：开始施工时的模拟总分钟 */
+  constructionStartTotalMinute?: number;
+  /** 真实工期：完成该区间所需的模拟分钟数（未设置则表示暂停预留规划） */
+  constructionDurationMinutes?: number;
   /** 区间弯曲控制点（WGS-84 途经曲线控制点，空或未定义表示直线） */
   waypoints?: GeoPoint[];
   /** 是否经由实景水系（地图水体图层实时检测或流域几何判定，用于盾构/沉管造价与工期） */
@@ -120,6 +128,10 @@ export interface ShortTurnPlan {
 
 export interface MetroLineOperationPlan {
   headwayMinutes: number | null;
+  /** 高峰时段（早/晚高峰）发车间隔 (分钟) */
+  peakHeadwayMinutes?: number | null;
+  /** 平峰与低谷时段发车间隔 (分钟) */
+  offPeakHeadwayMinutes?: number | null;
   fleetCount?: number | null;
   trainFormation: string;
   /** 车辆制式（B型车 / A型车 / 市域D型车） */
@@ -224,6 +236,7 @@ export type SelectionTarget =
       segmentIndex: number;
     }
   | { kind: 'depot'; depotId: string }
+  | { kind: 'train'; trainId: string; lineId: string }
   | null;
 
 export interface MapViewportState {
@@ -358,4 +371,159 @@ export interface OperationGradeReport {
   summary: string;
 }
 
+export type SegmentFaultType = 'signal-degrade' | 'single-track-block';
+
+export interface SegmentFault {
+  id: string;
+  lineId: string;
+  lineName: string;
+  lineColor: string;
+  fromId: string;
+  toId: string;
+  segmentLabel: string;
+  type: SegmentFaultType;
+  title: string;
+  description: string;
+  startedTotalMinute: number;
+  autoResolveTotalMinute: number;
+  repairCostYi: number;
+  speedCapKmh?: number;
+  capacityFactor?: number;
+}
+
+export type AchievementId =
+  | 'first_loop'
+  | 'ridership_500k'
+  | 'ridership_1m'
+  | 'through_master'
+  | 'clean_30_days'
+  | 'grade_s'
+  | 'tod_core'
+  | 'network_100km';
+
+export interface AchievementSpec {
+  id: AchievementId;
+  title: string;
+  description: string;
+  reputationBonus: number;
+  tier: 'silver' | 'gold' | 'platinum';
+}
+
+export interface UnlockedAchievementRecord {
+  id: AchievementId;
+  unlockedDay: number;
+  unlockedAt: number;
+}
+
+export interface AnnualOperationSummary {
+  yearNumber: number;
+  daysCovered: number;
+  cityLabel: string;
+  totalTrackKm: number;
+  annualRidership: number;
+  avgDailyRidership: number;
+  annualNetWan: number;
+  annualRevenueWan: number;
+  annualExpenseWan: number;
+  busiestStationName: string;
+  busiestStationDailyPax: number;
+  busiestSectionLabel: string;
+  busiestSectionFlow: number;
+  grade: OperationGradeTier;
+  overallScore: number;
+  unlockedBadgeIds: AchievementId[];
+  isCompletedYear: boolean;
+}
+
+export type TripPurpose = '通勤' | '高鐵接駁' | '商業消費' | '返家';
+
+export interface StationDestinationRankItem {
+  destinationId: string;
+  destinationName: string;
+  outboundTrips: number;
+  sharePercent: number;
+  purpose: TripPurpose;
+}
+
+export interface PassengerItineraryLeg {
+  lineId: string;
+  lineName: string;
+  lineColor: string;
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+  stationIds: string[];
+  waitMinutes: number;
+  rideMinutes: number;
+  transferAfterStationId?: string;
+  transferAfterStationName?: string;
+  transferWalkMinutes?: number;
+  isThroughService?: boolean;
+}
+
+export interface TrackedPassengerPlan {
+  id: string;
+  personaLabel: string;
+  originId: string;
+  originName: string;
+  destinationId: string;
+  destinationName: string;
+  transferStationNames: string[];
+  purpose: TripPurpose;
+  legs: PassengerItineraryLeg[];
+  estimatedTotalMinutes: number;
+  spawnTotalMinute: number;
+  satisfactionScore: number;
+  satisfactionLabel: '滿意' | '尚可' | '抱怨';
+  satisfactionReasons: string[];
+}
+
+export type TrackedPassengerStatus =
+  | '等車中'
+  | '乘車中'
+  | '換乘步行中'
+  | '已抵達';
+
+export interface TrackedPassengerLiveState {
+  status: TrackedPassengerStatus;
+  detailText: string;
+  progressPercent: number;
+  remainingMinutes: number;
+  currentStationId?: string;
+  currentPosition: GeoPoint;
+  activeLineName?: string;
+  activeLineColor?: string;
+}
+
+export interface TrainDownstreamDestination {
+  stationId: string;
+  stationName: string;
+  paxCount: number;
+  sharePercent: number;
+  purpose: TripPurpose;
+}
+
+export interface LiveTrainTelemetry {
+  trainId: string;
+  lineId: string;
+  lineName: string;
+  lineColor: string;
+  serviceRole: 'normal' | 'short-turn' | 'express';
+  formationCode: string;
+  isDwelling: boolean;
+  currentPosition: GeoPoint;
+  currentStationName?: string;
+  fromStationName: string;
+  toStationName: string;
+  terminusName: string;
+  nextStationId: string;
+  nextStationName: string;
+  etaNextMinutes: number;
+  onboardPax: number;
+  capacityPax: number;
+  loadFactor: number;
+  alightingNextPax: number;
+  downstreamDestinations: TrainDownstreamDestination[];
+}
 
