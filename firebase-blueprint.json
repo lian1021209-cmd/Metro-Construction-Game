@@ -1,4 +1,76 @@
 {
-  "entities": {},
-  "firestore": {}
+  "entities": {
+    "FeedbackEntry": {
+      "title": "FeedbackEntry",
+      "description": "Public player feedback, bug report, or shared metro blueprint posted in the MetroForge guestbook.",
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["suggestion", "bug", "blueprint"],
+          "description": "Message category"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Display nickname of the player"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Message text or blueprint summary"
+        },
+        "blueprintCode": {
+          "type": "string",
+          "maxLength": 100000,
+          "description": "Optional serialized MetroForge blueprint JSON"
+        },
+        "cityLabel": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "City name context"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"],
+          "description": "Public guestbook visibility marker"
+        },
+        "authorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Firebase Auth UID if signed in, empty string for anonymous guest"
+        },
+        "authorVerified": {
+          "type": "boolean",
+          "description": "Whether author posted with a verified Google account"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp"
+        }
+      },
+      "required": [
+        "category",
+        "nickname",
+        "content",
+        "blueprintCode",
+        "cityLabel",
+        "visibility",
+        "authorUid",
+        "authorVerified",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/feedbackEntries/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/FeedbackEntry"
+      },
+      "description": "Shared global guestbook entries visible across all visitors and IPs"
+    }
+  }
 }

@@ -18,6 +18,7 @@ const CATEGORY_LABEL: Record<ConstructionExpenseEntry['category'], string> = {
   segment: '区间',
   upgrade: '改造',
   depot: '车辆段',
+  substation: '变电所',
 };
 
 export const FinanceModal: React.FC<FinanceModalProps> = ({

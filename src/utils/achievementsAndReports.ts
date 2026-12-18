@@ -246,15 +246,26 @@ export function pickRandomSegmentFault(
   const stA = stations[chosen.fromId];
   const stB = stations[chosen.toId];
   const segmentLabel = `${stA.name} — ${stB.name}`;
-  const type: SegmentFaultType =
-    Math.random() < 0.62 ? 'signal-degrade' : 'single-track-block';
+  const bothHavePsd = Boolean(
+    stA.hasPlatformScreenDoors && stB.hasPlatformScreenDoors
+  );
+  const roll = Math.random();
+  const type: SegmentFaultType = !bothHavePsd && roll < 0.28
+    ? 'track-intrusion'
+    : roll < 0.68
+    ? 'signal-degrade'
+    : 'single-track-block';
   const duration =
     type === 'signal-degrade'
       ? 150 + Math.floor(Math.random() * 45)
+      : type === 'track-intrusion'
+      ? 110 + Math.floor(Math.random() * 35)
       : 165 + Math.floor(Math.random() * 55);
   const repairCostYi =
     type === 'signal-degrade'
       ? Number((0.18 + Math.min(0.16, chosen.wear * 0.0018)).toFixed(2))
+      : type === 'track-intrusion'
+      ? 0.16
       : Number((0.28 + Math.min(0.22, chosen.wear * 0.0022)).toFixed(2));
 
   return {
@@ -266,16 +277,29 @@ export function pickRandomSegmentFault(
     toId: chosen.toId,
     segmentLabel,
     type,
-    title: type === 'signal-degrade' ? '信号降级限速' : '临时单向中断',
+    title:
+      type === 'signal-degrade'
+        ? '信号降级限速'
+        : type === 'track-intrusion'
+        ? '轨行区异物侵入急停'
+        : '临时单向中断',
     description:
       type === 'signal-degrade'
         ? `${chosen.line.name}「${segmentLabel}」信号联锁告警，列车限速 45 km/h`
+        : type === 'track-intrusion'
+        ? `${chosen.line.name}「${segmentLabel}」站台未设屏蔽门，发生异物侵入触发紧急限速（35 km/h）`
         : `${chosen.line.name}「${segmentLabel}」设备故障单线行车，区间运力骤降 55%`,
     startedTotalMinute: currentTotalMinute,
     autoResolveTotalMinute: currentTotalMinute + duration,
     repairCostYi,
-    speedCapKmh: type === 'signal-degrade' ? 45 : 50,
-    capacityFactor: type === 'single-track-block' ? 0.45 : 1,
+    speedCapKmh:
+      type === 'signal-degrade' ? 45 : type === 'track-intrusion' ? 35 : 50,
+    capacityFactor:
+      type === 'single-track-block'
+        ? 0.45
+        : type === 'track-intrusion'
+        ? 0.55
+        : 1,
   };
 }
 

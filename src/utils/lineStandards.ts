@@ -5,6 +5,8 @@ import type {
   MetroDepot,
   MetroLine,
   MetroStation,
+  SignalingSystemType,
+  SubstationTier,
   ThroughServicePair,
   TrackAlignmentType,
   TransferType,
@@ -168,6 +170,8 @@ export const TURNBACK_SPECS: Record<
     label: string;
     shortLabel: string;
     minHeadwayMinutes: number;
+    faoMinHeadwayMinutes: number;
+    turnaroundMinutes: number;
     upgradeCostYi: number;
     description: string;
   }
@@ -176,17 +180,112 @@ export const TURNBACK_SPECS: Record<
     label: '站前单渡线',
     shortLabel: '单渡线 · ≥4分',
     minHeadwayMinutes: 4.0,
+    faoMinHeadwayMinutes: 3.5,
+    turnaroundMinutes: 2.3,
     upgradeCostYi: 0,
-    description: '标准站前交叉渡线折返，最小行车间隔 4.0 分钟',
+    description: '标准站前交叉渡线折返，清客换端与交叉进路耗时约 2.3 分，最小发车间隔 4.0 分钟',
   },
   'double-reversing': {
     label: '站后双折返线',
     shortLabel: '双折返 · ≥2分',
     minHeadwayMinutes: 2.0,
+    faoMinHeadwayMinutes: 1.5,
+    turnaroundMinutes: 1.2,
     upgradeCostYi: 0.8,
-    description: '独立站后双线尽端折返，支持 2.0 分钟高密度发车',
+    description: '独立站后双线尽端折返，清客换端仅约 1.2 分（配合 FAO 自动折返可压缩至 1.5 分密发）',
   },
 };
+
+export const SIGNALING_SPECS: Record<
+  SignalingSystemType,
+  {
+    label: string;
+    shortLabel: string;
+    minHeadwayMinutes: number;
+    driverCostMultiplier: number;
+    autoTurnbackSavingMin: number;
+    upgradeCostYi: number;
+    description: string;
+  }
+> = {
+  'fixed-block': {
+    label: '固定闭塞',
+    shortLabel: '固定 · ≥4分',
+    minHeadwayMinutes: 4.0,
+    driverCostMultiplier: 1.0,
+    autoTurnbackSavingMin: 0,
+    upgradeCostYi: 0,
+    description: '传统轨道电路固定区段闭塞，最小追踪间隔 4.0 分钟',
+  },
+  'quasi-moving': {
+    label: '准移动闭塞',
+    shortLabel: '准移动 · ≥3分',
+    minHeadwayMinutes: 3.0,
+    driverCostMultiplier: 0.94,
+    autoTurnbackSavingMin: 0.1,
+    upgradeCostYi: 1.1,
+    description: '点式应答器/无线准移动闭塞，最小追踪间隔压缩至 3.0 分钟',
+  },
+  cbtc: {
+    label: 'CBTC 移动闭塞',
+    shortLabel: 'CBTC · ≥2分',
+    minHeadwayMinutes: 2.0,
+    driverCostMultiplier: 0.86,
+    autoTurnbackSavingMin: 0.15,
+    upgradeCostYi: 2.6,
+    description: '车地双向实时通信移动闭塞，支持 2.0 分钟高密度追踪运营',
+  },
+  fao: {
+    label: 'FAO 全自动无人驾驶',
+    shortLabel: 'FAO · ≥1.5分',
+    minHeadwayMinutes: 1.5,
+    driverCostMultiplier: 0.42,
+    autoTurnbackSavingMin: 0.45,
+    upgradeCostYi: 4.5,
+    description: 'GoA4 级全自动无人驾驶：追踪间隔可达 1.5 分钟、自动快速折返并大幅削减司机人力成本',
+  },
+};
+
+export const SIGNALING_UPGRADE_ORDER: SignalingSystemType[] = [
+  'fixed-block',
+  'quasi-moving',
+  'cbtc',
+  'fao',
+];
+
+export const SUBSTATION_SPECS: Record<
+  SubstationTier,
+  {
+    label: string;
+    shortLabel: string;
+    capacityMw: number;
+    baseCostYi: number;
+    dailyOpWan: number;
+    coverageRadiusKm: number;
+  }
+> = {
+  standard: {
+    label: '标准主变电所 (110kV)',
+    shortLabel: '45 MW',
+    capacityMw: 45,
+    baseCostYi: 2.4,
+    dailyOpWan: 0.28,
+    coverageRadiusKm: 7.5,
+  },
+  heavy: {
+    label: '枢纽主变电所 (220kV)',
+    shortLabel: '90 MW',
+    capacityMw: 90,
+    baseCostYi: 4.4,
+    dailyOpWan: 0.5,
+    coverageRadiusKm: 11.5,
+  },
+};
+
+export const MUNICIPAL_GRID_ALLOWANCE_MW = 24;
+export const PSD_UPGRADE_COST_YI = 0.35;
+export const PSD_DAILY_OP_WAN = 0.02;
+export const PSD_DWELL_SAVING_MIN = 0.08;
 
 export const TRANSFER_TYPE_SPECS: Record<
   TransferType,
@@ -419,6 +518,39 @@ export function getRollingStockSpec(stock?: LineRollingStockType) {
   return ROLLING_STOCK_SPECS[stock ?? 'B'];
 }
 
+export function resolveLineSignaling(
+  line?: MetroLine | null
+): SignalingSystemType {
+  const explicit = line?.operationPlan?.signalingSystem;
+  if (
+    explicit === 'fixed-block' ||
+    explicit === 'quasi-moving' ||
+    explicit === 'cbtc' ||
+    explicit === 'fao'
+  ) {
+    return explicit;
+  }
+  // 兼容旧版未显式设定信号的存档：若原计划已配置 ≤2.2 分钟高频间隔则视为已启用 CBTC
+  const hw = line?.operationPlan?.headwayMinutes;
+  const peakHw = line?.operationPlan?.peakHeadwayMinutes;
+  if ((hw !== null && hw !== undefined && hw <= 2.2) || (peakHw !== null && peakHw !== undefined && peakHw <= 2.2)) {
+    return 'cbtc';
+  }
+  return 'fixed-block';
+}
+
+export function computeTerminalTurnaroundMinutes(
+  station: MetroStation | undefined | null,
+  signalingSystem: SignalingSystemType,
+  isLoop = false
+): number {
+  if (isLoop) return 0.55;
+  const tb = getStationTurnbackType(station);
+  const baseTurn = TURNBACK_SPECS[tb].turnaroundMinutes;
+  const saving = SIGNALING_SPECS[signalingSystem].autoTurnbackSavingMin;
+  return Number(Math.max(0.65, baseTurn - saving).toFixed(2));
+}
+
 export function getStationTurnbackType(
   station?: MetroStation | null
 ): TurnbackTrackType {
@@ -426,15 +558,19 @@ export function getStationTurnbackType(
 }
 
 export function getStationMinTurnbackHeadway(
-  station?: MetroStation | null
+  station?: MetroStation | null,
+  signalingSystem: SignalingSystemType = 'fixed-block'
 ): number {
-  return TURNBACK_SPECS[getStationTurnbackType(station)].minHeadwayMinutes;
+  const spec = TURNBACK_SPECS[getStationTurnbackType(station)];
+  return signalingSystem === 'fao'
+    ? spec.faoMinHeadwayMinutes
+    : spec.minHeadwayMinutes;
 }
 
 /**
- * 计算某个独立区段（或开启了小交路后的终端）的最小折返发车间隔限制
- * - 若为闭环区段，无需端头站折返，天然支持 2.0 分钟极限间隔
- * - 否则受两端折返站（及小交路折返站）中较为受限一端的折返线能力约束
+ * 计算某个独立区段（或开启了小交路后的终端）的最小发车间隔限制
+ * - 综合考虑【信号闭塞制式最小追踪间隔】与【终端折返线清客换端折返极限】
+ * - 闭环线无需端头折返，受信号闭塞制式上限约束（CBTC 2.0 分 / FAO 1.5 分）
  */
 export function getRunMinHeadwayLimit(
   runStationIds: string[],
@@ -442,13 +578,24 @@ export function getRunMinHeadwayLimit(
   line?: MetroLine | null
 ): {
   minHeadwayLimitMin: number;
+  signalingMinHeadwayMin: number;
+  turnbackMinHeadwayMin: number;
+  bottleneckSource: 'signaling' | 'turnback' | 'both';
+  signalingSystem: SignalingSystemType;
   limitingStationId: string | null;
   limitingTurnbackType: TurnbackTrackType | null;
   isLoop: boolean;
 } {
+  const signalingSystem = resolveLineSignaling(line);
+  const signalingMinHeadwayMin = SIGNALING_SPECS[signalingSystem].minHeadwayMinutes;
+
   if (runStationIds.length < 2) {
     return {
-      minHeadwayLimitMin: 4.0,
+      minHeadwayLimitMin: Math.max(4.0, signalingMinHeadwayMin),
+      signalingMinHeadwayMin,
+      turnbackMinHeadwayMin: 4.0,
+      bottleneckSource: 'both',
+      signalingSystem,
       limitingStationId: null,
       limitingTurnbackType: null,
       isLoop: false,
@@ -458,8 +605,14 @@ export function getRunMinHeadwayLimit(
     runStationIds.length >= 3 &&
     runStationIds[0] === runStationIds[runStationIds.length - 1];
   if (isLoop) {
+    const loopTurnbackFloor = signalingSystem === 'fao' ? 1.5 : 2.0;
+    const finalMin = Math.max(signalingMinHeadwayMin, loopTurnbackFloor);
     return {
-      minHeadwayLimitMin: 2.0,
+      minHeadwayLimitMin: finalMin,
+      signalingMinHeadwayMin,
+      turnbackMinHeadwayMin: loopTurnbackFloor,
+      bottleneckSource: 'signaling',
+      signalingSystem,
       limitingStationId: null,
       limitingTurnbackType: null,
       isLoop: true,
@@ -481,14 +634,14 @@ export function getRunMinHeadwayLimit(
     terminalIds.add(shortTurn.endStationId);
   }
 
-  let worstMin = 2.0;
+  let worstMin = signalingSystem === 'fao' ? 1.5 : 2.0;
   let worstStationId: string | null = null;
   let worstType: TurnbackTrackType | null = null;
 
   for (const stId of terminalIds) {
     const st = stations[stId];
     const tb = getStationTurnbackType(st);
-    const minH = TURNBACK_SPECS[tb].minHeadwayMinutes;
+    const minH = getStationMinTurnbackHeadway(st, signalingSystem);
     if (minH >= worstMin) {
       worstMin = minH;
       worstStationId = stId;
@@ -496,11 +649,70 @@ export function getRunMinHeadwayLimit(
     }
   }
 
+  const finalMin = Math.max(signalingMinHeadwayMin, worstMin);
+  const bottleneckSource: 'signaling' | 'turnback' | 'both' =
+    Math.abs(signalingMinHeadwayMin - worstMin) < 0.05
+      ? 'both'
+      : signalingMinHeadwayMin > worstMin
+      ? 'signaling'
+      : 'turnback';
+
   return {
-    minHeadwayLimitMin: worstMin,
+    minHeadwayLimitMin: finalMin,
+    signalingMinHeadwayMin,
+    turnbackMinHeadwayMin: worstMin,
+    bottleneckSource,
+    signalingSystem,
     limitingStationId: worstStationId,
     limitingTurnbackType: worstType,
     isLoop: false,
+  };
+}
+
+/**
+ * 评估大站快车越行条件：
+ * - 若沿线被跨越站（或中间站）配有「双岛四线越行站」，快车可无阻越行慢车，跑出 0.80x 旅速
+ * - 否则共轨混跑只能发挥 0.65x 旅速，并产生微弱待避阻塞延迟
+ */
+export function computeExpressOvertakeQuality(
+  runStationIds: string[],
+  skippedStationIds: string[],
+  stations: Record<string, MetroStation>
+): {
+  hasDoubleIslandOvertake: boolean;
+  doubleIslandCount: number;
+  expressSpeedFactor: number;
+  mixedTrafficFrictionPerSkipMin: number;
+} {
+  const skippedWithDoubleIsland = skippedStationIds.filter(
+    (sid) => stations[sid]?.platformType === 'double-island'
+  ).length;
+  const anyIntermediateDoubleIsland = runStationIds
+    .slice(1, -1)
+    .filter((sid) => stations[sid]?.platformType === 'double-island').length;
+
+  const doubleIslandCount = skippedWithDoubleIsland || anyIntermediateDoubleIsland;
+  if (skippedWithDoubleIsland > 0) {
+    return {
+      hasDoubleIslandOvertake: true,
+      doubleIslandCount,
+      expressSpeedFactor: 0.81,
+      mixedTrafficFrictionPerSkipMin: 0,
+    };
+  }
+  if (anyIntermediateDoubleIsland > 0) {
+    return {
+      hasDoubleIslandOvertake: true,
+      doubleIslandCount,
+      expressSpeedFactor: 0.77,
+      mixedTrafficFrictionPerSkipMin: 0.08,
+    };
+  }
+  return {
+    hasDoubleIslandOvertake: false,
+    doubleIslandCount: 0,
+    expressSpeedFactor: 0.66,
+    mixedTrafficFrictionPerSkipMin: 0.22,
   };
 }
 

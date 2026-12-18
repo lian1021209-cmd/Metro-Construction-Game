@@ -9,15 +9,19 @@ import {
   PenTool,
   Plus,
   Warehouse,
+  Zap,
 } from 'lucide-react';
 import type {
   DepotTier,
   DesignSpeedKmh,
+  EconomyMode,
   EditorToolMode,
   LineRollingStockType,
   MapViewMode,
   MetroLine,
   SegmentOperationStatus,
+  SubstationTier,
+  TrackAlignmentType,
 } from '../types/metro';
 import {
   getLineSections,
@@ -27,6 +31,8 @@ import {
 import {
   LINE_STANDARD_PRESETS,
   resolveLineSpeedAndStock,
+  SUBSTATION_SPECS,
+  TRACK_ALIGNMENT_SPECS,
 } from '../utils/lineStandards';
 
 interface PlanningToolDockProps {
@@ -40,8 +46,15 @@ interface PlanningToolDockProps {
   onAddLine: () => void;
   brushBuildStatus: SegmentOperationStatus;
   onChangeBrushBuildStatus: (status: SegmentOperationStatus) => void;
+  brushAlignment?: TrackAlignmentType;
+  onChangeBrushAlignment?: (alignment: TrackAlignmentType) => void;
+  economyMode?: EconomyMode;
+  instantBuild?: boolean;
+  onToggleInstantBuild?: () => void;
   depotBuildTier?: DepotTier;
   onChangeDepotBuildTier?: (tier: DepotTier) => void;
+  substationBuildTier?: SubstationTier;
+  onChangeSubstationBuildTier?: (tier: SubstationTier) => void;
   onSelectLineStandard?: (
     lineId: string,
     rollingStockType: LineRollingStockType,
@@ -79,6 +92,11 @@ const TOOL_ITEMS: ReadonlyArray<{
     tooltip: '建造车辆段 (5)',
     icon: Warehouse,
   },
+  {
+    mode: 'build-substation',
+    tooltip: '建造主变电所 (6)',
+    icon: Zap,
+  },
 ];
 
 const VIEW_ITEMS: ReadonlyArray<{
@@ -114,8 +132,15 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
   onAddLine,
   brushBuildStatus,
   onChangeBrushBuildStatus,
+  brushAlignment = 'underground',
+  onChangeBrushAlignment,
+  economyMode = 'business',
+  instantBuild = false,
+  onToggleInstantBuild,
   depotBuildTier = 'depot',
   onChangeDepotBuildTier,
+  substationBuildTier = 'standard',
+  onChangeSubstationBuildTier,
   onSelectLineStandard,
 }) => {
   const activeLine = lines.find((l) => l.id === activeLineId) ?? lines[0] ?? null;
@@ -130,7 +155,7 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
 
   return (
     <div className="pointer-events-none fixed bottom-5 left-1/2 z-[880] flex -translate-x-1/2 flex-col items-center gap-2 max-w-[96vw]">
-      {/* 上下文极简二级胶囊（仅在画笔或建段模式下展开） */}
+      {/* 上下文极简二级胶囊（仅在画笔、建段或建变电所模式下展开） */}
       {toolMode === 'build-depot' && onChangeDepotBuildTier && (
         <div className="mf-fade-up mf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-slate-700">
           <button
@@ -155,6 +180,29 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
           >
             停车场 +10列
           </button>
+        </div>
+      )}
+
+      {toolMode === 'build-substation' && onChangeSubstationBuildTier && (
+        <div className="mf-fade-up mf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-slate-700">
+          {(['standard', 'heavy'] as SubstationTier[]).map((tierOpt) => {
+            const spec = SUBSTATION_SPECS[tierOpt];
+            const active = substationBuildTier === tierOpt;
+            return (
+              <button
+                key={tierOpt}
+                type="button"
+                onClick={() => onChangeSubstationBuildTier(tierOpt)}
+                className={`h-6 rounded-full px-2.5 font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {spec.label} · {spec.capacityMw} MW
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -232,36 +280,86 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
 
           <span className="h-3.5 w-px bg-slate-900/[0.08]" aria-hidden="true" />
 
+          {onChangeBrushAlignment && (
+            <>
+              <div
+                className="flex items-center gap-0.5 rounded-full bg-slate-900/[0.04] p-0.5"
+                role="group"
+                aria-label="区间敷设方式"
+              >
+                {(['underground', 'elevated', 'at-grade'] as TrackAlignmentType[]).map(
+                  (align) => {
+                    const spec = TRACK_ALIGNMENT_SPECS[align];
+                    const active = brushAlignment === align;
+                    return (
+                      <button
+                        key={align}
+                        type="button"
+                        title={spec.description}
+                        onClick={() => onChangeBrushAlignment(align)}
+                        className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          active
+                            ? 'bg-slate-900 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {spec.shortLabel}
+                      </button>
+                    );
+                  }
+                )}
+              </div>
+
+              <span className="h-3.5 w-px bg-slate-900/[0.08]" aria-hidden="true" />
+            </>
+          )}
+
           <div className="flex items-center gap-0.5 rounded-full bg-slate-900/[0.04] p-0.5">
             <button
               type="button"
               onClick={() => onChangeBrushBuildStatus('operational')}
-              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 brushBuildStatus === 'operational'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              正式开通
+              {economyMode !== 'business' && instantBuild ? '即刻开通' : '按期施工'}
             </button>
             <button
               type="button"
               onClick={() => onChangeBrushBuildStatus('under-construction')}
-              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              className={`h-5 rounded-full px-2 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 brushBuildStatus === 'under-construction'
                   ? 'bg-amber-500 text-white shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              在建预留
+              预留规划
             </button>
           </div>
+
+          {economyMode !== 'business' && onToggleInstantBuild && (
+            <button
+              type="button"
+              onClick={onToggleInstantBuild}
+              aria-pressed={instantBuild}
+              title="切换无需等待施工工期，画笔连线即刻通车"
+              className={`h-6 rounded-full px-2.5 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                instantBuild
+                  ? 'bg-emerald-600 text-white shadow-xs hover:bg-emerald-500'
+                  : 'border border-slate-900/[0.1] bg-white/80 text-slate-700 hover:bg-white'
+              }`}
+            >
+              {instantBuild ? '瞬间完工:开' : '瞬间完工'}
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onAddLine}
             title="新建线路"
-            className="inline-flex h-6 items-center gap-1 rounded-full bg-slate-900 px-2.5 text-[10px] font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            className="inline-flex h-6 items-center gap-1 rounded-full bg-slate-900 px-2.5 text-[10px] font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="h-3 w-3" />
             <span>新线</span>

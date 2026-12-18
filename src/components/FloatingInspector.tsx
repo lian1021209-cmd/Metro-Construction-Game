@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   ChevronLeft,
   ChevronRight,
@@ -10,11 +11,13 @@ import {
   Plus,
   RefreshCw,
   Scissors,
+  ShieldCheck,
   TrainFront,
   Trash2,
   Users,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { CHINA_METRO_PALETTE, CITY_PRESETS } from '../data/defaultBlueprint';
 import { resolveOrientedSegmentMeta } from '../hooks/useMetroStore';
@@ -23,12 +26,14 @@ import type {
   CustomCityLocation,
   DepotTier,
   DesignSpeedKmh,
+  EconomyMode,
   GeoPoint,
   LineRollingStockType,
   LiveTrainTelemetry,
   MetroDepot,
   MetroLine,
   MetroStation,
+  MetroSubstation,
   PlatformLayoutType,
   RealismConfig,
   SegmentFault,
@@ -36,6 +41,9 @@ import type {
   SegmentOperationStatus,
   SelectionTarget,
   ShortTurnRatio,
+  SignalingSystemType,
+  SubstationTier,
+  TodLevel,
   TrackAlignmentType,
   TrackedPassengerLiveState,
   TrackedPassengerPlan,
@@ -60,7 +68,8 @@ import {
   estimateDepotConstructionCostYi,
   estimateDepotLeadTrackCost,
   estimateSegmentConstructionCost,
-  estimateStationConstructionCostYi,
+  estimateStationConstructionDetail,
+  estimateSubstationConstructionCostYi,
 } from '../utils/economicsEngine';
 import {
   FORMATION_SPECS,
@@ -87,17 +96,28 @@ import {
 } from '../utils/lineSections';
 import {
   BASE_NO_DEPOT_FLEET_CAP,
+  computeDepthDiffTransferPenalty,
+  computeExpressOvertakeQuality,
   computeLineDepotCapacity,
+  computeTerminalTurnaroundMinutes,
   DEPOT_SPECS,
   getRunMinHeadwayLimit,
+  getStationLineDepthMeters,
   getStationTransferType,
   getStationTurnbackType,
   isThroughServiceEnabledAtStation,
   LINE_SPEED_OPTIONS,
   LINE_STANDARD_PRESETS,
+  PSD_UPGRADE_COST_YI,
+  resolveLineSignaling,
   resolveLineSpeedAndStock,
+  SIGNALING_SPECS,
+  SIGNALING_UPGRADE_ORDER,
+  SUBSTATION_SPECS,
+  TRACK_ALIGNMENT_SPECS,
   TRANSFER_TYPE_SPECS,
   TURNBACK_SPECS,
+  UNDERGROUND_DEPTH_TIERS,
 } from '../utils/lineStandards';
 import {
   LAND_USE_LABELS,
@@ -111,6 +131,7 @@ import {
   buildStationSampledPassengers,
   computeStationTopDestinations,
 } from '../utils/passengerTracking';
+import type { NetworkPowerGridReport } from '../utils/powerGridEngine';
 import {
   getStationTodMultiplier,
   getStationTodState,
@@ -140,6 +161,7 @@ const PURPOSE_BADGE_CLASS: Record<TripPurpose, string> = {
 interface FloatingInspectorProps {
   cityPreset: CityPresetId;
   customCity?: CustomCityLocation | null;
+  economyMode?: EconomyMode;
   realism?: RealismConfig;
   selection: SelectionTarget;
   collapsed: boolean;
@@ -148,6 +170,8 @@ interface FloatingInspectorProps {
   onSelectTarget?: (target: SelectionTarget) => void;
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  substations?: Record<string, MetroSubstation>;
+  powerGridReport?: NetworkPowerGridReport;
   lines: MetroLine[];
   odEvaluation: NetworkOdEvaluation;
   stationWaiting: Record<string, StationWaitingMetrics>;
@@ -176,6 +200,7 @@ interface FloatingInspectorProps {
     stationId: string,
     targetType: TransferType
   ) => boolean;
+  onToggleStationPsd?: (stationId: string) => boolean;
   onToggleThroughService?: (
     stationId: string,
     lineAId: string,
@@ -189,6 +214,10 @@ interface FloatingInspectorProps {
   onEnsureCandidates: (stationId: string) => void;
   onDeleteStation: (stationId: string) => void;
   onUpdateLine: (lineId: string, patch: Partial<MetroLine>) => void;
+  onUpgradeLineSignaling?: (
+    lineId: string,
+    targetSignaling: SignalingSystemType
+  ) => boolean;
   onSetLineStandard?: (
     lineId: string,
     rollingStockType: LineRollingStockType,
@@ -224,6 +253,13 @@ interface FloatingInspectorProps {
   onConnectDepotToStation?: (depotId: string, stationId: string) => boolean;
   onDisconnectDepot?: (depotId: string) => void;
   onDeleteDepot?: (depotId: string) => void;
+  onUpdateSubstation?: (
+    substationId: string,
+    patch: Partial<MetroSubstation>
+  ) => void;
+  onToggleSubstationLine?: (substationId: string, lineId: string) => void;
+  onDeleteSubstation?: (substationId: string) => void;
+  onUpdateRealism?: (patch: Partial<RealismConfig>) => void;
 }
 
 const ALIGNMENT_OPTIONS: ReadonlyArray<{ value: TrackAlignmentType; label: string }> = [
@@ -235,12 +271,14 @@ const ALIGNMENT_OPTIONS: ReadonlyArray<{ value: TrackAlignmentType; label: strin
 const PLATFORM_OPTIONS: ReadonlyArray<{ value: PlatformLayoutType; label: string }> = [
   { value: 'island', label: '岛式' },
   { value: 'side', label: '侧式' },
+  { value: 'double-island', label: '双岛四线' },
   { value: 'stacked', label: '叠层' },
 ];
 
 export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   cityPreset,
   customCity,
+  economyMode = 'business',
   realism,
   selection,
   collapsed,
@@ -249,6 +287,8 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onSelectTarget,
   stations,
   depots,
+  substations,
+  powerGridReport,
   lines,
   odEvaluation,
   stationWaiting,
@@ -268,12 +308,14 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onUpdateStation,
   onUpgradeStationTurnback,
   onUpgradeStationTransferType,
+  onToggleStationPsd,
   onToggleThroughService,
   onUpgradeLineStationsPlatformLength,
   onRegenerateCandidates,
   onEnsureCandidates,
   onDeleteStation,
   onUpdateLine,
+  onUpgradeLineSignaling,
   onSetLineStandard,
   onDeleteLine,
   onUpdateSegmentMeta,
@@ -284,6 +326,10 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onConnectDepotToStation,
   onDisconnectDepot,
   onDeleteDepot,
+  onUpdateSubstation,
+  onToggleSubstationLine,
+  onDeleteSubstation,
+  onUpdateRealism,
 }) => {
   if (!selection) return null;
 
@@ -292,6 +338,11 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
 
   const selectedDepot =
     selection.kind === 'depot' && depots ? depots[selection.depotId] ?? null : null;
+
+  const selectedSubstation =
+    selection.kind === 'substation' && substations
+      ? substations[selection.substationId] ?? null
+      : null;
 
   const selectedLine =
     selection.kind === 'segment'
@@ -305,6 +356,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
 
   if (selection.kind === 'station' && !selectedStation) return null;
   if (selection.kind === 'depot' && !selectedDepot) return null;
+  if (selection.kind === 'substation' && !selectedSubstation) return null;
   if (selection.kind === 'train' && !liveTrainTelemetry) return null;
   if (selection.kind === 'segment' && (!selectedLine || !fromStation || !toStation)) {
     return null;
@@ -317,6 +369,8 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
       ? `车站属性 · ${selectedStation.name}`
       : selection.kind === 'depot' && selectedDepot
       ? `段场属性 · ${selectedDepot.name}`
+      : selection.kind === 'substation' && selectedSubstation
+      ? `变电所 · ${selectedSubstation.name}`
       : selection.kind === 'train' && liveTrainTelemetry
       ? `列车载客 · ${liveTrainTelemetry.lineName}`
       : selectedLine && fromStation && toStation
@@ -349,6 +403,8 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             ? '车站属性'
             : selection.kind === 'depot'
             ? '车辆段 / 停车场'
+            : selection.kind === 'substation'
+            ? '主变电所与牵引供电'
             : selection.kind === 'train'
             ? '列车实时载客与预告'
             : '区间与线路调度'}
@@ -401,9 +457,12 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
 
         {selection.kind === 'station' && selectedStation && (
           <StationInspectorBody
+            cityPreset={cityPreset}
+            customCity={customCity}
             station={selectedStation}
             stations={stations}
             depots={depots}
+            powerGridReport={powerGridReport}
             lines={lines}
             realism={realism}
             odEvaluation={odEvaluation}
@@ -423,6 +482,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             onUpdateStation={onUpdateStation}
             onUpgradeStationTurnback={onUpgradeStationTurnback}
             onUpgradeStationTransferType={onUpgradeStationTransferType}
+            onToggleStationPsd={onToggleStationPsd}
             onToggleThroughService={onToggleThroughService}
             onUpdateLine={onUpdateLine}
             onRegenerateCandidates={onRegenerateCandidates}
@@ -448,6 +508,19 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
           />
         )}
 
+        {selection.kind === 'substation' && selectedSubstation && (
+          <SubstationInspectorBody
+            substation={selectedSubstation}
+            cityCenter={cityCenter}
+            stations={stations}
+            lines={lines}
+            powerGridReport={powerGridReport}
+            onUpdateSubstation={onUpdateSubstation}
+            onToggleSubstationLine={onToggleSubstationLine}
+            onDeleteSubstation={onDeleteSubstation}
+          />
+        )}
+
         {selection.kind === 'segment' &&
           selectedLine &&
           fromStation &&
@@ -455,11 +528,14 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             <SegmentInspectorBody
               cityPreset={cityPreset}
               customCity={customCity}
+              economyMode={economyMode}
+              displayTotalMinute={displayTotalMinute}
               realism={realism}
               line={selectedLine}
               lines={lines}
               stations={stations}
               depots={depots}
+              powerGridReport={powerGridReport}
               fromStation={fromStation}
               toStation={toStation}
               sectionIndex={selection.sectionIndex}
@@ -496,6 +572,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
               onBoostParallelLine={onBoostParallelLine}
               onSelectTarget={onSelectTarget}
               onUpdateLine={onUpdateLine}
+              onUpgradeLineSignaling={onUpgradeLineSignaling}
               onSetLineStandard={onSetLineStandard}
               onUpgradeLineStationsPlatformLength={
                 onUpgradeLineStationsPlatformLength
@@ -505,6 +582,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
               onSetSectionStatus={onSetSectionStatus}
               onEraseSegment={onEraseSegment}
               onInsertStationAt={onInsertStationAt}
+              onUpdateRealism={onUpdateRealism}
             />
           )}
       </div>
@@ -849,9 +927,12 @@ const TrainInspectorBody: React.FC<TrainInspectorBodyProps> = ({
 };
 
 interface StationInspectorBodyProps {
+  cityPreset: CityPresetId;
+  customCity?: CustomCityLocation | null;
   station: MetroStation;
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  powerGridReport?: NetworkPowerGridReport;
   lines: MetroLine[];
   realism?: RealismConfig;
   odEvaluation: NetworkOdEvaluation;
@@ -880,6 +961,7 @@ interface StationInspectorBodyProps {
     stationId: string,
     targetType: TransferType
   ) => boolean;
+  onToggleStationPsd?: (stationId: string) => boolean;
   onToggleThroughService?: (
     stationId: string,
     lineAId: string,
@@ -904,9 +986,12 @@ const PLATFORM_LENGTH_OPTIONS: ReadonlyArray<{
 const FORMATION_OPTIONS: TrainFormationCode[] = ['4B', '6B', '8A'];
 
 const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
+  cityPreset,
+  customCity,
   station,
   stations,
   depots,
+  powerGridReport,
   lines,
   realism,
   odEvaluation,
@@ -926,6 +1011,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   onUpdateStation,
   onUpgradeStationTurnback,
   onUpgradeStationTransferType,
+  onToggleStationPsd,
   onToggleThroughService,
   onUpdateLine,
   onRegenerateCandidates,
@@ -938,6 +1024,14 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   const formationLimitEnabled = realism?.formationPlatformLimit !== false;
   const servingLines = lines.filter((l) =>
     getLineSections(l).some((sec) => sec.includes(station.id))
+  );
+  const primarySignaling = servingLines[0]
+    ? resolveLineSignaling(servingLines[0])
+    : 'fixed-block';
+  const terminalTurnaroundMin = computeTerminalTurnaroundMinutes(
+    station,
+    primarySignaling,
+    false
   );
   const operationalServingLines = servingLines.filter((l) =>
     isStationOperationalOnLine(l, station.id, stations)
@@ -1093,7 +1187,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
 
         <div>
           <span className="mb-1.5 block text-xs font-medium text-slate-500">
-            站体敷设方式
+            站体敷设方式与埋深
           </span>
           <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {ALIGNMENT_OPTIONS.map((opt) => (
@@ -1113,13 +1207,146 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
               </button>
             ))}
           </div>
+
+          {station.alignment === 'underground' ? (
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                地下主体埋深
+              </span>
+              <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-0.5">
+                {UNDERGROUND_DEPTH_TIERS.map((depthVal) => {
+                  const curDepth = getStationLineDepthMeters(
+                    station,
+                    servingLines[0]?.id,
+                    station.alignment
+                  );
+                  const active = curDepth === depthVal;
+                  return (
+                    <button
+                      key={depthVal}
+                      type="button"
+                      onClick={() => {
+                        const nextLineDepths = { ...(station.lineDepthsMeters ?? {}) };
+                        if (servingLines[0]) {
+                          nextLineDepths[servingLines[0].id] = depthVal;
+                        }
+                        onUpdateStation(station.id, {
+                          depthMeters: depthVal,
+                          ...(servingLines[0] ? { lineDepthsMeters: nextLineDepths } : {}),
+                        });
+                      }}
+                      className={`font-mono-tabular h-6 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {depthVal}m
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+              <span>站台高程标高</span>
+              <span className="font-mono-tabular font-medium text-slate-700">
+                {station.alignment === 'elevated' ? '+9m 高架站台' : '0m 地面站台'}
+              </span>
+            </div>
+          )}
+
+          {servingLines.length >= 2 && (
+            <div className="mt-2 rounded-md border border-slate-200/90 bg-slate-50/75 p-2 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="font-semibold text-slate-700">各线垂直埋深分布</span>
+                <span className="text-slate-400">可点击切层</span>
+              </div>
+              <div className="space-y-1">
+                {servingLines.map((ln) => {
+                  const lnDepth = getStationLineDepthMeters(
+                    station,
+                    ln.id,
+                    station.alignment
+                  );
+                  return (
+                    <div
+                      key={`depth-${ln.id}`}
+                      className="flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="h-2 w-2 rounded-xs shrink-0"
+                          style={{ backgroundColor: ln.color }}
+                        />
+                        <span className="truncate font-medium text-slate-700">
+                          {ln.name}
+                        </span>
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {UNDERGROUND_DEPTH_TIERS.map((d) => (
+                          <button
+                            key={`${ln.id}-${d}`}
+                            type="button"
+                            onClick={() =>
+                              onUpdateStation(station.id, {
+                                lineDepthsMeters: {
+                                  ...(station.lineDepthsMeters ?? {}),
+                                  [ln.id]: d,
+                                },
+                              })
+                            }
+                            className={`font-mono-tabular rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
+                              lnDepth === d
+                                ? 'bg-slate-900 text-white'
+                                : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {d}m
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {(() => {
+                let worstDiff: ReturnType<typeof computeDepthDiffTransferPenalty> | null =
+                  null;
+                for (let i = 0; i < servingLines.length; i += 1) {
+                  for (let j = i + 1; j < servingLines.length; j += 1) {
+                    const diff = computeDepthDiffTransferPenalty(
+                      station,
+                      servingLines[i].id,
+                      servingLines[j].id
+                    );
+                    if (!worstDiff || diff.depthGapMeters > worstDiff.depthGapMeters) {
+                      worstDiff = diff;
+                    }
+                  }
+                }
+                if (!worstDiff || worstDiff.extraWalkMinutes <= 0) return null;
+                return (
+                  <p className="font-mono-tabular text-[10px] leading-snug text-amber-700">
+                    {worstDiff.isDeepLongPassage
+                      ? `长通道换乘提示：两线埋深差 ${worstDiff.depthGapMeters}m，步行换乘额外 +${worstDiff.extraWalkMinutes.toFixed(
+                          1
+                        )} 分钟`
+                      : `立体换乘高差 ${worstDiff.depthGapMeters}m（步行 +${worstDiff.extraWalkMinutes.toFixed(
+                          1
+                        )} 分钟）`}
+                  </p>
+                );
+              })()}
+            </div>
+          )}
         </div>
 
         <div>
           <span className="mb-1.5 block text-xs font-medium text-slate-500">
             站台型式
           </span>
-          <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+          <div className="grid grid-cols-4 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
             {PLATFORM_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
@@ -1127,7 +1354,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                 onClick={() =>
                   onUpdateStation(station.id, { platformType: opt.value })
                 }
-                className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                className={`h-7 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   station.platformType === opt.value
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -1137,6 +1364,52 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
               </button>
             ))}
           </div>
+          {station.platformType === 'double-island' && (
+            <p className="mt-1 text-[10px] leading-snug text-emerald-700">
+              双岛四线越行站：大站快车可无阻越行待避慢车，大幅减少共轨混跑延误。
+            </p>
+          )}
+        </div>
+
+        <div className="rounded-md border border-slate-200/90 bg-slate-50/75 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-900">
+              <ShieldCheck
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  station.hasPlatformScreenDoors
+                    ? 'text-emerald-600'
+                    : 'text-slate-400'
+                }`}
+              />
+              <span>安全屏蔽门 (PSD)</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (onToggleStationPsd) {
+                  onToggleStationPsd(station.id);
+                } else {
+                  onUpdateStation(station.id, {
+                    hasPlatformScreenDoors: !station.hasPlatformScreenDoors,
+                  });
+                }
+              }}
+              className={`h-6 rounded px-2 text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                station.hasPlatformScreenDoors
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                  : 'border border-sky-200 bg-white text-sky-700 hover:bg-sky-50'
+              }`}
+            >
+              {station.hasPlatformScreenDoors
+                ? '已安装 · 点击拆除'
+                : `加装 +¥${PSD_UPGRADE_COST_YI.toFixed(2)}亿`}
+            </button>
+          </div>
+          <p className="text-[10px] leading-snug text-slate-500">
+            {station.hasPlatformScreenDoors
+              ? '已启用安全门防护：乘降更快速 (-5s/站)，且相邻两站均装 PSD 可免疫轨行区异物侵入急停故障。'
+              : '未装屏蔽门：存在乘客物品或异物跌落轨行区引发急停限速 (35 km/h) 的运营隐患。'}
+          </p>
         </div>
 
         <div>
@@ -1174,7 +1447,12 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
               折返线 / 渡线配置
             </span>
             <span className="font-mono-tabular text-[10px] text-sky-700">
-              最小 {TURNBACK_SPECS[turnbackType].minHeadwayMinutes.toFixed(1)} 分/班
+              端头折返 {terminalTurnaroundMin.toFixed(1)}分 · 最小{' '}
+              {(primarySignaling === 'fao'
+                ? TURNBACK_SPECS[turnbackType].faoMinHeadwayMinutes
+                : TURNBACK_SPECS[turnbackType].minHeadwayMinutes
+              ).toFixed(1)}
+              分
             </span>
           </div>
           <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
@@ -1256,22 +1534,41 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
           </p>
         </div>
 
-        <InfoRow
-          label="站体建站造价"
-          value={
-            <span className="font-mono-tabular font-semibold text-amber-700">
-              ¥{' '}
-              {estimateStationConstructionCostYi(
-                station.alignment,
-                station.platformType,
-                platformLengthCars,
-                formationLimitEnabled,
-                transferType
-              ).toFixed(2)}{' '}
-              亿元
-            </span>
-          }
-        />
+        {(() => {
+          const stationCost = estimateStationConstructionDetail(
+            station.alignment,
+            station.platformType,
+            platformLengthCars,
+            formationLimitEnabled,
+            transferType,
+            {
+              position: station.position,
+              cityPreset,
+              customCityCenter: customCity?.center ?? null,
+              todLevel: station.todState?.level,
+            }
+          );
+          return (
+            <div className="space-y-1">
+              <InfoRow
+                label="站体建站造价"
+                value={
+                  <span className="font-mono-tabular font-semibold text-amber-700">
+                    ¥ {stationCost.totalYi.toFixed(2)} 亿元
+                  </span>
+                }
+              />
+              {stationCost.demolitionSurchargeYi > 0 && (
+                <div className="flex items-center justify-between text-[10px] text-slate-500">
+                  <span>{stationCost.demolitionLabel}</span>
+                  <span className="font-mono-tabular text-amber-700">
+                    征地拆迁 +¥{stationCost.demolitionSurchargeYi.toFixed(2)}亿
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
@@ -1296,14 +1593,20 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                 stations,
                 lines,
                 realism,
-                depots
+                depots,
+                periodLabel,
+                activeFaults,
+                powerGridReport
               );
               const timing = computeLineOperationTiming(
                 line,
                 stations,
                 lines,
                 realism,
-                depots
+                depots,
+                periodLabel,
+                activeFaults,
+                powerGridReport
               );
               const scheduleTags = getLineScheduleTags(line, lines, stations);
               const totalFleet = sectionTimings.reduce(
@@ -1390,8 +1693,8 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center gap-1">
                         <div className="grid flex-1 grid-cols-4 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-0.5">
-                          {[2, 3, 5, 8].map((min) => {
-                            const active = Math.abs(currentHeadway - min) < 0.6;
+                          {[1.5, 3, 5, 8].map((min) => {
+                            const active = Math.abs(currentHeadway - min) < 0.4;
                             return (
                               <button
                                 key={min}
@@ -1816,6 +2119,11 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
             </span>
           }
         />
+        {stationFlow?.elevatedNoiseImpact && (
+          <p className="rounded border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[10px] leading-snug text-amber-800">
+            高架景观与噪音微影响：在低繁荣/居住区采用高架敷设，周边吸客效率 -6%（随 TOD 商圈繁华度提升可逐步消化）。
+          </p>
+        )}
       </section>
 
       <div className="border-t border-slate-200/80 pt-4">
@@ -1832,16 +2140,19 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   );
 };
 
-const HEADWAY_PRESETS = [3, 5, 6, 8, 12];
+const HEADWAY_PRESETS = [1.5, 2, 3, 5, 8, 12];
 
 interface SegmentInspectorBodyProps {
   cityPreset: CityPresetId;
   customCity?: CustomCityLocation | null;
+  economyMode?: EconomyMode;
+  displayTotalMinute?: number;
   realism?: RealismConfig;
   line: MetroLine;
   lines: MetroLine[];
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  powerGridReport?: NetworkPowerGridReport;
   fromStation: MetroStation;
   toStation: MetroStation;
   sectionIndex: number;
@@ -1857,6 +2168,10 @@ interface SegmentInspectorBodyProps {
   onBoostParallelLine?: (faultId: string) => void;
   onSelectTarget?: (target: SelectionTarget) => void;
   onUpdateLine: (lineId: string, patch: Partial<MetroLine>) => void;
+  onUpgradeLineSignaling?: (
+    lineId: string,
+    targetSignaling: SignalingSystemType
+  ) => boolean;
   onSetLineStandard?: (
     lineId: string,
     rollingStockType: LineRollingStockType,
@@ -1892,16 +2207,20 @@ interface SegmentInspectorBodyProps {
       segmentIndex: number;
     }
   ) => void;
+  onUpdateRealism?: (patch: Partial<RealismConfig>) => void;
 }
 
 const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   cityPreset,
   customCity,
+  economyMode = 'business',
+  displayTotalMinute = 440,
   realism,
   line,
   lines,
   stations,
   depots,
+  powerGridReport,
   fromStation,
   toStation,
   sectionIndex,
@@ -1917,6 +2236,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   onBoostParallelLine,
   onSelectTarget,
   onUpdateLine,
+  onUpgradeLineSignaling,
   onSetLineStandard,
   onUpgradeLineStationsPlatformLength,
   onDeleteLine,
@@ -1924,6 +2244,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   onSetSectionStatus,
   onEraseSegment,
   onInsertStationAt,
+  onUpdateRealism,
 }) => {
   const segMeta = resolveOrientedSegmentMeta(
     line.segmentMeta,
@@ -1935,6 +2256,10 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   const currentSection = sections[sectionIndex] ?? [];
   const operational = isSegmentOperational(segMeta);
   const lineStandard = resolveLineSpeedAndStock(line);
+  const maxTodLevel = Math.max(
+    fromStation.todState?.level ?? 1,
+    toStation.todState?.level ?? 1
+  ) as TodLevel;
 
   const costDetail = estimateSegmentConstructionCost(
     fromStation.position,
@@ -1945,6 +2270,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
     {
       waterCrossingPenalty: realism?.waterCrossingPenalty ?? true,
       customCityActive: Boolean(customCity),
+      customCityCenter: customCity?.center ?? null,
+      todLevel: maxTodLevel,
       designSpeedKmh: segMeta.designSpeedKmh || lineStandard.defaultSpeedKmh,
       rollingStockType: lineStandard.rollingStockType,
       crossesWaterOverride: segMeta.crossesWater,
@@ -2091,7 +2418,17 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
         <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-slate-500">
           {costDetail.crossesWater && (
             <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
-              跨水系盾构/桥 +{Math.round(costDetail.surchargeRate * 100)}%
+              {segMeta.alignment === 'underground'
+                ? '水下盾构'
+                : segMeta.alignment === 'elevated'
+                ? '过江桥梁'
+                : '跨水桥涵'}{' '}
+              +¥{costDetail.waterSurchargeYi.toFixed(2)}亿
+            </span>
+          )}
+          {costDetail.demolitionSurchargeYi > 0.01 && (
+            <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+              征地拆迁 +¥{costDetail.demolitionSurchargeYi.toFixed(2)}亿
             </span>
           )}
           <span className="font-mono-tabular">
@@ -2101,7 +2438,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
 
         {costDetail.hasSharpBend && (
           <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 leading-relaxed">
-            急弯限速提醒：曲线半径{' '}
+            急弯限速警示：曲线半径{' '}
             <span className="font-mono-tabular font-semibold">
               R{costDetail.minRadiusMeters}m
             </span>{' '}
@@ -2113,83 +2450,158 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             <span className="font-mono-tabular font-semibold">
               {costDetail.effectiveSpeedKmh} km/h
             </span>
-            （工程造价 +{Math.round(costDetail.sharpBendSurchargeRate * 100)}%）。
+            （工程加价 +{Math.round(costDetail.sharpBendSurchargeRate * 100)}%，日常磨耗与养护费同步提高；建议拉宽弯道控制点）。
           </div>
         )}
       </section>
 
       <section className="border-t border-slate-200/80 pt-4 space-y-3.5">
-        <div>
-          <div className="mb-1.5 flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-500">运营状态</span>
-            <span
-              className={`text-[11px] font-medium ${
-                operational ? 'text-emerald-700' : 'text-amber-700'
-              }`}
-            >
-              {operational ? '正式通车运营' : '在建 / 预留（虚线）'}
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
-                  status: 'operational',
-                })
-              }
-              className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
-                operational
-                  ? 'bg-white text-emerald-700 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              正式运营
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
-                  status: 'under-construction',
-                })
-              }
-              className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
-                !operational
-                  ? 'bg-amber-500 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              在建 / 预留
-            </button>
-          </div>
-          {currentSection.length >= 3 && (
-            <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onSetSectionStatus(line.id, sectionIndex, 'operational')
-                }
-                className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
-              >
-                整段正式开通
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onSetSectionStatus(line.id, sectionIndex, 'under-construction')
-                }
-                className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 cursor-pointer"
-              >
-                整段设为在建
-              </button>
+        {(() => {
+          const isTimedBuild =
+            !operational &&
+            typeof segMeta.constructionStartTotalMinute === 'number' &&
+            typeof segMeta.constructionDurationMinutes === 'number' &&
+            segMeta.constructionDurationMinutes > 0;
+          const elapsedMin = isTimedBuild
+            ? Math.max(
+                0,
+                displayTotalMinute - (segMeta.constructionStartTotalMinute ?? displayTotalMinute)
+              )
+            : 0;
+          const totalDurMin = segMeta.constructionDurationMinutes ?? 1;
+          const pct = isTimedBuild
+            ? Math.max(0, Math.min(99, Math.round((elapsedMin / totalDurMin) * 100)))
+            : 0;
+          const remainingMin = Math.max(1, totalDurMin - elapsedMin);
+          const blockInstantPromote =
+            economyMode === 'business' && isTimedBuild;
+
+          return (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-500">运营状态</span>
+                <span
+                  className={`text-[11px] font-medium ${
+                    operational ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {operational
+                    ? '正式通车运营'
+                    : isTimedBuild
+                    ? `围挡施工中 (${pct}%)`
+                    : '在建 / 预留（虚线）'}
+                </span>
+              </div>
+
+              {isTimedBuild && (
+                <div className="mb-2 rounded-md border border-amber-200/90 bg-amber-50/75 p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-amber-900">
+                      施工围挡进度 {pct}%
+                    </span>
+                    <span className="font-mono-tabular text-[10px] text-amber-800">
+                      距竣工验收约{' '}
+                      {remainingMin >= 60
+                        ? `${(remainingMin / 60).toFixed(1)} 模拟小时`
+                        : `${remainingMin} 模拟分钟`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-100">
+                    <div
+                      className="h-full rounded-full bg-amber-500 transition-all duration-200"
+                      style={{ width: `${Math.max(4, pct)}%` }}
+                    />
+                  </div>
+                  {economyMode !== 'business' ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                          status: 'operational',
+                        })
+                      }
+                      className="inline-flex h-7 w-full items-center justify-center rounded bg-emerald-600 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500 cursor-pointer whitespace-nowrap"
+                    >
+                      立即完工验收并通车
+                    </button>
+                  ) : (
+                    <p className="text-[10px] text-amber-700">
+                      可在顶部时钟切换 2x/4x 加速等待竣工验收。
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+                <button
+                  type="button"
+                  disabled={blockInstantPromote}
+                  title={
+                    blockInstantPromote
+                      ? '商业模式下请加速模拟时钟等待工程竣工验收'
+                      : '将区间切换为正式运营通车'
+                  }
+                  onClick={() =>
+                    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                      status: 'operational',
+                    })
+                  }
+                  className={`h-7 rounded text-xs font-medium transition-colors ${
+                    operational
+                      ? 'bg-white text-emerald-700 shadow-xs cursor-pointer'
+                      : blockInstantPromote
+                      ? 'text-slate-400 cursor-not-allowed'
+                      : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                  }`}
+                >
+                  正式运营
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                      status: 'under-construction',
+                    })
+                  }
+                  className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                    !operational
+                      ? 'bg-amber-500 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {isTimedBuild ? '暂停为预留' : '在建 / 预留'}
+                </button>
+              </div>
+              {currentSection.length >= 3 && economyMode !== 'business' && (
+                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSetSectionStatus(line.id, sectionIndex, 'operational')
+                    }
+                    className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
+                  >
+                    整段正式开通
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSetSectionStatus(line.id, sectionIndex, 'under-construction')
+                    }
+                    className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 cursor-pointer"
+                  >
+                    整段设为预留
+                  </button>
+                </div>
+              )}
+              {!operational && !isTimedBuild && (
+                <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700">
+                  虚线预留规划 · 暂不发车、不计入 OD 客流与每日维护费。
+                </p>
+              )}
             </div>
-          )}
-          {!operational && (
-            <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700">
-              虚线展示 · 暂不发车、不计入 OD 客流与每日维护费。
-            </p>
-          )}
-        </div>
+          );
+        })()}
 
         <div>
           <span className="mb-1.5 block text-xs font-medium text-slate-500">
@@ -2200,6 +2612,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
               <button
                 key={opt.value}
                 type="button"
+                title={TRACK_ALIGNMENT_SPECS[opt.value].description}
                 onClick={() =>
                   onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
                     alignment: opt.value,
@@ -2215,6 +2628,11 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
               </button>
             ))}
           </div>
+          {segMeta.alignment === 'elevated' && (
+            <p className="mt-1 text-[10px] leading-snug text-amber-700">
+              高架敷设造价约地下一半、工期更快，但在低繁荣/居住区有轻微景观与噪音微扣分。
+            </p>
+          )}
         </div>
 
         <div>
@@ -2460,11 +2878,13 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             lines,
             stations
           );
-          const isBlock = activeFault.type === 'single-track-block';
+          const isCritical =
+            activeFault.type === 'single-track-block' ||
+            activeFault.type === 'track-intrusion';
           return (
             <div
               className={`rounded-md border p-2.5 space-y-2 ${
-                isBlock
+                isCritical
                   ? 'border-rose-300 bg-rose-50/90 text-rose-950'
                   : 'border-amber-300 bg-amber-50/90 text-amber-950'
               }`}
@@ -2487,7 +2907,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                     type="button"
                     onClick={() => onRepairFault(activeFault.id)}
                     className={`inline-flex h-7 items-center gap-1 rounded px-2.5 text-[11px] font-semibold text-white cursor-pointer whitespace-nowrap shrink-0 ${
-                      isBlock
+                      isCritical
                         ? 'bg-rose-600 hover:bg-rose-500'
                         : 'bg-amber-600 hover:bg-amber-500'
                     }`}
@@ -2544,7 +2964,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             realism,
             depots,
             activePeriodLabel,
-            activeFaults
+            activeFaults,
+            powerGridReport
           );
           const runTimings = sectionTimings.filter(
             (t) => t.sectionRunIndex === matchingRunIndex
@@ -2558,7 +2979,8 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
               realism,
               depots,
               activePeriodLabel,
-              activeFaults
+              activeFaults,
+              powerGridReport
             );
           const formationLimitEnabled =
             realism?.formationPlatformLimit !== false;
@@ -2585,9 +3007,21 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             stations,
             line
           );
+          const currentSignaling = resolveLineSignaling(line);
+          const signalingSpec = SIGNALING_SPECS[currentSignaling];
           const minHeadwayLimitMin =
             normalRunTiming?.minHeadwayLimitMin ??
             headwayLimitInfo.minHeadwayLimitMin;
+          const signalingMinHeadwayMin =
+            normalRunTiming?.signalingMinHeadwayMin ??
+            headwayLimitInfo.signalingMinHeadwayMin;
+          const turnbackMinHeadwayMin =
+            normalRunTiming?.turnbackMinHeadwayMin ??
+            headwayLimitInfo.turnbackMinHeadwayMin;
+          const bottleneckSource =
+            normalRunTiming?.bottleneckSource ??
+            headwayLimitInfo.bottleneckSource;
+          const linePower = powerGridReport?.lines[line.id];
           const fleetCap = normalRunTiming?.fleetCap ?? depotCapacityInfo.fleetCap;
 
           const fleetCount =
@@ -2746,6 +3180,167 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
 
           return (
             <div className="pt-2 space-y-3 border-t border-slate-200/70">
+              {/* 信号闭塞制式选择与升级 */}
+              <div className="rounded-md border border-slate-200/90 bg-slate-50/75 p-2.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-900">
+                    信号闭塞制式
+                  </span>
+                  <span className="font-mono-tabular text-[11px] font-medium text-sky-700">
+                    {signalingSpec.shortLabel}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {SIGNALING_UPGRADE_ORDER.map((sigType) => {
+                    const spec = SIGNALING_SPECS[sigType];
+                    const active = currentSignaling === sigType;
+                    const deltaCost = Math.max(
+                      0,
+                      spec.upgradeCostYi - signalingSpec.upgradeCostYi
+                    );
+                    return (
+                      <button
+                        key={sigType}
+                        type="button"
+                        title={spec.description}
+                        onClick={() => {
+                          if (onUpgradeLineSignaling) {
+                            onUpgradeLineSignaling(line.id, sigType);
+                          } else {
+                            onUpdateLine(line.id, {
+                              operationPlan: {
+                                ...line.operationPlan,
+                                trainFormation:
+                                  line.operationPlan?.trainFormation ?? '6B',
+                                headwayMinutes:
+                                  line.operationPlan?.headwayMinutes ?? 6,
+                                signalingSystem: sigType,
+                              },
+                            });
+                          }
+                        }}
+                        className={`h-7 rounded border px-2 text-[10px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'border-sky-500 bg-sky-50 text-sky-900 shadow-xs'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {spec.label.replace(' 移动闭塞', '').replace(' 全自动无人驾驶', ' 无人驾驶')}
+                        {!active && deltaCost > 0
+                          ? ` (+¥${deltaCost.toFixed(1)}亿)`
+                          : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                  <span className="truncate">{signalingSpec.description}</span>
+                </div>
+                {currentSignaling === 'fao' && (
+                  <div className="rounded border border-emerald-200 bg-emerald-50/80 px-2 py-1 text-[10px] font-medium text-emerald-800">
+                    FAO 自动控制：司乘人力成本降至 42% · 端头自动换端 -0.45 分
+                  </div>
+                )}
+              </div>
+
+              {/* 牵引供电负荷监视 */}
+              {linePower && (
+                <div
+                  className={`rounded-md border p-2.5 space-y-1.5 ${
+                    linePower.status === 'overloaded'
+                      ? 'border-rose-300 bg-rose-50/80'
+                      : linePower.status === 'tight'
+                      ? 'border-amber-300 bg-amber-50/80'
+                      : 'border-slate-200/90 bg-slate-50/75'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+                      <Zap
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          linePower.status === 'overloaded'
+                            ? 'text-rose-600'
+                            : linePower.status === 'tight'
+                            ? 'text-amber-600'
+                            : 'text-teal-600'
+                        }`}
+                      />
+                      <span>牵引供电负荷</span>
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold font-mono-tabular whitespace-nowrap ${
+                        linePower.status === 'overloaded'
+                          ? 'border-rose-300 bg-white text-rose-700'
+                          : linePower.status === 'tight'
+                          ? 'border-amber-300 bg-white text-amber-800'
+                          : 'border-teal-200 bg-white text-teal-700'
+                      }`}
+                    >
+                      {linePower.status !== 'normal' && (
+                        <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                      )}
+                      {linePower.status === 'overloaded'
+                        ? `超载 ${linePower.loadPercent}%`
+                        : linePower.status === 'tight'
+                        ? `电力吃紧 ${linePower.loadPercent}%`
+                        : `充裕 ${linePower.loadPercent}%`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-slate-600 font-mono-tabular">
+                    <span>
+                      实时耗电 {linePower.demandMw.toFixed(1)} MW / 配额{' '}
+                      {linePower.allocatedCapacityMw.toFixed(1)} MW
+                    </span>
+                    <span>
+                      {linePower.usingMunicipalFallback
+                        ? '市政馈线直供'
+                        : `主变电所×${linePower.servedBySubstationIds.length}`}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                    <div
+                      className={`h-full rounded-full transition-all duration-200 ${
+                        linePower.status === 'overloaded'
+                          ? 'bg-rose-500'
+                          : linePower.status === 'tight'
+                          ? 'bg-amber-500'
+                          : 'bg-teal-600'
+                      }`}
+                      style={{
+                        width: `${Math.min(100, Math.max(4, linePower.loadPercent))}%`,
+                      }}
+                    />
+                  </div>
+                  {linePower.status === 'overloaded' && (
+                    <p className="text-[10px] leading-snug text-rose-800">
+                      {powerGridReport?.penaltyActive
+                        ? `已触发牵引降功率限速（当前输出 ${Math.round(
+                            linePower.tractionSpeedFactor * 100
+                          )}% 速度），请使用底部「主变电所 (6)」增建供电所。`
+                        : '供电负荷已超 100%（当前模式已关闭牵引降速惩罚）。'}
+                    </p>
+                  )}
+                  {linePower.status === 'tight' && (
+                    <p className="text-[10px] leading-snug text-amber-800">
+                      电力吃紧（≥90%）：继续增开密发列车或提速将引发供电超载。
+                    </p>
+                  )}
+                  {economyMode !== 'business' && onUpdateRealism && (
+                    <label className="mt-1 flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 text-[10px] text-slate-600 cursor-pointer select-none">
+                      <span>启用供电超载降功率限速</span>
+                      <input
+                        type="checkbox"
+                        checked={realism?.powerGridPenalty !== false}
+                        onChange={(e) =>
+                          onUpdateRealism({ powerGridPenalty: e.target.checked })
+                        }
+                        className="h-3.5 w-3.5 accent-sky-600 cursor-pointer"
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-xs">
                   <span className="font-medium text-slate-500">
@@ -2755,15 +3350,15 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                     {peakHeadwayVal.toFixed(1)} 分钟
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+                <div className="grid grid-cols-6 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
                   {HEADWAY_PRESETS.map((min) => {
-                    const active = Math.abs(peakHeadwayVal - min) < 0.6;
+                    const active = Math.abs(peakHeadwayVal - min) < 0.4;
                     return (
                       <button
                         key={`peak-${min}`}
                         type="button"
                         onClick={() => applyPeakHeadway(min)}
-                        className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                        className={`font-mono-tabular h-7 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                           active
                             ? 'bg-amber-50 text-amber-900 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -2785,15 +3380,15 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                     {offPeakHeadwayVal.toFixed(1)} 分钟
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+                <div className="grid grid-cols-6 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
                   {HEADWAY_PRESETS.map((min) => {
-                    const active = Math.abs(offPeakHeadwayVal - min) < 0.6;
+                    const active = Math.abs(offPeakHeadwayVal - min) < 0.4;
                     return (
                       <button
                         key={`off-${min}`}
                         type="button"
                         onClick={() => applyOffPeakHeadway(min)}
-                        className={`font-mono-tabular h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
+                        className={`font-mono-tabular h-7 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                           active
                             ? 'bg-white text-slate-900 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -2839,15 +3434,44 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                   </button>
                 </div>
 
-                <div className="mt-1.5 space-y-1">
+                <div className="mt-1.5 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] text-slate-500 font-mono-tabular">
                     <span>
                       车辆段接驳：{depotCapacityInfo.connectedDepotCount} 座（上限{' '}
                       {fleetCap} 列）
                     </span>
                     <span>
-                      折返极值：≥{minHeadwayLimitMin.toFixed(1)} 分/班
+                      综合极值：≥{minHeadwayLimitMin.toFixed(1)} 分/班
                     </span>
+                  </div>
+
+                  {/* 信号 vs 终起点折返能力瓶颈拆解 */}
+                  <div className="rounded border border-slate-200/80 bg-slate-50 px-2 py-1.5 space-y-0.5 text-[10px]">
+                    <div className="flex items-center justify-between font-mono-tabular text-slate-700">
+                      <span>信号最小：{signalingMinHeadwayMin.toFixed(1)} 分</span>
+                      <span>终端折返：{turnbackMinHeadwayMin.toFixed(1)} 分</span>
+                    </div>
+                    {normalRunTiming?.startTurnaroundMin !== undefined && (
+                      <div className="flex items-center justify-between text-slate-500 font-mono-tabular">
+                        <span>
+                          首站折返 {normalRunTiming.startTurnaroundMin.toFixed(1)}分 · 末站{' '}
+                          {(normalRunTiming.endTurnaroundMin ?? normalRunTiming.startTurnaroundMin).toFixed(1)}分
+                        </span>
+                        <span
+                          className={
+                            bottleneckSource === 'both'
+                              ? 'text-emerald-700 font-medium'
+                              : 'text-amber-700 font-medium'
+                          }
+                        >
+                          {bottleneckSource === 'signaling'
+                            ? '瓶颈：信号闭塞'
+                            : bottleneckSource === 'turnback'
+                            ? '瓶颈：端头折返线'
+                            : '信号/折返匹配'}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   {depotCapacityInfo.connectedDepotCount === 0 && (
@@ -2861,13 +3485,13 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                   )}
 
                   {headwayLimitInfo.limitingStationId &&
-                    minHeadwayLimitMin > 2.1 && (
+                    bottleneckSource === 'turnback' && (
                       <div className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] text-slate-600">
                         <span className="truncate">
                           受「
                           {stations[headwayLimitInfo.limitingStationId]?.name ??
                             '端头站'}
-                          」单渡线限制（≥4.0分）
+                          」单渡线折返限制（≥{turnbackMinHeadwayMin.toFixed(1)}分）
                         </span>
                         {onSelectTarget && (
                           <button
@@ -2880,7 +3504,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                             }
                             className="shrink-0 font-medium text-sky-700 hover:underline cursor-pointer whitespace-nowrap"
                           >
-                            升级折返线
+                            升级双折返
                           </button>
                         )}
                       </div>
@@ -3110,26 +3734,53 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                     </label>
 
                     {expressEnabled && (
-                      <div className="pt-1 border-t border-slate-200/70 space-y-1">
+                      <div className="pt-1 border-t border-slate-200/70 space-y-1.5">
                         {expressInfo.isEffective ? (
-                          <>
-                            <div className="flex items-center justify-between text-[10px]">
-                              <span className="font-medium text-amber-800">
-                                停靠 {expressStopNames.length}/
-                                {uniqueRunStationIds.length} 站（越行{' '}
-                                {expressInfo.skippedStationIds.length} 站）
-                              </span>
-                              {expressRunTiming && (
-                                <span className="font-mono-tabular text-amber-700">
-                                  快车 {expressRunTiming.fleetCount}列 ·{' '}
-                                  {expressRunTiming.headwayMinutes}分/班
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[10px] text-slate-600 leading-relaxed">
-                              快车停站：{expressStopNames.join(' → ')}
-                            </p>
-                          </>
+                          (() => {
+                            const overtakeQuality =
+                              computeExpressOvertakeQuality(
+                                matchingRun,
+                                expressInfo.skippedStationIds,
+                                stations
+                              );
+                            return (
+                              <>
+                                <div className="flex items-center justify-between text-[10px]">
+                                  <span className="font-medium text-amber-800">
+                                    停靠 {expressStopNames.length}/
+                                    {uniqueRunStationIds.length} 站（越行{' '}
+                                    {expressInfo.skippedStationIds.length} 站）
+                                  </span>
+                                  {expressRunTiming && (
+                                    <span className="font-mono-tabular text-amber-700">
+                                      快车 {expressRunTiming.fleetCount}列 ·{' '}
+                                      {expressRunTiming.headwayMinutes}分/班
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className={`rounded border px-2 py-1 text-[10px] leading-snug ${
+                                    overtakeQuality.hasDoubleIslandOvertake
+                                      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800'
+                                      : 'border-amber-200 bg-amber-50/80 text-amber-800'
+                                  }`}
+                                >
+                                  {overtakeQuality.hasDoubleIslandOvertake ? (
+                                    <>
+                                      双岛四线越行站已生效（{overtakeQuality.doubleIslandCount} 座）：快车高速无阻越行，提速显著。
+                                    </>
+                                  ) : (
+                                    <>
+                                      共轨混跑等待慢车，越行提速受限；建议将所越普通站改建为「双岛四线」越行站。
+                                    </>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-slate-600 leading-relaxed">
+                                  快车停站：{expressStopNames.join(' → ')}
+                                </p>
+                              </>
+                            );
+                          })()
                         ) : (
                           <p className="text-[10px] text-amber-700 leading-relaxed">
                             当前区段站距较短或全为枢纽/换乘站，需包含至少 1 座普通中间站方可实现越行提速。
@@ -3460,6 +4111,252 @@ const DepotInspectorBody: React.FC<DepotInspectorBodyProps> = ({
         >
           <Trash2 className="h-3.5 w-3.5" />
           拆除车辆段 / 停车场
+        </button>
+      </div>
+    </>
+  );
+};
+
+interface SubstationInspectorBodyProps {
+  substation: MetroSubstation;
+  cityCenter: GeoPoint;
+  stations: Record<string, MetroStation>;
+  lines: MetroLine[];
+  powerGridReport?: NetworkPowerGridReport;
+  onUpdateSubstation?: (
+    substationId: string,
+    patch: Partial<MetroSubstation>
+  ) => void;
+  onToggleSubstationLine?: (substationId: string, lineId: string) => void;
+  onDeleteSubstation?: (substationId: string) => void;
+}
+
+const SubstationInspectorBody: React.FC<SubstationInspectorBodyProps> = ({
+  substation,
+  cityCenter,
+  lines,
+  powerGridReport,
+  onUpdateSubstation,
+  onToggleSubstationLine,
+  onDeleteSubstation,
+}) => {
+  const spec = SUBSTATION_SPECS[substation.tier];
+  const loadInfo = powerGridReport?.substations[substation.id];
+  const costInfo = estimateSubstationConstructionCostYi(
+    substation.position,
+    cityCenter,
+    substation.tier
+  );
+  const explicitIds = substation.connectedLineIds ?? [];
+  const isManualAssign = explicitIds.length > 0;
+  const servedSet = new Set(loadInfo?.servedLineIds ?? explicitIds);
+  const autoMatchedSet = new Set(loadInfo?.autoMatchedLineIds ?? []);
+  const loadPercent = loadInfo?.loadPercent ?? 0;
+  const status = loadInfo?.status ?? 'normal';
+
+  return (
+    <>
+      <section className="space-y-3.5">
+        <div>
+          <label
+            htmlFor="substation-name-input"
+            className="mb-1.5 block text-xs font-medium text-slate-500"
+          >
+            变电所名称
+          </label>
+          <input
+            id="substation-name-input"
+            type="text"
+            value={substation.name}
+            maxLength={28}
+            onChange={(e) =>
+              onUpdateSubstation?.(substation.id, { name: e.target.value })
+            }
+            className="h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <span className="mb-1.5 block text-xs font-medium text-slate-500">
+            变电所容量等级
+          </span>
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+            {(['standard', 'heavy'] as SubstationTier[]).map((tierOpt) => {
+              const tSpec = SUBSTATION_SPECS[tierOpt];
+              const active = substation.tier === tierOpt;
+              return (
+                <button
+                  key={tierOpt}
+                  type="button"
+                  onClick={() =>
+                    onUpdateSubstation?.(substation.id, { tier: tierOpt })
+                  }
+                  className={`h-7 rounded px-1.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tSpec.label.split(' ')[0]} · {tSpec.capacityMw} MW
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          className={`rounded-md border p-3 space-y-2 ${
+            status === 'overloaded'
+              ? 'border-rose-300 bg-rose-50/75'
+              : status === 'tight'
+              ? 'border-amber-300 bg-amber-50/75'
+              : 'border-slate-200 bg-slate-50/75'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+              <Zap
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  status === 'overloaded'
+                    ? 'text-rose-600'
+                    : status === 'tight'
+                    ? 'text-amber-600'
+                    : 'text-teal-600'
+                }`}
+              />
+              <span>实时供电负载</span>
+            </span>
+            <span
+              className={`font-mono-tabular text-xs font-semibold ${
+                status === 'overloaded'
+                  ? 'text-rose-700'
+                  : status === 'tight'
+                  ? 'text-amber-800'
+                  : 'text-teal-700'
+              }`}
+            >
+              {(loadInfo?.loadMw ?? 0).toFixed(1)} / {spec.capacityMw} MW (
+              {loadPercent}%)
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+            <div
+              className={`h-full rounded-full transition-all duration-200 ${
+                status === 'overloaded'
+                  ? 'bg-rose-500'
+                  : status === 'tight'
+                  ? 'bg-amber-500'
+                  : 'bg-teal-600'
+              }`}
+              style={{ width: `${Math.min(100, Math.max(4, loadPercent))}%` }}
+            />
+          </div>
+          <p className="text-[10px] leading-snug text-slate-500">
+            供电半径 {spec.coverageRadiusKm} km ·{' '}
+            {status === 'overloaded'
+              ? '负荷超限：所供线路将触发牵引降功率限速，建议扩容至 90 MW 或增设变电所分担。'
+              : status === 'tight'
+              ? '负荷接近上限（≥90%）：请留意后续密发或新增配车的供电余量。'
+              : '运行裕度充足，可稳定支撑高密度追踪发车。'}
+          </p>
+        </div>
+
+        <InfoRow
+          label="建设投资造价"
+          value={
+            <span className="font-mono-tabular font-semibold text-amber-700">
+              ¥ {costInfo.totalYi.toFixed(2)} 亿元
+            </span>
+          }
+        />
+        <InfoRow
+          label="每日供电运维"
+          value={
+            <span className="font-mono-tabular font-medium text-rose-600">
+              -{spec.dailyOpWan.toFixed(2)} 万元 / 日
+            </span>
+          }
+        />
+      </section>
+
+      <section className="border-t border-slate-200/80 pt-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-900">
+            供电接入线路
+          </span>
+          {isManualAssign ? (
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSubstation?.(substation.id, { connectedLineIds: [] })
+              }
+              className="text-[10px] font-medium text-sky-700 hover:underline cursor-pointer"
+            >
+              切回自动就近覆盖
+            </button>
+          ) : (
+            <span className="text-[10px] text-slate-500">
+              半径 {spec.coverageRadiusKm}km 自动匹配
+            </span>
+          )}
+        </div>
+
+        {lines.length === 0 ? (
+          <p className="rounded-md border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+            暂无建成线路。建成轨道线路后可在此指定或自动接入供电。
+          </p>
+        ) : (
+          <div className="space-y-1.5">
+            {lines.map((line) => {
+              const isServed = servedSet.has(line.id);
+              const inRadius = autoMatchedSet.has(line.id);
+              return (
+                <div
+                  key={line.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-slate-200/90 bg-white px-2.5 py-1.5"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="h-2.5 w-2.5 rounded-xs shrink-0"
+                      style={{ backgroundColor: line.color }}
+                    />
+                    <span className="truncate font-medium text-slate-800">
+                      {line.name}
+                    </span>
+                    {inRadius && (
+                      <span className="rounded bg-slate-100 px-1 py-0.5 text-[9px] text-slate-500 whitespace-nowrap">
+                        覆盖圈内
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleSubstationLine?.(substation.id, line.id)
+                    }
+                    className={`h-6 rounded px-2 text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isServed
+                        ? 'bg-teal-600 text-white hover:bg-teal-500'
+                        : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {isServed ? '供电中' : '接入供电'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <div className="border-t border-slate-200/80 pt-4">
+        <button
+          type="button"
+          onClick={() => onDeleteSubstation?.(substation.id)}
+          className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100 cursor-pointer"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          拆除主变电所
         </button>
       </div>
     </>

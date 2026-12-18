@@ -16,10 +16,13 @@ import type {
   MetroLine,
   MetroSaveSlot,
   MetroStation,
+  MetroSubstation,
   PlatformLayoutType,
   RealismConfig,
   SegmentMeta,
+  SignalingSystemType,
   StationTodState,
+  SubstationTier,
   ThroughServicePair,
   TileBasemapId,
   TodLevel,
@@ -53,6 +56,7 @@ const VALID_ALIGNMENTS = new Set<TrackAlignmentType>([
 const VALID_PLATFORMS = new Set<PlatformLayoutType>([
   'island',
   'side',
+  'double-island',
   'stacked',
 ]);
 
@@ -66,6 +70,7 @@ export interface MetroBlueprintJson {
   lines: MetroLine[];
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  substations?: Record<string, MetroSubstation>;
   economy?: {
     economyMode?: EconomyMode;
     fundsYi?: number;
@@ -89,6 +94,7 @@ export function serializeBlueprintToJson(
       },
       alignment: st.alignment,
       platformType: st.platformType,
+      ...(st.hasPlatformScreenDoors ? { hasPlatformScreenDoors: true } : {}),
       ...(st.platformLengthCars === 4 || st.platformLengthCars === 8
         ? { platformLengthCars: st.platformLengthCars }
         : {}),
@@ -144,6 +150,22 @@ export function serializeBlueprintToJson(
     };
   }
 
+  const cleanSubstations: Record<string, MetroSubstation> = {};
+  for (const [id, sub] of Object.entries(snapshot.substations ?? {})) {
+    cleanSubstations[id] = {
+      id: sub.id,
+      name: sub.name,
+      position: {
+        lat: Number(sub.position.lat.toFixed(6)),
+        lng: Number(sub.position.lng.toFixed(6)),
+      },
+      tier: sub.tier,
+      ...(sub.connectedLineIds && sub.connectedLineIds.length > 0
+        ? { connectedLineIds: [...sub.connectedLineIds] }
+        : {}),
+    };
+  }
+
   const cleanLines: MetroLine[] = snapshot.lines.map((line) => ({
     id: line.id,
     name: line.name,
@@ -185,6 +207,9 @@ export function serializeBlueprintToJson(
     lines: cleanLines,
     stations: cleanStations,
     ...(Object.keys(cleanDepots).length > 0 ? { depots: cleanDepots } : {}),
+    ...(Object.keys(cleanSubstations).length > 0
+      ? { substations: cleanSubstations }
+      : {}),
     ...(snapshot.economyMode
       ? {
           economy: {
@@ -376,6 +401,9 @@ export function parseAndValidateBlueprintJson(
       position: { lat: pos.lat, lng: pos.lng },
       alignment,
       platformType,
+      ...(rec.hasPlatformScreenDoors === true
+        ? { hasPlatformScreenDoors: true }
+        : {}),
       ...(platformLengthCars ? { platformLengthCars } : {}),
       ...(turnbackType ? { turnbackType } : {}),
       ...(transferType ? { transferType } : {}),
@@ -465,6 +493,52 @@ export function parseAndValidateBlueprintJson(
           : {}),
         ...(leadWaypoints.length > 0 ? { leadWaypoints } : {}),
         ...(dRec.crossesWater === true ? { crossesWater: true } : {}),
+      };
+    }
+  }
+
+  const sanitizedSubstations: Record<string, MetroSubstation> = {};
+  if (
+    obj.substations &&
+    typeof obj.substations === 'object' &&
+    !Array.isArray(obj.substations)
+  ) {
+    for (const [sKey, sItem] of Object.entries(
+      obj.substations as Record<string, unknown>
+    )) {
+      if (!sItem || typeof sItem !== 'object') continue;
+      const sRec = sItem as Record<string, unknown>;
+      const sPos = sRec.position as Record<string, unknown> | undefined;
+      if (
+        !sPos ||
+        typeof sPos.lat !== 'number' ||
+        typeof sPos.lng !== 'number' ||
+        !Number.isFinite(sPos.lat) ||
+        !Number.isFinite(sPos.lng)
+      ) {
+        continue;
+      }
+      const subId =
+        typeof sRec.id === 'string' && sRec.id.trim() ? sRec.id.trim() : sKey;
+      const tier: SubstationTier =
+        sRec.tier === 'heavy' ? 'heavy' : 'standard';
+      const connectedLineIds = Array.isArray(sRec.connectedLineIds)
+        ? sRec.connectedLineIds.filter(
+            (lid): lid is string => typeof lid === 'string' && lid.trim().length > 0
+          )
+        : undefined;
+      sanitizedSubstations[subId] = {
+        id: subId,
+        name: (
+          typeof sRec.name === 'string' && sRec.name.trim()
+            ? sRec.name.trim()
+            : '主变电所'
+        ).slice(0, 28),
+        position: { lat: sPos.lat, lng: sPos.lng },
+        tier,
+        ...(connectedLineIds && connectedLineIds.length > 0
+          ? { connectedLineIds }
+          : {}),
       };
     }
   }
@@ -602,6 +676,13 @@ export function parseAndValidateBlueprintJson(
         op.defaultSpeedKmh === 160
           ? op.defaultSpeedKmh
           : undefined;
+      const signalingSystem: SignalingSystemType | undefined =
+        op.signalingSystem === 'fixed-block' ||
+        op.signalingSystem === 'quasi-moving' ||
+        op.signalingSystem === 'cbtc' ||
+        op.signalingSystem === 'fao'
+          ? op.signalingSystem
+          : undefined;
 
       operationPlan = {
         headwayMinutes:
@@ -637,6 +718,7 @@ export function parseAndValidateBlueprintJson(
             : '6B',
         ...(stock ? { rollingStockType: stock } : {}),
         ...(defaultSpeed ? { defaultSpeedKmh: defaultSpeed } : {}),
+        ...(signalingSystem ? { signalingSystem } : {}),
         ...(shortTurn ? { shortTurn } : {}),
         ...(op.expressMode === true ? { expressMode: true } : {}),
       };
@@ -766,6 +848,10 @@ export function parseAndValidateBlueprintJson(
       typeof rawRealism?.todGrowthEnabled === 'boolean'
         ? rawRealism.todGrowthEnabled
         : DEFAULT_REALISM_CONFIG.todGrowthEnabled,
+    powerGridPenalty:
+      typeof rawRealism?.powerGridPenalty === 'boolean'
+        ? rawRealism.powerGridPenalty
+        : DEFAULT_REALISM_CONFIG.powerGridPenalty,
   };
 
   return {
@@ -776,6 +862,7 @@ export function parseAndValidateBlueprintJson(
       basemapId,
       stations: sanitizedStations,
       depots: sanitizedDepots,
+      substations: sanitizedSubstations,
       lines: sanitizedLines,
       activeLineId,
       economyMode,

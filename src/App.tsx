@@ -30,6 +30,8 @@ import type {
   RealismConfig,
   SegmentFault,
   SegmentOperationStatus,
+  SubstationTier,
+  TrackAlignmentType,
   TrackedPassengerPlan,
 } from './types/metro';
 import { ACHIEVEMENT_SPECS } from './utils/achievementsAndReports';
@@ -53,12 +55,15 @@ export default function App() {
     setBasemapId,
     stations,
     depots,
+    substations,
+    powerGridReport,
     lines,
     activeLineId,
     setActiveLineId,
     economyMode,
     setEconomyMode,
     realism,
+    setRealism,
     fundsYi,
     constructionLedger,
     budgetAlert,
@@ -79,6 +84,10 @@ export default function App() {
     setInspectorCollapsed,
     snapToGrid,
     setSnapToGrid,
+    instantBuild,
+    setInstantBuild,
+    advanceSegmentConstruction,
+    completeAllActiveConstruction,
     mapViewMode,
     setMapViewMode,
     layerVisibility,
@@ -87,6 +96,7 @@ export default function App() {
     addLine,
     updateLine,
     setLineStandard,
+    upgradeLineSignaling,
     deleteLine,
     addOrInsertStation,
     placeStandaloneStation,
@@ -96,6 +106,12 @@ export default function App() {
     connectDepotToStation,
     disconnectDepot,
     deleteDepot,
+    placeSubstation,
+    moveSubstation,
+    updateSubstation,
+    toggleSubstationLine,
+    deleteSubstation,
+    toggleStationPsd,
     upgradeStationTurnback,
     upgradeStationTransferType,
     toggleStationThroughService,
@@ -153,8 +169,12 @@ export default function App() {
   const [screenshotMode, setScreenshotMode] = useState(false);
   const [toolMode, setToolMode] = useState<EditorToolMode>('select');
   const [depotBuildTier, setDepotBuildTier] = useState<DepotTier>('depot');
+  const [substationBuildTier, setSubstationBuildTier] =
+    useState<SubstationTier>('standard');
   const [brushBuildStatus, setBrushBuildStatus] =
     useState<SegmentOperationStatus>('operational');
+  const [brushAlignment, setBrushAlignment] =
+    useState<TrackAlignmentType>('underground');
   const [trackedPassenger, setTrackedPassenger] =
     useState<TrackedPassengerPlan | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
@@ -168,8 +188,40 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    accrueOperatingMinute(displayMinute, timePeriod.hhmm, simDay);
-  }, [accrueOperatingMinute, displayMinute, simDay, timePeriod.hhmm]);
+    accrueOperatingMinute(
+      displayMinute,
+      timePeriod.hhmm,
+      simDay,
+      displayTotalMinute
+    );
+  }, [accrueOperatingMinute, displayMinute, displayTotalMinute, simDay, timePeriod.hhmm]);
+
+  useEffect(() => {
+    const completed = advanceSegmentConstruction(displayTotalMinute);
+    if (completed.length > 0) {
+      const summary =
+        completed.length <= 2
+          ? completed.join('、')
+          : `${completed.slice(0, 2).join('、')} 等 ${completed.length} 个区间`;
+      setStatusToast(`${summary} 工程竣工验收并正式通车`);
+    }
+  }, [advanceSegmentConstruction, displayTotalMinute]);
+
+  const handleToggleInstantBuild = () => {
+    if (economyMode === 'business') return;
+    const next = !instantBuild;
+    setInstantBuild(next);
+    if (next) {
+      const promoted = completeAllActiveConstruction();
+      setStatusToast(
+        promoted > 0
+          ? `已开启「瞬间完工」，并同步验收开通 ${promoted} 个在建区间`
+          : '已开启「瞬间完工」模式：新绘区间将即刻通车'
+      );
+    } else {
+      setStatusToast('已切换为「真实工期」施工进度模式');
+    }
+  };
 
   useEffect(() => {
     if (!budgetAlert) return;
@@ -205,6 +257,7 @@ export default function App() {
       else if (e.key === '3') setToolMode('draw-line');
       else if (e.key === '4') setToolMode('erase');
       else if (e.key === '5') setToolMode('build-depot');
+      else if (e.key === '6') setToolMode('build-substation');
       else if (e.key === 'Escape') {
         setToolMode((curr) => {
           if (curr !== 'select') return 'select';
@@ -230,9 +283,19 @@ export default function App() {
         displayMinute,
         realism,
         depots,
-        runtimeFaults
+        runtimeFaults,
+        substations
       ),
-    [depots, displayMinute, lines, odEvaluation, realism, runtimeFaults, stations]
+    [
+      depots,
+      displayMinute,
+      lines,
+      odEvaluation,
+      realism,
+      runtimeFaults,
+      stations,
+      substations,
+    ]
   );
 
   const baseGradeReport = useMemo(
@@ -722,11 +785,17 @@ export default function App() {
           onSyncFromMap={syncFromMap}
           stations={stations}
           depots={depots}
+          substations={substations}
+          powerGridReport={powerGridReport}
           lines={lines}
           activeLineId={activeLineId}
           toolMode={toolMode}
           depotBuildTier={depotBuildTier}
+          substationBuildTier={substationBuildTier}
           brushBuildStatus={brushBuildStatus}
+          brushAlignment={brushAlignment}
+          instantBuild={economyMode !== 'business' && instantBuild}
+          displayTotalMinute={displayTotalMinute}
           selection={selection}
           onSelect={selectTarget}
           onAddOrInsertStation={addOrInsertStation}
@@ -735,6 +804,9 @@ export default function App() {
           onMoveDepot={moveDepot}
           onDeleteDepot={deleteDepot}
           onConnectDepotToStation={connectDepotToStation}
+          onPlaceSubstation={placeSubstation}
+          onMoveSubstation={moveSubstation}
+          onDeleteSubstation={deleteSubstation}
           onConnectStations={connectStationsOnLine}
           onEraseSegment={handleEraseSegment}
           onToolFeedback={setStatusToast}
@@ -767,8 +839,15 @@ export default function App() {
           onSelectLineStandard={setLineStandard}
           depotBuildTier={depotBuildTier}
           onChangeDepotBuildTier={setDepotBuildTier}
+          substationBuildTier={substationBuildTier}
+          onChangeSubstationBuildTier={setSubstationBuildTier}
           brushBuildStatus={brushBuildStatus}
           onChangeBrushBuildStatus={setBrushBuildStatus}
+          brushAlignment={brushAlignment}
+          onChangeBrushAlignment={setBrushAlignment}
+          economyMode={economyMode}
+          instantBuild={economyMode !== 'business' && instantBuild}
+          onToggleInstantBuild={handleToggleInstantBuild}
         />
       )}
 
@@ -776,6 +855,7 @@ export default function App() {
         <FloatingInspector
           cityPreset={cityPreset}
           customCity={customCity}
+          economyMode={economyMode}
           realism={realism}
           selection={selection}
           collapsed={inspectorCollapsed}
@@ -784,6 +864,8 @@ export default function App() {
           onSelectTarget={selectTarget}
           stations={stations}
           depots={depots}
+          substations={substations}
+          powerGridReport={powerGridReport}
           lines={lines}
           odEvaluation={odEvaluation}
           stationWaiting={effectiveStationWaiting}
@@ -801,6 +883,7 @@ export default function App() {
           onDispatchShortTurnBypass={dispatchShortTurnBypass}
           onBoostParallelLine={boostParallelLine}
           onUpdateStation={updateStation}
+          onToggleStationPsd={toggleStationPsd}
           onUpgradeStationTurnback={upgradeStationTurnback}
           onUpgradeStationTransferType={upgradeStationTransferType}
           onToggleThroughService={toggleStationThroughService}
@@ -812,6 +895,7 @@ export default function App() {
           onDeleteStation={deleteStation}
           onUpdateLine={updateLine}
           onSetLineStandard={setLineStandard}
+          onUpgradeLineSignaling={upgradeLineSignaling}
           onDeleteLine={deleteLine}
           onUpdateSegmentMeta={updateSegmentMeta}
           onSetSectionStatus={setSectionOperationStatus}
@@ -821,6 +905,12 @@ export default function App() {
           onConnectDepotToStation={connectDepotToStation}
           onDisconnectDepot={disconnectDepot}
           onDeleteDepot={deleteDepot}
+          onUpdateSubstation={updateSubstation}
+          onToggleSubstationLine={toggleSubstationLine}
+          onDeleteSubstation={deleteSubstation}
+          onUpdateRealism={(patch) =>
+            setRealism((prev) => ({ ...prev, ...patch }))
+          }
         />
       )}
 
@@ -918,6 +1008,7 @@ export default function App() {
           onClose={() => setFeedbackModalOpen(false)}
           cityLabel={currentCityLabel}
           exportSnapshot={exportBlueprintSnapshot}
+          onImportJson={handleImportJson}
         />
       )}
 

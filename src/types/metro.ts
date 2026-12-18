@@ -5,11 +5,19 @@ export interface GeoPoint {
 
 export type TrackAlignmentType = 'underground' | 'elevated' | 'at-grade';
 
-export type PlatformLayoutType = 'island' | 'side' | 'stacked';
+export type PlatformLayoutType = 'island' | 'side' | 'double-island' | 'stacked';
 
 export type TurnbackTrackType = 'single-crossover' | 'double-reversing';
 
 export type TransferType = 'cross-platform' | 'passage' | 'out-of-station';
+
+export type SignalingSystemType =
+  | 'fixed-block'
+  | 'quasi-moving'
+  | 'cbtc'
+  | 'fao';
+
+export type SubstationTier = 'standard' | 'heavy';
 
 export interface ThroughServicePair {
   lineAId: string;
@@ -58,6 +66,8 @@ export interface MetroStation {
   position: GeoPoint;
   alignment: TrackAlignmentType;
   platformType: PlatformLayoutType;
+  /** 是否加装站台安全屏蔽门 (PSD)：加快乘降效率并杜绝轨道异物/侵入急停故障 */
+  hasPlatformScreenDoors?: boolean;
   /** 站台有效長度支持編組節數（預設 6 節；影響 8 節大編組列車開行） */
   platformLengthCars?: 4 | 6 | 8;
   /** 車站主體埋深（公尺）：地下負值（-14 / -22 / -32），高架 +9，地面 0 */
@@ -138,6 +148,8 @@ export interface MetroLineOperationPlan {
   rollingStockType?: LineRollingStockType;
   /** 线路默认设计最高时速（80 / 100 / 120 / 160 km/h） */
   defaultSpeedKmh?: DesignSpeedKmh;
+  /** 信号闭塞制式（固定闭塞 / 准移动闭塞 / CBTC / FAO 全自动无人驾驶） */
+  signalingSystem?: SignalingSystemType;
   /** 大小交路（区间车）折返调度 */
   shortTurn?: ShortTurnPlan;
   /** 大站快车（快慢车混跑越行模式） */
@@ -157,6 +169,15 @@ export interface MetroDepot {
   leadWaypoints?: GeoPoint[];
   /** 出入段线是否跨江跨河 */
   crossesWater?: boolean;
+}
+
+export interface MetroSubstation {
+  id: string;
+  name: string;
+  position: GeoPoint;
+  tier: SubstationTier;
+  /** 显式指定供电接入的线路 ID（空数组或未指定时自动覆盖辐射半径内运营线路） */
+  connectedLineIds?: string[];
 }
 
 export interface MetroLine {
@@ -188,6 +209,8 @@ export interface RealismConfig {
   formationPlatformLimit: boolean;
   /** 城市 TOD 沿线繁荣度随运营日数成长 */
   todGrowthEnabled: boolean;
+  /** 供电网络超载牵引降功率限速（规划师/沙盒模式可关闭） */
+  powerGridPenalty?: boolean;
 }
 
 export interface CustomCityLocation {
@@ -198,7 +221,7 @@ export interface CustomCityLocation {
 export interface ConstructionExpenseEntry {
   id: string;
   label: string;
-  category: 'station' | 'segment' | 'upgrade' | 'depot';
+  category: 'station' | 'segment' | 'upgrade' | 'depot' | 'substation';
   amountYi: number;
   simTimeHHMM: string;
 }
@@ -222,6 +245,7 @@ export type EditorToolMode =
   | 'select'
   | 'build-station'
   | 'build-depot'
+  | 'build-substation'
   | 'draw-line'
   | 'erase';
 
@@ -236,6 +260,7 @@ export type SelectionTarget =
       segmentIndex: number;
     }
   | { kind: 'depot'; depotId: string }
+  | { kind: 'substation'; substationId: string }
   | { kind: 'train'; trainId: string; lineId: string }
   | null;
 
@@ -258,6 +283,7 @@ export interface MetroBlueprintSnapshot {
   basemapId: TileBasemapId;
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  substations?: Record<string, MetroSubstation>;
   lines: MetroLine[];
   activeLineId: string | null;
   economyMode?: EconomyMode;
@@ -371,7 +397,10 @@ export interface OperationGradeReport {
   summary: string;
 }
 
-export type SegmentFaultType = 'signal-degrade' | 'single-track-block';
+export type SegmentFaultType =
+  | 'signal-degrade'
+  | 'single-track-block'
+  | 'track-intrusion';
 
 export interface SegmentFault {
   id: string;

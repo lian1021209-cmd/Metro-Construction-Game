@@ -5,5 +5,82 @@ service cloud.firestore {
     match /{document=**} {
       allow read, write: if false;
     }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'lian1021209@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidFeedbackEntry(data) {
+      return data.keys().hasAll([
+          'category',
+          'nickname',
+          'content',
+          'blueprintCode',
+          'cityLabel',
+          'visibility',
+          'authorUid',
+          'authorVerified',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'category',
+          'nickname',
+          'content',
+          'blueprintCode',
+          'cityLabel',
+          'visibility',
+          'authorUid',
+          'authorVerified',
+          'createdAt'
+        ]) &&
+        data.category in ['suggestion', 'bug', 'blueprint'] &&
+        data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 24 &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+        data.blueprintCode is string && data.blueprintCode.size() <= 100000 &&
+        data.cityLabel is string && data.cityLabel.size() <= 40 &&
+        data.visibility == 'public' &&
+        data.authorUid is string && data.authorUid.size() <= 128 &&
+        data.authorVerified is bool &&
+        data.createdAt == request.time &&
+        (
+          (isVerifiedUser() && data.authorUid == request.auth.uid && data.authorVerified == true) ||
+          (isSignedIn() && request.auth.token.email_verified != true && data.authorUid == request.auth.uid && data.authorVerified == false) ||
+          (!isSignedIn() && data.authorUid == '' && data.authorVerified == false)
+        );
+    }
+
+    match /feedbackEntries/{entryId} {
+      allow get: if isValidId(entryId) && existing().visibility == 'public';
+      allow list: if resource.data.createdAt >= timestamp.date(2020, 1, 1) && request.query.limit <= 100;
+      allow create: if isValidId(entryId) && isValidFeedbackEntry(incoming());
+      allow update: if false;
+      allow delete: if isValidId(entryId) && isVerifiedUser() && (
+        isAdmin() ||
+        (existing().authorUid != '' && existing().authorUid == request.auth.uid)
+      );
+    }
   }
 }

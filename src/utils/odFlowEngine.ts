@@ -4,6 +4,7 @@ import type {
   MetroDepot,
   MetroLine,
   MetroStation,
+  MetroSubstation,
   RealismConfig,
   SegmentFault,
 } from '../types/metro';
@@ -25,16 +26,25 @@ import {
 import {
   getLineOperationalRuns,
   getLineUniqueStationIds,
+  isSectionLoop,
   resolveLineSegmentMeta,
 } from './lineSections';
 import {
+  computeExpressOvertakeQuality,
   computeLineDepotCapacity,
   computeStationEffectiveTransferPenaltyMin,
+  computeTerminalTurnaroundMinutes,
   getRollingStockSpec,
   getRunMinHeadwayLimit,
   isThroughServiceEnabledAtStation,
+  PSD_DWELL_SAVING_MIN,
+  resolveLineSignaling,
   resolveLineSpeedAndStock,
 } from './lineStandards';
+import {
+  computeNetworkPowerGrid,
+  type NetworkPowerGridReport,
+} from './powerGridEngine';
 import { getStationTodMultiplier } from './todProsperity';
 import {
   findActiveFaultOnSpan,
@@ -261,6 +271,8 @@ export interface EvaluateOdNetworkOptions {
   realism?: Partial<RealismConfig>;
   simDay?: number;
   depots?: Record<string, MetroDepot>;
+  substations?: Record<string, MetroSubstation>;
+  powerReport?: NetworkPowerGridReport;
   timePeriodLabel?: SimPeriodLabel;
   activeFaults?: SegmentFault[];
 }
@@ -281,6 +293,18 @@ export function evaluateOdNetworkFlow(
   const effectivePeriod: SimPeriodLabel =
     rawPeriodLabel === '夜間檢修' ? '平峰' : rawPeriodLabel;
   const activeFaults = opts?.activeFaults;
+  const powerReport =
+    opts?.powerReport ??
+    (opts?.substations
+      ? computeNetworkPowerGrid(
+          lines,
+          stations,
+          opts.substations,
+          opts.realism,
+          opts.depots,
+          effectivePeriod
+        )
+      : undefined);
 
   const lineIdsByStation = computeOperationalLineIdsByStation(lines, stations);
   const stationFlows: Record<string, StationOdFlow> = {};
@@ -433,10 +457,25 @@ export function evaluateOdNetworkFlow(
         linesAtStation.set(sid, list);
       }
 
+      const isLoop = isSectionLoop(runIds);
+      const signalingSystem = resolveLineSignaling(line);
+      const powerSpeedFactor =
+        powerReport?.lines[line.id]?.tractionSpeedFactor ?? 1.0;
+      const startTurnMin = computeTerminalTurnaroundMinutes(
+        stations[runIds[0]],
+        signalingSystem,
+        isLoop
+      );
+      const endTurnMin = computeTerminalTurnaroundMinutes(
+        stations[runIds[runIds.length - 1]],
+        signalingSystem,
+        isLoop
+      );
+
       const segDistMeters: number[] = [];
       const segSpeedKmh: number[] = [];
       const segFaultDelayMin: number[] = [];
-      let oneWayRunMin = 1.2;
+      let oneWayRunMin = startTurnMin;
       for (let i = 0; i < runIds.length - 1; i += 1) {
         const fromId = runIds[i];
         const toId = runIds[i + 1];
@@ -467,16 +506,23 @@ export function evaluateOdNetworkFlow(
           } else if (fault.type === 'single-track-block') {
             speedKmh = Math.min(speedKmh, 50);
             extraDelay = 3.2;
+          } else if (fault.type === 'track-intrusion') {
+            speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 35);
+            extraDelay = 3.6;
           }
         }
 
         segDistMeters.push(distMeters);
-        segSpeedKmh.push(speedKmh);
+        segSpeedKmh.push(speedKmh * powerSpeedFactor);
         segFaultDelayMin.push(extraDelay);
-        const effMPerMin = (speedKmh * 0.56 * 1000) / 60;
+        const effMPerMin = (speedKmh * powerSpeedFactor * 0.56 * 1000) / 60;
         const rideOnly =
           Math.max(0.35, distMeters / Math.max(200, effMPerMin)) + extraDelay;
-        const dwell = i === runIds.length - 2 ? 1.2 : 0.55;
+        const psdSaving = stB.hasPlatformScreenDoors ? PSD_DWELL_SAVING_MIN : 0;
+        const dwell =
+          i === runIds.length - 2
+            ? endTurnMin
+            : Math.max(0.35, 0.55 - psdSaving);
         oneWayRunMin += rideOnly + dwell;
       }
       const normalCycleMin = Math.max(4, oneWayRunMin * 2);
@@ -507,6 +553,18 @@ export function evaluateOdNetworkFlow(
         ? resolveExpressStopsForRun(runIds, lines, stations, lineIdsByStation)
         : null;
       const hasEffectiveExpress = Boolean(expressInfo?.isEffective);
+      const overtakeQuality =
+        hasEffectiveExpress && expressInfo
+          ? computeExpressOvertakeQuality(
+              runIds,
+              expressInfo.skippedStationIds,
+              stations
+            )
+          : null;
+      const expSpeedFactor = overtakeQuality?.expressSpeedFactor ?? 0.66;
+      const expMixedFriction =
+        overtakeQuality?.mixedTrafficFrictionPerSkipMin ?? 0;
+
       const split = splitFleetForDispatch(
         baseFleet,
         shortTurn,
@@ -525,26 +583,32 @@ export function evaluateOdNetworkFlow(
 
       let expressHeadway = Infinity;
       if (hasEffectiveExpress && expressInfo && split.expressFleet > 0) {
-        let expOneWay = 1.2;
+        let expOneWay = startTurnMin;
         for (let i = 0; i < runIds.length - 1; i += 1) {
-          const effExpMPerMin = (segSpeedKmh[i] * 0.78 * 1000) / 60;
+          const effExpMPerMin = (segSpeedKmh[i] * expSpeedFactor * 1000) / 60;
           const rideOnly =
             Math.max(0.35, segDistMeters[i] / Math.max(200, effExpMPerMin)) +
             segFaultDelayMin[i];
           const isLast = i === runIds.length - 2;
-          const dwell = isLast
-            ? 1.2
-            : expressInfo.expressStopIds.has(runIds[i + 1])
-            ? 0.55
+          const psdSaving = stations[runIds[i + 1]]?.hasPlatformScreenDoors
+            ? PSD_DWELL_SAVING_MIN
             : 0;
+          const dwell = isLast
+            ? endTurnMin
+            : expressInfo.expressStopIds.has(runIds[i + 1])
+            ? Math.max(0.35, 0.55 - psdSaving)
+            : expMixedFriction;
           expOneWay += rideOnly + dwell;
         }
-        expressHeadway = Math.max(2, (expOneWay * 2) / split.expressFleet);
+        expressHeadway = Math.max(
+          turnbackLimit.minHeadwayLimitMin,
+          (expOneWay * 2) / split.expressFleet
+        );
       }
 
       let shortHeadway = Infinity;
       if (shortTurn && split.shortFleet > 0) {
-        let shortOneWay = 1.2;
+        let shortOneWay = startTurnMin;
         for (let i = 0; i < runIds.length - 1; i += 1) {
           const pairKey = makeUndirectedPairKey(runIds[i], runIds[i + 1]);
           if (!shortTurn.coveredPairKeys.has(pairKey)) continue;
@@ -570,9 +634,10 @@ export function evaluateOdNetworkFlow(
         const distMeters = segDistMeters[i];
         const speedKmh = segSpeedKmh[i];
         const effectiveSpeedMPerMin = (speedKmh * 0.56 * 1000) / 60;
+        const psdSaving = stB.hasPlatformScreenDoors ? PSD_DWELL_SAVING_MIN : 0;
         const baseRideMin =
           distMeters / Math.max(200, effectiveSpeedMPerMin) +
-          DWELL_SECONDS_PER_STOP / 60 +
+          Math.max(0.35, DWELL_SECONDS_PER_STOP / 60 - psdSaving) +
           segFaultDelayMin[i];
 
         const uKey = undirectedSegmentKey(line.id, fromId, toId);
@@ -582,7 +647,10 @@ export function evaluateOdNetworkFlow(
           fromId,
           toId
         );
-        if (spanFault?.type === 'single-track-block') {
+        if (
+          spanFault?.type === 'single-track-block' ||
+          spanFault?.type === 'track-intrusion'
+        ) {
           segmentFaultCapFactor[uKey] = spanFault.capacityFactor ?? 0.45;
         }
         const pairKey = makeUndirectedPairKey(fromId, toId);
@@ -592,7 +660,7 @@ export function evaluateOdNetworkFlow(
 
         let totalTph = 60 / Math.max(1.5, localHeadway);
         if (Number.isFinite(expressHeadway)) {
-          totalTph += 60 / Math.max(2, expressHeadway);
+          totalTph += 60 / Math.max(1.5, expressHeadway);
         }
         if (coveredByShortTurn && Number.isFinite(shortHeadway)) {
           totalTph += 60 / Math.max(1.2, shortHeadway);
@@ -666,10 +734,12 @@ export function evaluateOdNetworkFlow(
             if (segSpeedKmh[k] < minSpanSpeed) {
               minSpanSpeed = segSpeedKmh[k];
             }
-            const expSpeedMPerMin = (segSpeedKmh[k] * 0.78 * 1000) / 60;
+            const expSpeedMPerMin =
+              (segSpeedKmh[k] * expSpeedFactor * 1000) / 60;
             expRideMin +=
               segDistMeters[k] / Math.max(200, expSpeedMPerMin) +
-              segFaultDelayMin[k];
+              segFaultDelayMin[k] +
+              (k > idxA ? expMixedFriction : 0);
           }
 
           const expNodeA = `${stopA}::${line.id}::exp`;

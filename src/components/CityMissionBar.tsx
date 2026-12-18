@@ -284,7 +284,9 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
           odEvaluation
         );
         const parallel = findParallelLineForFault(fault, lines, stations);
-        const isBlock = fault.type === 'single-track-block';
+        const isCritical =
+          fault.type === 'single-track-block' ||
+          fault.type === 'track-intrusion';
 
         return (
           <section
@@ -294,7 +296,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
           >
             <Wrench
               className={`h-3.5 w-3.5 shrink-0 ${
-                isBlock ? 'text-rose-600' : 'text-amber-600'
+                isCritical ? 'text-rose-600' : 'text-amber-600'
               }`}
             />
             <span className="font-medium truncate max-w-[260px]">
@@ -305,7 +307,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
                 type="button"
                 onClick={() => onRepairFault(fault.id)}
                 className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-white whitespace-nowrap shrink-0 cursor-pointer ${
-                  isBlock
+                  isCritical
                     ? 'bg-rose-600 hover:bg-rose-500'
                     : 'bg-amber-600 hover:bg-amber-500'
                 }`}

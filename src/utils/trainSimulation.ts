@@ -3,8 +3,10 @@ import type {
   MetroDepot,
   MetroLine,
   MetroStation,
+  MetroSubstation,
   RealismConfig,
   SegmentFault,
+  SignalingSystemType,
 } from '../types/metro';
 import {
   computeOperationalLineIdsByStation,
@@ -23,17 +25,27 @@ import {
 import {
   getLineOperationalRuns,
   getLineUniqueStationIds,
+  isSectionLoop,
   resolveLineSegmentMeta,
 } from './lineSections';
 import {
+  computeExpressOvertakeQuality,
   computeLineDepotCapacity,
+  computeTerminalTurnaroundMinutes,
   getRollingStockSpec,
   getRunMinHeadwayLimit,
   getStationTransferType,
+  PSD_DWELL_SAVING_MIN,
+  resolveLineSignaling,
   resolveLineSpeedAndStock,
   TRANSFER_TYPE_SPECS,
 } from './lineStandards';
 import type { NetworkOdEvaluation } from './odFlowEngine';
+import {
+  computeNetworkPowerGrid,
+  type NetworkPowerGridReport,
+  type PowerLoadStatus,
+} from './powerGridEngine';
 
 export type SimPeriodLabel = '早高峰' | '晚高峰' | '平峰' | '低谷' | '夜間檢修';
 
@@ -68,6 +80,17 @@ export interface LineOperationTiming {
   hourlyCapacity: number;
   legs: LineSegmentSchedule[];
   minHeadwayLimitMin?: number;
+  signalingMinHeadwayMin?: number;
+  turnbackMinHeadwayMin?: number;
+  bottleneckSource?: 'signaling' | 'turnback' | 'both';
+  signalingSystem?: SignalingSystemType;
+  startTurnaroundMin?: number;
+  endTurnaroundMin?: number;
+  hasDoubleIslandOvertake?: boolean;
+  expressSpeedFactor?: number;
+  powerLoadPercent?: number;
+  powerStatus?: PowerLoadStatus;
+  tractionSpeedFactor?: number;
   limitingStationId?: string | null;
   fleetCap?: number;
   connectedDepotCount?: number;
@@ -94,7 +117,6 @@ export interface StationWaitingMetrics {
 }
 
 const DWELL_MIN = 0.55; // 中间站停靠约 33 秒
-const TERMINAL_TURN_MIN = 1.2; // 首末站折返约 72 秒
 const PEAK_HOUR_SHARE = 0.13;
 
 export function formatSimClockHHMM(simMinutes: number): string {
@@ -238,18 +260,35 @@ function buildCycleLegs(
   validIds: string[],
   stations: Record<string, MetroStation>,
   speedFactor: number,
+  signalingSystem: SignalingSystemType,
+  powerSpeedFactor: number,
   stopSet?: Set<string>,
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  mixedFrictionPerSkipMin = 0
 ): {
   legs: LineSegmentSchedule[];
   oneWayMinutes: number;
   cycleMinutes: number;
   faultCapacityFactor: number;
+  startTurnaroundMin: number;
+  endTurnaroundMin: number;
 } | null {
   if (validIds.length < 2) return null;
 
+  const isLoop = isSectionLoop(validIds);
+  const startTurnaroundMin = computeTerminalTurnaroundMinutes(
+    stations[validIds[0]],
+    signalingSystem,
+    isLoop
+  );
+  const endTurnaroundMin = computeTerminalTurnaroundMinutes(
+    stations[validIds[validIds.length - 1]],
+    signalingSystem,
+    isLoop
+  );
+
   const forwardLegs: LineSegmentSchedule[] = [];
-  let oneWayMinutes = TERMINAL_TURN_MIN;
+  let oneWayMinutes = startTurnaroundMin;
   let faultCapacityFactor = 1.0;
 
   for (let i = 0; i < validIds.length - 1; i += 1) {
@@ -284,19 +323,28 @@ function buildCycleLegs(
           faultCapacityFactor,
           fault.capacityFactor ?? 0.45
         );
+      } else if (fault.type === 'track-intrusion') {
+        speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 35);
+        faultExtraMin = 3.1;
+        faultCapacityFactor = Math.min(
+          faultCapacityFactor,
+          fault.capacityFactor ?? 0.55
+        );
       }
     }
 
-    const effectiveMPerMin = (speedKmh * speedFactor * 1000) / 60;
+    const effectiveMPerMin =
+      (speedKmh * speedFactor * powerSpeedFactor * 1000) / 60;
     const rideMinutes =
       Math.max(0.35, distMeters / Math.max(200, effectiveMPerMin)) +
       faultExtraMin;
     const isLast = i === validIds.length - 2;
+    const psdSaving = stB.hasPlatformScreenDoors ? PSD_DWELL_SAVING_MIN : 0;
     const dwellAtEndMinutes = isLast
-      ? TERMINAL_TURN_MIN
+      ? endTurnaroundMin
       : !stopSet || stopSet.has(toId)
-      ? DWELL_MIN
-      : 0;
+      ? Math.max(0.35, DWELL_MIN - psdSaving)
+      : mixedFrictionPerSkipMin;
 
     forwardLegs.push({
       fromId,
@@ -339,19 +387,24 @@ function buildCycleLegs(
       } else if (fault.type === 'single-track-block') {
         speedKmh = Math.min(speedKmh, 50);
         faultExtraMin = 2.6;
+      } else if (fault.type === 'track-intrusion') {
+        speedKmh = Math.min(speedKmh, fault.speedCapKmh ?? 35);
+        faultExtraMin = 3.1;
       }
     }
 
-    const effectiveMPerMin = (speedKmh * speedFactor * 1000) / 60;
+    const effectiveMPerMin =
+      (speedKmh * speedFactor * powerSpeedFactor * 1000) / 60;
     const rideMinutes =
       Math.max(0.35, distMeters / Math.max(200, effectiveMPerMin)) +
       faultExtraMin;
     const isLast = i === 1;
+    const psdSaving = stB.hasPlatformScreenDoors ? PSD_DWELL_SAVING_MIN : 0;
     const dwellAtEndMinutes = isLast
-      ? TERMINAL_TURN_MIN
+      ? startTurnaroundMin
       : !stopSet || stopSet.has(toId)
-      ? DWELL_MIN
-      : 0;
+      ? Math.max(0.35, DWELL_MIN - psdSaving)
+      : mixedFrictionPerSkipMin;
 
     reverseLegs.push({
       fromId,
@@ -372,7 +425,14 @@ function buildCycleLegs(
     0
   );
 
-  return { legs, oneWayMinutes, cycleMinutes, faultCapacityFactor };
+  return {
+    legs,
+    oneWayMinutes,
+    cycleMinutes,
+    faultCapacityFactor,
+    startTurnaroundMin,
+    endTurnaroundMin,
+  };
 }
 
 function computeRunOperationTimings(
@@ -386,13 +446,20 @@ function computeRunOperationTimings(
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
   periodLabel: SimPeriodLabel = '平峰',
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  powerReport?: NetworkPowerGridReport
 ): LineOperationTiming[] {
+  const signalingSystem = resolveLineSignaling(line);
+  const linePower = powerReport?.lines[line.id];
+  const powerSpeedFactor = linePower?.tractionSpeedFactor ?? 1.0;
+
   const normalSchedule = buildCycleLegs(
     line,
     validIds,
     stations,
     0.56,
+    signalingSystem,
+    powerSpeedFactor,
     undefined,
     activeFaults
   );
@@ -452,6 +519,14 @@ function computeRunOperationTimings(
     ? resolveExpressStopsForRun(validIds, allLines, stations, lineIdsByStation)
     : null;
   const hasEffectiveExpress = Boolean(expressInfo?.isEffective);
+  const overtakeQuality =
+    hasEffectiveExpress && expressInfo
+      ? computeExpressOvertakeQuality(
+          validIds,
+          expressInfo.skippedStationIds,
+          stations
+        )
+      : null;
 
   const split = splitFleetForDispatch(
     baseFleetCount,
@@ -487,6 +562,17 @@ function computeRunOperationTimings(
     ),
     legs: normalSchedule.legs,
     minHeadwayLimitMin: turnbackLimit.minHeadwayLimitMin,
+    signalingMinHeadwayMin: turnbackLimit.signalingMinHeadwayMin,
+    turnbackMinHeadwayMin: turnbackLimit.turnbackMinHeadwayMin,
+    bottleneckSource: turnbackLimit.bottleneckSource,
+    signalingSystem,
+    startTurnaroundMin: normalSchedule.startTurnaroundMin,
+    endTurnaroundMin: normalSchedule.endTurnaroundMin,
+    hasDoubleIslandOvertake: overtakeQuality?.hasDoubleIslandOvertake,
+    expressSpeedFactor: overtakeQuality?.expressSpeedFactor,
+    powerLoadPercent: linePower?.loadPercent,
+    powerStatus: linePower?.status,
+    tractionSpeedFactor: powerSpeedFactor,
     limitingStationId: turnbackLimit.limitingStationId,
     fleetCap: effectiveFleetCap,
     connectedDepotCount: depotCapInfo.connectedDepotCount,
@@ -495,17 +581,22 @@ function computeRunOperationTimings(
   });
 
   if (hasEffectiveExpress && expressInfo && split.expressFleet > 0) {
+    const expSpeed = overtakeQuality?.expressSpeedFactor ?? 0.66;
+    const expFriction = overtakeQuality?.mixedTrafficFrictionPerSkipMin ?? 0;
     const expressSchedule = buildCycleLegs(
       line,
       validIds,
       stations,
-      0.78,
+      expSpeed,
+      signalingSystem,
+      powerSpeedFactor,
       expressInfo.expressStopIds,
-      activeFaults
+      activeFaults,
+      expFriction
     );
     if (expressSchedule) {
       const expressHeadway = Math.max(
-        2,
+        turnbackLimit.minHeadwayLimitMin,
         Number((expressSchedule.cycleMinutes / split.expressFleet).toFixed(1))
       );
       result.push({
@@ -523,6 +614,8 @@ function computeRunOperationTimings(
             expressSchedule.faultCapacityFactor
         ),
         legs: expressSchedule.legs,
+        hasDoubleIslandOvertake: overtakeQuality?.hasDoubleIslandOvertake,
+        expressSpeedFactor: expSpeed,
       });
     }
   }
@@ -533,6 +626,8 @@ function computeRunOperationTimings(
       shortTurn.shortRunIds,
       stations,
       0.56,
+      signalingSystem,
+      powerSpeedFactor,
       undefined,
       activeFaults
     );
@@ -573,7 +668,8 @@ export function computeLineSectionTimings(
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
   periodLabel: SimPeriodLabel = '平峰',
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  powerReport?: NetworkPowerGridReport
 ): LineOperationTiming[] {
   const opRuns = getLineOperationalRuns(line, stations);
   if (opRuns.length === 0) return [];
@@ -595,7 +691,8 @@ export function computeLineSectionTimings(
       realism,
       depots,
       periodLabel,
-      activeFaults
+      activeFaults,
+      powerReport
     );
     timings.push(...runTimings);
   });
@@ -612,7 +709,8 @@ export function computeLineOperationTiming(
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
   periodLabel: SimPeriodLabel = '平峰',
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  powerReport?: NetworkPowerGridReport
 ): LineOperationTiming | null {
   const timings = computeLineSectionTimings(
     line,
@@ -621,7 +719,8 @@ export function computeLineOperationTiming(
     realism,
     depots,
     periodLabel,
-    activeFaults
+    activeFaults,
+    powerReport
   );
   if (timings.length === 0) return null;
   if (timings.length === 1) return timings[0];
@@ -658,6 +757,17 @@ export function computeLineOperationTiming(
     hourlyCapacity,
     legs: timings.flatMap((t) => t.legs),
     minHeadwayLimitMin: primarySectionTimings[0]?.minHeadwayLimitMin,
+    signalingMinHeadwayMin: primarySectionTimings[0]?.signalingMinHeadwayMin,
+    turnbackMinHeadwayMin: primarySectionTimings[0]?.turnbackMinHeadwayMin,
+    bottleneckSource: primarySectionTimings[0]?.bottleneckSource,
+    signalingSystem: primarySectionTimings[0]?.signalingSystem,
+    startTurnaroundMin: primarySectionTimings[0]?.startTurnaroundMin,
+    endTurnaroundMin: primarySectionTimings[0]?.endTurnaroundMin,
+    hasDoubleIslandOvertake: primarySectionTimings[0]?.hasDoubleIslandOvertake,
+    expressSpeedFactor: primarySectionTimings[0]?.expressSpeedFactor,
+    powerLoadPercent: primarySectionTimings[0]?.powerLoadPercent,
+    powerStatus: primarySectionTimings[0]?.powerStatus,
+    tractionSpeedFactor: primarySectionTimings[0]?.tractionSpeedFactor,
     limitingStationId: primarySectionTimings[0]?.limitingStationId,
     fleetCap: primarySectionTimings[0]?.fleetCap,
     connectedDepotCount: primarySectionTimings[0]?.connectedDepotCount,
@@ -676,12 +786,25 @@ export function sampleTrainsOnNetwork(
   simMinutes: number,
   depots?: Record<string, MetroDepot>,
   peakTideFlow = true,
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  substations?: Record<string, MetroSubstation>,
+  realism?: Partial<RealismConfig>
 ): SimulatedTrainSample[] {
   const period = getTimePeriodInfo(simMinutes, peakTideFlow);
   if (period.isMaintenanceWindow) {
     return [];
   }
+
+  const powerReport = substations
+    ? computeNetworkPowerGrid(
+        lines,
+        stations,
+        substations,
+        realism,
+        depots,
+        period.periodLabel
+      )
+    : undefined;
 
   const samples: SimulatedTrainSample[] = [];
 
@@ -690,10 +813,11 @@ export function sampleTrainsOnNetwork(
       line,
       stations,
       lines,
-      undefined,
+      realism,
       depots,
       period.periodLabel,
-      activeFaults
+      activeFaults,
+      powerReport
     );
     for (const timing of timings) {
       if (timing.cycleMinutes <= 0) continue;
@@ -767,7 +891,8 @@ export function computeStationWaitingMetrics(
   simMinutes: number,
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  substations?: Record<string, MetroSubstation>
 ): Record<string, StationWaitingMetrics> {
   const peakTideEnabled = realism?.peakTideFlow !== false;
   const period = getTimePeriodInfo(simMinutes, peakTideEnabled);
@@ -780,6 +905,17 @@ export function computeStationWaitingMetrics(
     return idle;
   }
 
+  const powerReport = substations
+    ? computeNetworkPowerGrid(
+        lines,
+        stations,
+        substations,
+        realism,
+        depots,
+        period.periodLabel
+      )
+    : undefined;
+
   const servingTimingsByStation: Record<string, LineOperationTiming[]> = {};
 
   for (const line of lines) {
@@ -790,7 +926,8 @@ export function computeStationWaitingMetrics(
       realism,
       depots,
       period.periodLabel,
-      activeFaults
+      activeFaults,
+      powerReport
     );
     for (const timing of runTimings) {
       const stopStations = new Set<string>(timing.stopStationIds ?? []);
@@ -810,7 +947,12 @@ export function computeStationWaitingMetrics(
   const faultedStationPenalty = new Map<string, number>();
   if (activeFaults) {
     for (const f of activeFaults) {
-      const mult = f.type === 'single-track-block' ? 1.38 : 1.15;
+      const mult =
+        f.type === 'single-track-block'
+          ? 1.38
+          : f.type === 'track-intrusion'
+          ? 1.44
+          : 1.15;
       faultedStationPenalty.set(
         f.fromId,
         Math.max(faultedStationPenalty.get(f.fromId) ?? 1, mult)

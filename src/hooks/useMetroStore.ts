@@ -22,12 +22,17 @@ import type {
   MetroLine,
   MetroSaveSlot,
   MetroStation,
+  MetroSubstation,
   RealismConfig,
   SegmentFault,
   SegmentMeta,
   SegmentOperationStatus,
   SelectionTarget,
+  SignalingSystemType,
+  SubstationTier,
   TileBasemapId,
+  TodLevel,
+  TrackAlignmentType,
   TransferType,
   TurnbackTrackType,
 } from '../types/metro';
@@ -47,13 +52,19 @@ import {
   syncLineWithSections,
 } from '../utils/lineSections';
 import {
+  assignDepthForLineAtStation,
   canonicalThroughServicePair,
   computeLineDepotCapacity,
   DEPOT_SPECS,
   getRunMinHeadwayLimit,
   getStationTransferType,
   normalizeDesignSpeed,
+  PSD_UPGRADE_COST_YI,
+  resolveLineSignaling,
   resolveLineSpeedAndStock,
+  SIGNALING_SPECS,
+  SUBSTATION_SPECS,
+  TRACK_ALIGNMENT_SPECS,
   TRANSFER_TYPE_SPECS,
   TURNBACK_SPECS,
 } from '../utils/lineStandards';
@@ -69,11 +80,17 @@ import {
   estimateDepotLeadTrackCost,
   estimateSegmentConstructionCost,
   estimateStationConstructionCostYi,
+  estimateSubstationConstructionCostYi,
   INITIAL_BUSINESS_FUNDS_YI,
+  validateSegmentAlignmentAtArea,
 } from '../utils/economicsEngine';
 import { getStationPlatformLengthCars } from '../utils/formationSpecs';
 import { roundGeoPoint, snapGeoPoint } from '../utils/geometry';
 import { evaluateOdNetworkFlow } from '../utils/odFlowEngine';
+import {
+  computeNetworkPowerGrid,
+  findAutoMatchedLineIdsForSubstation,
+} from '../utils/powerGridEngine';
 import {
   getCachedStationNameCandidates,
   resolveLocalizedStationNames,
@@ -87,6 +104,7 @@ interface PersistedDraft {
   basemapId: TileBasemapId;
   stations: Record<string, MetroStation>;
   depots?: Record<string, MetroDepot>;
+  substations?: Record<string, MetroSubstation>;
   lines: MetroLine[];
   activeLineId: string | null;
   economyMode?: EconomyMode;
@@ -210,6 +228,14 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     return CITY_PRESETS.shanghai.depots ?? {};
   });
 
+  const [substations, setSubstations] = useState<Record<string, MetroSubstation>>(
+    () => {
+      const draft = loadDraft();
+      if (draft) return draft.substations ?? {};
+      return {};
+    }
+  );
+
   const [lines, setLines] = useState<MetroLine[]>(() => {
     const draft = loadDraft();
     if (draft) return draft.lines;
@@ -261,6 +287,10 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         typeof saved.todGrowthEnabled === 'boolean'
           ? saved.todGrowthEnabled
           : DEFAULT_REALISM_CONFIG.todGrowthEnabled,
+      powerGridPenalty:
+        typeof saved.powerGridPenalty === 'boolean'
+          ? saved.powerGridPenalty
+          : DEFAULT_REALISM_CONFIG.powerGridPenalty,
     };
   });
 
@@ -286,6 +316,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const [selection, setSelection] = useState<SelectionTarget>(null);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(false);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(false);
+  const [instantBuild, setInstantBuildState] = useState<boolean>(false);
   const [networkEpoch, setNetworkEpoch] = useState<number>(0);
   const [todSimDay, setTodSimDay] = useState<number>(1);
   const [runtimePeriodLabel, setRuntimePeriodLabel] =
@@ -296,6 +327,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   stationsRef.current = stations;
   const depotsRef = useRef(depots);
   depotsRef.current = depots;
+  const substationsRef = useRef(substations);
+  substationsRef.current = substations;
   const linesRef = useRef(lines);
   linesRef.current = lines;
   const cityPresetRef = useRef(cityPreset);
@@ -308,6 +341,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   activeLineIdRef.current = activeLineId;
   const economyModeRef = useRef(economyMode);
   economyModeRef.current = economyMode;
+  const instantBuildRef = useRef(instantBuild);
+  instantBuildRef.current = economyMode === 'business' ? false : instantBuild;
   const realismRef = useRef(realism);
   realismRef.current = realism;
   const fundsYiRef = useRef(fundsYi);
@@ -315,9 +350,30 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const constructionLedgerRef = useRef(constructionLedger);
   constructionLedgerRef.current = constructionLedger;
   const simTimeHHMMRef = useRef<string>('08:00');
+  const currentSimTotalMinuteRef = useRef<number>(440);
   const lastSimMinuteRef = useRef<number | null>(null);
   const todAccumMinsRef = useRef<number>(0);
   const namingSeqRef = useRef<Record<string, number>>({});
+
+  const setInstantBuild = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    if (economyModeRef.current === 'business') {
+      setInstantBuildState(false);
+      instantBuildRef.current = false;
+      return;
+    }
+    setInstantBuildState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      instantBuildRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (economyMode === 'business' && instantBuild) {
+      setInstantBuildState(false);
+      instantBuildRef.current = false;
+    }
+  }, [economyMode, instantBuild]);
 
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>('standard');
 
@@ -335,6 +391,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         basemapId,
         stations,
         depots,
+        substations,
         lines,
         activeLineId,
         economyMode,
@@ -359,6 +416,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     lines,
     realism,
     stations,
+    substations,
   ]);
 
   const dismissBudgetAlert = useCallback(() => {
@@ -443,45 +501,50 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const opRuns = getLineOperationalRuns(mergedLine, stationsRef.current);
 
       if (opRuns.length > 0) {
-        // 1. 折返线最小间隔检验
-        let strictestMin = 2.0;
+        // 1. 信号闭塞制式 & 折返线最小间隔检验
+        let strictestMin = 1.5;
         let limitingName = '';
+        let bottleneckSource: 'signaling' | 'turnback' | 'both' = 'signaling';
+        let sigLabel = SIGNALING_SPECS[resolveLineSignaling(mergedLine)].label;
         for (const runIds of opRuns) {
           const lim = getRunMinHeadwayLimit(runIds, stationsRef.current, mergedLine);
-          if (lim.minHeadwayLimitMin > strictestMin) {
+          if (lim.minHeadwayLimitMin >= strictestMin) {
             strictestMin = lim.minHeadwayLimitMin;
+            bottleneckSource = lim.bottleneckSource;
+            sigLabel = SIGNALING_SPECS[lim.signalingSystem].label;
             limitingName = lim.limitingStationId
               ? stationsRef.current[lim.limitingStationId]?.name ?? ''
               : '';
           }
         }
+        const reasonDesc =
+          bottleneckSource === 'signaling'
+            ? `当前「${sigLabel}」最小追踪间隔为 ${strictestMin.toFixed(1)} 分钟，请升级至更高阶移动闭塞/FAO`
+            : bottleneckSource === 'both'
+            ? `当前信号制式（${sigLabel}）与端头站「${limitingName || '折返站'}」共同限制最小间隔为 ${strictestMin.toFixed(1)} 分钟`
+            : `「${limitingName || '折返端站'}」为站前单渡线，最小折返间隔受限于 ${strictestMin.toFixed(1)} 分钟；升级「站后双折返线」可压缩间隔`;
+
         let clampedMsg: string | null = null;
         if (
           typeof nextOp.headwayMinutes === 'number' &&
           nextOp.headwayMinutes < strictestMin
         ) {
           nextOp.headwayMinutes = strictestMin;
-          clampedMsg = `「${limitingName || '折返端站'}」为站前单渡线，最小发车间隔受限于 ${strictestMin.toFixed(
-            1
-          )} 分钟；点击该站升级「站后双折返线」可加密至 2.0 分钟。`;
+          clampedMsg = reasonDesc;
         }
         if (
           typeof nextOp.peakHeadwayMinutes === 'number' &&
           nextOp.peakHeadwayMinutes < strictestMin
         ) {
           nextOp.peakHeadwayMinutes = strictestMin;
-          clampedMsg = `「${limitingName || '折返端站'}」为站前单渡线，高峰最小间隔受限于 ${strictestMin.toFixed(
-            1
-          )} 分钟；升级「站后双折返线」可加密至 2.0 分钟。`;
+          clampedMsg = reasonDesc;
         }
         if (
           typeof nextOp.offPeakHeadwayMinutes === 'number' &&
           nextOp.offPeakHeadwayMinutes < strictestMin
         ) {
           nextOp.offPeakHeadwayMinutes = strictestMin;
-          clampedMsg =
-            clampedMsg ??
-            `「${limitingName || '折返端站'}」最小间隔受限于 ${strictestMin.toFixed(1)} 分钟。`;
+          clampedMsg = clampedMsg ?? reasonDesc;
         }
         if (clampedMsg) {
           setBudgetAlert(clampedMsg);
@@ -655,6 +718,23 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       return changed ? next : prev;
     });
 
+    setSubstations((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [sId, sub] of Object.entries(next)) {
+        if (!sub.connectedLineIds?.length) continue;
+        const filtered = sub.connectedLineIds.filter((lid) => lid !== lineId);
+        if (filtered.length !== sub.connectedLineIds.length) {
+          changed = true;
+          next[sId] = {
+            ...sub,
+            connectedLineIds: filtered.length > 0 ? filtered : undefined,
+          };
+        }
+      }
+      return changed ? next : prev;
+    });
+
     setSelection((prevSel) => {
       if (
         (prevSel?.kind === 'segment' || prevSel?.kind === 'train') &&
@@ -665,6 +745,49 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       return prevSel;
     });
   }, []);
+
+  const upgradeLineSignaling = useCallback(
+    (lineId: string, targetSignaling: SignalingSystemType): boolean => {
+      const targetLine = linesRef.current.find((l) => l.id === lineId);
+      if (!targetLine) return false;
+      const curSignaling = resolveLineSignaling(targetLine);
+      if (curSignaling === targetSignaling) return true;
+
+      const deltaCost = Math.max(
+        0,
+        SIGNALING_SPECS[targetSignaling].upgradeCostYi -
+          SIGNALING_SPECS[curSignaling].upgradeCostYi
+      );
+      if (deltaCost > 0.01) {
+        if (
+          !trySpendConstruction(
+            deltaCost,
+            `${targetLine.name} 升级${SIGNALING_SPECS[targetSignaling].label}`,
+            'upgrade'
+          )
+        ) {
+          return false;
+        }
+      }
+
+      setLines((prev) =>
+        prev.map((line) => {
+          if (line.id !== lineId) return line;
+          return {
+            ...line,
+            operationPlan: {
+              headwayMinutes: line.operationPlan?.headwayMinutes ?? 6,
+              trainFormation: line.operationPlan?.trainFormation || '6B',
+              ...line.operationPlan,
+              signalingSystem: targetSignaling,
+            },
+          };
+        })
+      );
+      return true;
+    },
+    [trySpendConstruction]
+  );
 
   const fetchAndApplyStationNaming = useCallback(
     async (
@@ -822,7 +945,13 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         'underground',
         'island',
         6,
-        realismRef.current.formationPlatformLimit
+        realismRef.current.formationPlatformLimit,
+        'passage',
+        {
+          position: pos,
+          cityPreset: cityPresetRef.current,
+          customCityCenter: customCityRef.current?.center ?? null,
+        }
       );
       let segCostDeltaYi = 0;
       let crossesWater = false;
@@ -831,6 +960,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const costOpts = {
         waterCrossingPenalty: realismRef.current.waterCrossingPenalty,
         customCityActive: Boolean(customCityRef.current),
+        customCityCenter: customCityRef.current?.center ?? null,
       };
 
       let splitResult: {
@@ -934,6 +1064,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         position: pos,
         alignment: 'underground',
         platformType: 'island',
+        depthMeters: -14,
+        lineDepthsMeters: { [targetLineId]: -14 },
         namingContext: {
           districtName: cached?.districtName,
           nearbyContext: cached?.nearbyContext,
@@ -1073,7 +1205,13 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         'underground',
         'island',
         6,
-        realismRef.current.formationPlatformLimit
+        realismRef.current.formationPlatformLimit,
+        'passage',
+        {
+          position: pos,
+          cityPreset: cityPresetRef.current,
+          customCityCenter: customCityRef.current?.center ?? null,
+        }
       );
 
       if (!trySpendConstruction(stationCostYi, '新建独立车站', 'station')) {
@@ -1095,6 +1233,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         position: pos,
         alignment: 'underground',
         platformType: 'island',
+        depthMeters: -14,
         namingContext: {
           districtName: cached?.districtName,
           nearbyContext: cached?.nearbyContext,
@@ -1132,7 +1271,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   );
 
   /**
-   * 画笔连线：支持单线多段独立建段、无级自由走线弯点、端点延伸、同段闭合成环、两段贯通合并与跨线换乘
+   * 画笔连线：支持单线多段独立建段、无级自由走线弯点、敷设方式选择、真实施工工期、端点延伸、闭合成环与跨线换乘
    */
   const connectStationsOnLine = useCallback(
     (
@@ -1143,6 +1282,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       routeOpts?: {
         waypoints?: GeoPoint[];
         crossesWaterOverride?: boolean;
+        alignment?: TrackAlignmentType;
+        instantBuild?: boolean;
+        simTotalMinute?: number;
       }
     ): {
       ok: boolean;
@@ -1150,6 +1292,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       closedLoop?: boolean;
       mergedSections?: boolean;
       createdNewSection?: boolean;
+      startedConstruction?: boolean;
+      constructionDays?: number;
+      alignmentUsed?: TrackAlignmentType;
       lineId?: string;
       message?: string;
     } => {
@@ -1354,49 +1499,119 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             : [...rawWps].reverse().map((p) => roundGeoPoint(p))
           : undefined;
 
+      const alignmentUsed: TrackAlignmentType =
+        routeOpts?.alignment ?? 'underground';
       const { defaultSpeedKmh, rollingStockType } =
         resolveLineSpeedAndStock(targetLine);
       const costStA = stationsRef.current[segFromId]!;
       const costStB = stationsRef.current[segToId]!;
+
+      const alignmentValidation = validateSegmentAlignmentAtArea(
+        costStA.position,
+        costStB.position,
+        alignmentUsed,
+        cityPresetRef.current,
+        {
+          customCityCenter: customCityRef.current?.center ?? null,
+          fromStation: costStA,
+          toStation: costStB,
+          waypoints: orientedWaypoints,
+        }
+      );
+      if (!alignmentValidation.ok) {
+        setBudgetAlert(alignmentValidation.reason);
+        return {
+          ok: false,
+          message: alignmentValidation.reason,
+        };
+      }
+
+      const maxTodLevel = Math.max(
+        costStA.todState?.level ?? 1,
+        costStB.todState?.level ?? 1
+      ) as TodLevel;
       const segDetail = estimateSegmentConstructionCost(
         costStA.position,
         costStB.position,
-        'underground',
+        alignmentUsed,
         cityPresetRef.current,
         orientedWaypoints,
         {
           waterCrossingPenalty: realismRef.current.waterCrossingPenalty,
           customCityActive: Boolean(customCityRef.current),
+          customCityCenter: customCityRef.current?.center ?? null,
+          todLevel: maxTodLevel,
           designSpeedKmh: defaultSpeedKmh,
           rollingStockType,
           crossesWaterOverride: routeOpts?.crossesWaterOverride,
         }
       );
+
+      const alignLabel = TRACK_ALIGNMENT_SPECS[alignmentUsed].shortLabel;
       const label = segDetail.crossesWater
-        ? `${targetLine.name} 跨水盾构区间（${costStA.name}—${costStB.name}）`
+        ? `${targetLine.name} 跨水${alignLabel}区间（${costStA.name}—${costStB.name}）`
         : mergedSections
-        ? `${targetLine.name} 贯通合并（${costStA.name}—${costStB.name}）`
-        : `${targetLine.name} 新建区间（${costStA.name}—${costStB.name}）`;
+        ? `${targetLine.name} ${alignLabel}贯通合并（${costStA.name}—${costStB.name}）`
+        : `${targetLine.name} 新建${alignLabel}区间（${costStA.name}—${costStB.name}）`;
 
       if (!trySpendConstruction(segDetail.totalYi, label, 'segment')) {
         return { ok: false };
       }
 
+      const effectiveInstantBuild =
+        economyModeRef.current !== 'business' &&
+        Boolean(routeOpts?.instantBuild ?? instantBuildRef.current);
+      const isManualReserved = defaultStatus === 'under-construction';
+      const startsTimedConstruction =
+        defaultStatus === 'operational' && !effectiveInstantBuild;
+      const startTotalMinute =
+        routeOpts?.simTotalMinute ?? currentSimTotalMinuteRef.current;
+
       const finalLineId = targetLine.id;
+      setStations((prev) => {
+        const sA = prev[fromStationId];
+        const sB = prev[toStationId];
+        if (!sA && !sB) return prev;
+        const next = { ...prev };
+        if (sA) {
+          const nextMap = assignDepthForLineAtStation(sA, finalLineId, alignmentUsed);
+          next[fromStationId] = {
+            ...sA,
+            depthMeters: sA.depthMeters ?? nextMap[finalLineId],
+            lineDepthsMeters: nextMap,
+          };
+        }
+        if (sB) {
+          const nextMap = assignDepthForLineAtStation(sB, finalLineId, alignmentUsed);
+          next[toStationId] = {
+            ...sB,
+            depthMeters: sB.depthMeters ?? nextMap[finalLineId],
+            lineDepthsMeters: nextMap,
+          };
+        }
+        return next;
+      });
+
       setLines((prev) => {
         const list = createdAutoLine ? [...prev, createdAutoLine] : prev;
         return list.map((line) => {
           if (line.id !== finalLineId) return line;
           const nextMeta = { ...line.segmentMeta };
           nextMeta[segmentKey(segFromId, segToId)] = {
-            alignment: 'underground',
+            alignment: alignmentUsed,
             designSpeedKmh: defaultSpeedKmh,
             ...(orientedWaypoints && orientedWaypoints.length > 0
               ? { waypoints: orientedWaypoints }
               : {}),
             ...(segDetail.crossesWater ? { crossesWater: true } : {}),
-            ...(defaultStatus === 'under-construction'
+            ...(isManualReserved
               ? { status: 'under-construction' }
+              : startsTimedConstruction
+              ? {
+                  status: 'under-construction',
+                  constructionStartTotalMinute: startTotalMinute,
+                  constructionDurationMinutes: segDetail.constructionDurationMinutes,
+                }
               : {}),
           };
           return syncLineWithSections(line, nextSections, nextMeta);
@@ -1413,6 +1628,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         closedLoop,
         mergedSections,
         createdNewSection,
+        startedConstruction: startsTimedConstruction,
+        constructionDays: segDetail.constructionDays,
+        alignmentUsed,
         connectedEndStationId,
       };
     },
@@ -1670,6 +1888,205 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     });
   }, []);
 
+  /**
+   * 建造主变电所（110kV 标准所 45MW / 220kV 枢纽所 90MW）并自动关联周边运营线路
+   */
+  const placeSubstation = useCallback(
+    (
+      rawGeoPos: GeoPoint,
+      tier: SubstationTier = 'standard'
+    ): string | null => {
+      const pos = snapToGrid ? snapGeoPoint(rawGeoPos) : roundGeoPoint(rawGeoPos);
+      const cityCenter =
+        customCityRef.current?.center ?? CITY_PRESETS[cityPresetRef.current].center;
+      const costInfo = estimateSubstationConstructionCostYi(pos, cityCenter, tier);
+      const spec = SUBSTATION_SPECS[tier];
+      const existingList = Object.values(substationsRef.current);
+      const cached = getCachedStationNameCandidates(pos, { existingNames: [] });
+      const baseName = cached?.candidates[0]
+        ? `${cached.candidates[0]}主变电所`
+        : `${existingList.length + 1}号主变电所`;
+
+      if (
+        !trySpendConstruction(
+          costInfo.totalYi,
+          `新建「${baseName}」（${spec.capacityMw} MW · ${costInfo.landZoneLabel}）`,
+          'substation'
+        )
+      ) {
+        return null;
+      }
+
+      const substationId = `sub-${Date.now().toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 5)}`;
+      const autoLines = findAutoMatchedLineIdsForSubstation(
+        pos,
+        spec.coverageRadiusKm,
+        linesRef.current,
+        stationsRef.current
+      );
+
+      const newSub: MetroSubstation = {
+        id: substationId,
+        name: baseName,
+        position: pos,
+        tier,
+        ...(autoLines.length > 0 ? { connectedLineIds: autoLines } : {}),
+      };
+
+      setSubstations((prev) => ({
+        ...prev,
+        [substationId]: newSub,
+      }));
+      setSelection({ kind: 'substation', substationId });
+      setInspectorCollapsed(false);
+      return substationId;
+    },
+    [snapToGrid, trySpendConstruction]
+  );
+
+  const moveSubstation = useCallback(
+    (substationId: string, rawPos: GeoPoint) => {
+      const nextPos = snapToGrid ? snapGeoPoint(rawPos) : roundGeoPoint(rawPos);
+      const current = substationsRef.current[substationId];
+      if (!current) return;
+
+      const cityCenter =
+        customCityRef.current?.center ?? CITY_PRESETS[cityPresetRef.current].center;
+      const oldCost = estimateSubstationConstructionCostYi(
+        current.position,
+        cityCenter,
+        current.tier
+      );
+      const newCost = estimateSubstationConstructionCostYi(
+        nextPos,
+        cityCenter,
+        current.tier
+      );
+      const delta = newCost.totalYi - oldCost.totalYi;
+      if (delta > 0.05) {
+        if (
+          !trySpendConstruction(
+            delta,
+            `迁移主变电所「${current.name}」至${newCost.landZoneLabel}`,
+            'substation'
+          )
+        ) {
+          setSubstations((prev) => ({ ...prev }));
+          return;
+        }
+      }
+
+      setSubstations((prev) => {
+        const cur = prev[substationId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [substationId]: {
+            ...cur,
+            position: nextPos,
+          },
+        };
+      });
+    },
+    [snapToGrid, trySpendConstruction]
+  );
+
+  const updateSubstation = useCallback(
+    (substationId: string, patch: Partial<MetroSubstation>) => {
+      const current = substationsRef.current[substationId];
+      if (!current) return;
+
+      if (patch.tier && patch.tier !== current.tier) {
+        const cityCenter =
+          customCityRef.current?.center ??
+          CITY_PRESETS[cityPresetRef.current].center;
+        const oldCost = estimateSubstationConstructionCostYi(
+          current.position,
+          cityCenter,
+          current.tier
+        );
+        const newCost = estimateSubstationConstructionCostYi(
+          current.position,
+          cityCenter,
+          patch.tier
+        );
+        const delta = newCost.totalYi - oldCost.totalYi;
+        if (delta > 0.02) {
+          if (
+            !trySpendConstruction(
+              delta,
+              `增容改造「${current.name}」至 ${SUBSTATION_SPECS[patch.tier].capacityMw} MW`,
+              'substation'
+            )
+          ) {
+            return;
+          }
+        }
+      }
+
+      setSubstations((prev) => {
+        const cur = prev[substationId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [substationId]: {
+            ...cur,
+            ...patch,
+          },
+        };
+      });
+    },
+    [trySpendConstruction]
+  );
+
+  const toggleSubstationLine = useCallback(
+    (substationId: string, lineId: string) => {
+      setSubstations((prev) => {
+        const cur = prev[substationId];
+        if (!cur) return prev;
+        const spec = SUBSTATION_SPECS[cur.tier];
+        const autoMatched = findAutoMatchedLineIdsForSubstation(
+          cur.position,
+          spec.coverageRadiusKm,
+          linesRef.current,
+          stationsRef.current
+        );
+        const baseList =
+          cur.connectedLineIds && cur.connectedLineIds.length > 0
+            ? cur.connectedLineIds
+            : autoMatched;
+        const exists = baseList.includes(lineId);
+        const nextList = exists
+          ? baseList.filter((id) => id !== lineId)
+          : [...baseList, lineId];
+        return {
+          ...prev,
+          [substationId]: {
+            ...cur,
+            connectedLineIds: nextList,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const deleteSubstation = useCallback((substationId: string) => {
+    setSubstations((prev) => {
+      const copy = { ...prev };
+      delete copy[substationId];
+      return copy;
+    });
+    setSelection((prevSel) => {
+      if (prevSel?.kind === 'substation' && prevSel.substationId === substationId) {
+        return null;
+      }
+      return prevSel;
+    });
+  }, []);
+
   const upgradeStationTurnback = useCallback(
     (stationId: string, targetType: TurnbackTrackType): boolean => {
       const st = stationsRef.current[stationId];
@@ -1742,6 +2159,38 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           [stationId]: {
             ...cur,
             transferType: targetType,
+          },
+        };
+      });
+      return true;
+    },
+    [trySpendConstruction]
+  );
+
+  const toggleStationPsd = useCallback(
+    (stationId: string): boolean => {
+      const st = stationsRef.current[stationId];
+      if (!st) return false;
+      const nextValue = !st.hasPlatformScreenDoors;
+      if (nextValue) {
+        if (
+          !trySpendConstruction(
+            PSD_UPGRADE_COST_YI,
+            `「${st.name}」加装安全屏蔽门 (PSD)`,
+            'upgrade'
+          )
+        ) {
+          return false;
+        }
+      }
+      setStations((prev) => {
+        const cur = prev[stationId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [stationId]: {
+            ...cur,
+            hasPlatformScreenDoors: nextValue ? true : undefined,
           },
         };
       });
@@ -1874,6 +2323,11 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             };
             if (updated.status === 'operational') {
               delete updated.status;
+              delete updated.constructionStartTotalMinute;
+              delete updated.constructionDurationMinutes;
+            } else {
+              delete updated.constructionStartTotalMinute;
+              delete updated.constructionDurationMinutes;
             }
             nextMeta[segmentKey(fromId, toId)] = updated;
           }
@@ -1898,6 +2352,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const costOpts = {
         waterCrossingPenalty: realismRef.current.waterCrossingPenalty,
         customCityActive: Boolean(customCityRef.current),
+        customCityCenter: customCityRef.current?.center ?? null,
       };
       for (const line of linesRef.current) {
         for (const sec of getLineSections(line)) {
@@ -2049,19 +2504,27 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         patch.transferType !== undefined
       ) {
         const formationLimit = realismRef.current.formationPlatformLimit;
+        const areaContext = {
+          position: currentSnap.position,
+          cityPreset: cityPresetRef.current,
+          customCityCenter: customCityRef.current?.center ?? null,
+          todLevel: currentSnap.todState?.level,
+        };
         const oldCost = estimateStationConstructionCostYi(
           currentSnap.alignment,
           currentSnap.platformType,
           getStationPlatformLengthCars(currentSnap),
           formationLimit,
-          getStationTransferType(currentSnap)
+          getStationTransferType(currentSnap),
+          areaContext
         );
         const newCost = estimateStationConstructionCostYi(
           patch.alignment ?? currentSnap.alignment,
           patch.platformType ?? currentSnap.platformType,
           patch.platformLengthCars ?? getStationPlatformLengthCars(currentSnap),
           formationLimit,
-          patch.transferType ?? getStationTransferType(currentSnap)
+          patch.transferType ?? getStationTransferType(currentSnap),
+          areaContext
         );
         const delta = newCost - oldCost;
         if (delta > 0.005) {
@@ -2089,11 +2552,23 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                 autoGenerated: false,
               }
             : current.namingContext);
+        let nextDepthMeters = patch.depthMeters ?? current.depthMeters;
+        if (patch.alignment !== undefined && patch.depthMeters === undefined) {
+          if (patch.alignment === 'elevated') nextDepthMeters = 9;
+          else if (patch.alignment === 'at-grade') nextDepthMeters = 0;
+          else if (
+            typeof nextDepthMeters !== 'number' ||
+            nextDepthMeters >= 0
+          ) {
+            nextDepthMeters = -14;
+          }
+        }
         return {
           ...prev,
           [stationId]: {
             ...current,
             ...patch,
+            ...(nextDepthMeters !== undefined ? { depthMeters: nextDepthMeters } : {}),
             namingContext: nextNamingContext,
           },
         };
@@ -2117,17 +2592,27 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         const curCars = getStationPlatformLengthCars(st);
         if (curCars >= targetCars) continue;
         toUpgrade.push(sid);
+        const areaContext = {
+          position: st.position,
+          cityPreset: cityPresetRef.current,
+          customCityCenter: customCityRef.current?.center ?? null,
+          todLevel: st.todState?.level,
+        };
         const oldCost = estimateStationConstructionCostYi(
           st.alignment,
           st.platformType,
           curCars,
-          formationLimit
+          formationLimit,
+          getStationTransferType(st),
+          areaContext
         );
         const newCost = estimateStationConstructionCostYi(
           st.alignment,
           st.platformType,
           targetCars,
-          formationLimit
+          formationLimit,
+          getStationTransferType(st),
+          areaContext
         );
         totalDeltaYi += Math.max(0, newCost - oldCost);
       }
@@ -2266,9 +2751,33 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         const { rollingStockType } = resolveLineSpeedAndStock(targetLine);
 
         if (stFrom && stTo) {
+          if (patch.alignment !== undefined && nextAlignment === 'at-grade') {
+            const alignCheck = validateSegmentAlignmentAtArea(
+              stFrom.position,
+              stTo.position,
+              nextAlignment,
+              cityPresetRef.current,
+              {
+                customCityCenter: customCityRef.current?.center ?? null,
+                fromStation: stFrom,
+                toStation: stTo,
+                waypoints: nextWaypoints,
+              }
+            );
+            if (!alignCheck.ok) {
+              setBudgetAlert(alignCheck.reason);
+              return;
+            }
+          }
+
           const costOptsBase = {
             waterCrossingPenalty: realismRef.current.waterCrossingPenalty,
             customCityActive: Boolean(customCityRef.current),
+            customCityCenter: customCityRef.current?.center ?? null,
+            todLevel: Math.max(
+              stFrom.todState?.level ?? 1,
+              stTo.todState?.level ?? 1
+            ) as TodLevel,
             rollingStockType,
             crossesWaterOverride: patch.crossesWater ?? prevMeta.crossesWater,
           };
@@ -2330,6 +2839,14 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           }
           if (merged.status === 'operational') {
             delete merged.status;
+            delete merged.constructionStartTotalMinute;
+            delete merged.constructionDurationMinutes;
+          } else if (
+            patch.status === 'under-construction' &&
+            patch.constructionDurationMinutes === undefined
+          ) {
+            delete merged.constructionStartTotalMinute;
+            delete merged.constructionDurationMinutes;
           }
           nextSegmentMeta[key] = merged;
           return {
@@ -2391,6 +2908,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       setCityPreset(targetCity);
       setStations(preset.stations);
       setDepots(preset.depots ?? {});
+      setSubstations({});
       setLines(preset.lines);
       setActiveLineId(preset.lines[0]?.id ?? null);
       setSelection(null);
@@ -2423,11 +2941,13 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       if (useBlank) {
         setStations({});
         setDepots({});
+        setSubstations({});
         setLines([]);
         setActiveLineId(null);
       } else {
         setStations(preset.stations);
         setDepots(preset.depots ?? {});
+        setSubstations({});
         setLines(preset.lines);
         setActiveLineId(preset.lines[0]?.id ?? null);
       }
@@ -2444,6 +2964,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setCustomCity(null);
     setStations(preset.stations);
     setDepots(preset.depots ?? {});
+    setSubstations({});
     setLines(preset.lines);
     setActiveLineId(preset.lines[0]?.id ?? null);
     setSelection(null);
@@ -2455,6 +2976,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const clearNetwork = useCallback(() => {
     setStations({});
     setDepots({});
+    setSubstations({});
     setLines([]);
     setActiveLineId(null);
     setSelection(null);
@@ -2463,6 +2985,19 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setNetworkEpoch((n) => n + 1);
   }, [resetEconomyLedger]);
 
+  const powerGridReport = useMemo(
+    () =>
+      computeNetworkPowerGrid(
+        lines,
+        stations,
+        substations,
+        realism,
+        depots,
+        runtimePeriodLabel
+      ),
+    [depots, lines, realism, runtimePeriodLabel, stations, substations]
+  );
+
   const odEvaluation = useMemo(
     () =>
       evaluateOdNetworkFlow(lines, stations, cityPreset, {
@@ -2470,6 +3005,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         realism,
         simDay: todSimDay,
         depots,
+        substations,
+        powerReport: powerGridReport,
         timePeriodLabel: runtimePeriodLabel,
         activeFaults: runtimeFaults,
       }),
@@ -2478,10 +3015,12 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       customCity,
       depots,
       lines,
+      powerGridReport,
       realism,
       runtimeFaults,
       runtimePeriodLabel,
       stations,
+      substations,
       todSimDay,
     ]
   );
@@ -2496,16 +3035,29 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         odEvaluation,
         realism,
         depots,
-        runtimeFaults
+        runtimeFaults,
+        substations
       ),
-    [depots, lines, odEvaluation, realism, runtimeFaults, stations]
+    [
+      depots,
+      lines,
+      odEvaluation,
+      realism,
+      runtimeFaults,
+      stations,
+      substations,
+    ]
   );
   const dailyFinanceRef = useRef(dailyFinance);
   dailyFinanceRef.current = dailyFinance;
 
   const accrueOperatingMinute = useCallback(
-    (simMinuteOfDay: number, hhmm: string, simDay = 1) => {
+    (simMinuteOfDay: number, hhmm: string, simDay = 1, simTotalMinute?: number) => {
       simTimeHHMMRef.current = hhmm;
+      currentSimTotalMinuteRef.current =
+        typeof simTotalMinute === 'number'
+          ? simTotalMinute
+          : Math.max(0, simDay - 1) * 1440 + simMinuteOfDay;
       setTodSimDay((prev) => (prev === simDay ? prev : simDay));
       const peakTide = realismRef.current.peakTideFlow;
       const periodInfo = getTimePeriodInfo(simMinuteOfDay, peakTide);
@@ -2605,6 +3157,74 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     []
   );
 
+  const advanceSegmentConstruction = useCallback(
+    (simTotalMinute: number): string[] => {
+      const completedLabels: string[] = [];
+      let anyPromoted = false;
+      const nextLines = linesRef.current.map((line) => {
+        let lineChanged = false;
+        const nextMeta: Record<string, SegmentMeta> = { ...line.segmentMeta };
+        for (const [k, meta] of Object.entries(line.segmentMeta)) {
+          if (
+            meta.status === 'under-construction' &&
+            typeof meta.constructionStartTotalMinute === 'number' &&
+            typeof meta.constructionDurationMinutes === 'number' &&
+            simTotalMinute - meta.constructionStartTotalMinute >=
+              meta.constructionDurationMinutes
+          ) {
+            lineChanged = true;
+            anyPromoted = true;
+            const cleaned: SegmentMeta = { ...meta };
+            delete cleaned.status;
+            delete cleaned.constructionStartTotalMinute;
+            delete cleaned.constructionDurationMinutes;
+            nextMeta[k] = cleaned;
+
+            const [idA, idB] = k.split('->');
+            const nameA = idA ? stationsRef.current[idA]?.name ?? idA : '';
+            const nameB = idB ? stationsRef.current[idB]?.name ?? idB : '';
+            completedLabels.push(
+              nameA && nameB ? `「${line.name}」${nameA}—${nameB}` : line.name
+            );
+          }
+        }
+        return lineChanged ? { ...line, segmentMeta: nextMeta } : line;
+      });
+
+      if (anyPromoted) {
+        setLines(nextLines);
+      }
+      return completedLabels;
+    },
+    []
+  );
+
+  const completeAllActiveConstruction = useCallback((): number => {
+    let count = 0;
+    setLines((prev) =>
+      prev.map((line) => {
+        let changed = false;
+        const nextMeta = { ...line.segmentMeta };
+        for (const [k, meta] of Object.entries(line.segmentMeta)) {
+          if (
+            meta.status === 'under-construction' &&
+            typeof meta.constructionDurationMinutes === 'number'
+          ) {
+            changed = true;
+            count += 1;
+            const cleaned = { ...meta };
+            delete cleaned.status;
+            delete cleaned.constructionStartTotalMinute;
+            delete cleaned.constructionDurationMinutes;
+            nextMeta[k] = cleaned;
+          }
+        }
+        return changed ? { ...line, segmentMeta: nextMeta } : line;
+      })
+    );
+    return count;
+  }, []);
+
   const exportBlueprintSnapshot = useCallback((): MetroBlueprintSnapshot => {
     return {
       cityPreset: cityPresetRef.current,
@@ -2612,6 +3232,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       basemapId: basemapIdRef.current,
       stations: stationsRef.current,
       depots: depotsRef.current,
+      substations: substationsRef.current,
       lines: linesRef.current,
       activeLineId: activeLineIdRef.current,
       economyMode: economyModeRef.current,
@@ -2628,6 +3249,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setBasemapId(normalizeBasemapId(snapshot.basemapId));
     setStations(snapshot.stations);
     setDepots(snapshot.depots ?? {});
+    setSubstations(snapshot.substations ?? {});
     setLines(snapshot.lines);
     setActiveLineId(snapshot.activeLineId ?? snapshot.lines[0]?.id ?? null);
     setSelection(null);
@@ -2763,6 +3385,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setBasemapId,
     stations,
     depots,
+    substations,
+    powerGridReport,
     lines,
     activeLineId,
     setActiveLineId,
@@ -2790,6 +3414,10 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setInspectorCollapsed,
     snapToGrid,
     setSnapToGrid,
+    instantBuild,
+    setInstantBuild,
+    advanceSegmentConstruction,
+    completeAllActiveConstruction,
     mapViewMode,
     setMapViewMode,
     layerVisibility,
@@ -2797,6 +3425,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     odEvaluation,
     addLine,
     updateLine,
+    upgradeLineSignaling,
     setLineStandard,
     deleteLine,
     addOrInsertStation,
@@ -2807,8 +3436,14 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     connectDepotToStation,
     disconnectDepot,
     deleteDepot,
+    placeSubstation,
+    moveSubstation,
+    updateSubstation,
+    toggleSubstationLine,
+    deleteSubstation,
     upgradeStationTurnback,
     upgradeStationTransferType,
+    toggleStationPsd,
     toggleStationThroughService,
     connectStationsOnLine,
     eraseSegment,

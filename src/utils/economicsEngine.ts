@@ -7,9 +7,11 @@ import type {
   MetroDepot,
   MetroLine,
   MetroStation,
+  MetroSubstation,
   PlatformLayoutType,
   RealismConfig,
   SegmentFault,
+  SubstationTier,
   TodLevel,
   TrackAlignmentType,
   TransferType,
@@ -39,7 +41,12 @@ import {
   getRollingStockSpec,
   getSpeedCostMultiplier,
   normalizeDesignSpeed,
+  PSD_DAILY_OP_WAN,
+  PSD_UPGRADE_COST_YI,
+  resolveLineSignaling,
   resolveLineSpeedAndStock,
+  SIGNALING_SPECS,
+  SUBSTATION_SPECS,
   TRANSFER_TYPE_SPECS,
 } from './lineStandards';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
@@ -59,6 +66,7 @@ const STATION_BASE_COST_YI: Record<TrackAlignmentType, number> = {
 const PLATFORM_COST_MULTIPLIER: Record<PlatformLayoutType, number> = {
   side: 1.0,
   island: 1.2,
+  'double-island': 1.55,
   stacked: 1.65,
 };
 
@@ -92,6 +100,7 @@ const STATION_OP_WAN_PER_DAY: Record<TrackAlignmentType, number> = {
 const STATION_OP_PLATFORM_FACTOR: Record<PlatformLayoutType, number> = {
   side: 0.9,
   island: 1.0,
+  'double-island': 1.18,
   stacked: 1.25,
 };
 
@@ -564,6 +573,33 @@ export function estimateSegmentConstructionCost(
   };
 }
 
+export function estimateSubstationConstructionCostYi(
+  position: GeoPoint,
+  cityCenter: GeoPoint,
+  tier: SubstationTier
+): {
+  totalYi: number;
+  landZoneLabel: string;
+  distFromCenterKm: number;
+} {
+  const spec = SUBSTATION_SPECS[tier];
+  const distKm = haversineDistanceMeters(position, cityCenter) / 1000;
+  let landMultiplier = 1.0;
+  let landZoneLabel = '常规城区用地';
+  if (distKm < 4.0) {
+    landMultiplier = 1.26;
+    landZoneLabel = '核心区地下变电站 (+26%)';
+  } else if (distKm > 10.5) {
+    landMultiplier = 0.82;
+    landZoneLabel = '外围低成本用地 (-18%)';
+  }
+  return {
+    totalYi: Number((spec.baseCostYi * landMultiplier).toFixed(2)),
+    landZoneLabel,
+    distFromCenterKm: Number(distKm.toFixed(1)),
+  };
+}
+
 export function estimateDepotConstructionCostYi(
   position: GeoPoint,
   cityCenter: GeoPoint,
@@ -736,6 +772,8 @@ export interface DailyFinanceReport {
   dailyTrainOpWan: number;
   /** 每日车辆段/停车场夜间收车整备维护费 (万元/日) */
   dailyDepotOpWan: number;
+  /** 每日主变电所供电运维费 (万元/日) */
+  dailySubstationOpWan: number;
   /** 每日运营总支出 (万元/日) */
   dailyTotalExpenseWan: number;
   /** 每日运营净收支 (万元/日) */
@@ -746,6 +784,7 @@ export interface DailyFinanceReport {
   atGradeKm: number;
   totalActiveTrains: number;
   totalDepotCount: number;
+  totalSubstationCount: number;
 }
 
 /** 24小时加权平均客流倍率（用于按模拟分钟平滑累计票务收入，保证全天积分等于日票务总收入） */
@@ -779,7 +818,8 @@ export function computeDailyFinanceReport(
   odEvaluation: NetworkOdEvaluation,
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
-  activeFaults?: SegmentFault[]
+  activeFaults?: SegmentFault[],
+  substations?: Record<string, MetroSubstation>
 ): DailyFinanceReport {
   let totalTrackKm = 0;
   let undergroundKm = 0;
@@ -797,6 +837,8 @@ export function computeDailyFinanceReport(
     const opRuns = getLineOperationalRuns(line, stations);
     const { rollingStockType } = resolveLineSpeedAndStock(line);
     const stockOpFactor = getRollingStockSpec(rollingStockType).dailyOpMultiplier;
+    const signalingSystem = resolveLineSignaling(line);
+    const driverCostFactor = SIGNALING_SPECS[signalingSystem].driverCostMultiplier;
     const peakTimings = computeLineSectionTimings(
       line,
       stations,
@@ -829,7 +871,8 @@ export function computeDailyFinanceReport(
       peakLineWeighted +=
         timing.fleetCount *
         formation.effectiveSpec.trainOpCostFactor *
-        stockOpFactor;
+        stockOpFactor *
+        driverCostFactor;
     }
 
     let offPeakLineWeighted = 0;
@@ -844,7 +887,8 @@ export function computeDailyFinanceReport(
       offPeakLineWeighted +=
         timing.fleetCount *
         formation.effectiveSpec.trainOpCostFactor *
-        stockOpFactor;
+        stockOpFactor *
+        driverCostFactor;
     }
 
     // 每日營運 18 小時中，早晚高峰合計 4 小時、平峰/低谷合計 14 小時
@@ -920,13 +964,20 @@ export function computeDailyFinanceReport(
       getStationPlatformLengthCars(st),
       formationLimitEnabled
     );
-    dailyStationOpWan += base * mult * carFactor;
+    const psdOp = st.hasPlatformScreenDoors ? PSD_DAILY_OP_WAN : 0;
+    dailyStationOpWan += base * mult * carFactor + psdOp;
   }
 
   let dailyDepotOpWan = 0;
   const depotList = depots ? Object.values(depots) : [];
   for (const depot of depotList) {
     dailyDepotOpWan += DEPOT_SPECS[depot.tier].dailyOpWan;
+  }
+
+  let dailySubstationOpWan = 0;
+  const substationList = substations ? Object.values(substations) : [];
+  for (const sub of substationList) {
+    dailySubstationOpWan += SUBSTATION_SPECS[sub.tier].dailyOpWan;
   }
 
   const dailyTrainOpWan = totalWeightedTrains * TRAIN_DISPATCH_WAN_PER_DAY;
@@ -937,7 +988,11 @@ export function computeDailyFinanceReport(
   const dailyTicketRevenueWan = (dailyRidership * avgFareYuan) / 10000;
 
   const dailyTotalExpenseWan =
-    dailyTrackMaintWan + dailyStationOpWan + dailyTrainOpWan + dailyDepotOpWan;
+    dailyTrackMaintWan +
+    dailyStationOpWan +
+    dailyTrainOpWan +
+    dailyDepotOpWan +
+    dailySubstationOpWan;
   const dailyNetWan = dailyTicketRevenueWan - dailyTotalExpenseWan;
 
   return {
@@ -949,6 +1004,7 @@ export function computeDailyFinanceReport(
     dailyStationOpWan,
     dailyTrainOpWan,
     dailyDepotOpWan,
+    dailySubstationOpWan,
     dailyTotalExpenseWan,
     dailyNetWan,
     totalTrackKm,
@@ -957,6 +1013,7 @@ export function computeDailyFinanceReport(
     atGradeKm,
     totalActiveTrains,
     totalDepotCount: depotList.length,
+    totalSubstationCount: substationList.length,
   };
 }
 

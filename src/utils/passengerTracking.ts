@@ -228,7 +228,11 @@ function findShortestMetroPath(args: {
         const rideMin =
           distM / Math.max(200, speedMPerMin) +
           0.55 +
-          (fault?.type === 'single-track-block' ? 2.4 : 0);
+          (fault?.type === 'single-track-block'
+            ? 2.4
+            : fault?.type === 'track-intrusion'
+            ? 2.9
+            : 0);
 
         const nodeA = `${a}::${line.id}`;
         const nodeB = `${b}::${line.id}`;

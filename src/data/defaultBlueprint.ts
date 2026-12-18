@@ -727,6 +727,7 @@ export const DEFAULT_REALISM_CONFIG = {
   peakTideFlow: true,
   formationPlatformLimit: true,
   todGrowthEnabled: true,
+  powerGridPenalty: true,
 };
 
 export function buildCityScopeOverlay(

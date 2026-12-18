@@ -97,6 +97,11 @@ const REALISM_TOGGLES: ReadonlyArray<{
     title: '城市 TOD 沿线繁荣度成长',
     subtitle: '随运营天数与换乘枢纽成型，沿线客流自然增长',
   },
+  {
+    key: 'powerGridPenalty',
+    title: '牵引供电负荷与超载降速',
+    subtitle: '监控主变电所 MW 负载，超载时触发牵引降功率限速',
+  },
 ];
 
 export const StartScreen: React.FC<StartScreenProps> = ({
@@ -444,6 +449,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                       peakTideFlow: true,
                       formationPlatformLimit: true,
                       todGrowthEnabled: true,
+                      powerGridPenalty: true,
                     })
                   }
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-sky-700 cursor-pointer"
