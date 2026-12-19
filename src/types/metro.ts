@@ -241,6 +241,8 @@ export interface LayerVisibility {
   todGlow: boolean;
 }
 
+export type MapCameraDimension = '2d' | '2.5d';
+
 export type EditorToolMode =
   | 'select'
   | 'build-station'

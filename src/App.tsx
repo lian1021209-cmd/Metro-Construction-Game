@@ -27,6 +27,7 @@ import type {
   EconomyMode,
   EditorToolMode,
   GeoPoint,
+  MapCameraDimension,
   RealismConfig,
   SegmentFault,
   SegmentOperationStatus,
@@ -138,11 +139,14 @@ export default function App() {
     viewport,
     mapRef,
     attachMap,
+    attachVectorMap,
+    setActiveCameraDimension,
     vectorCanvasGetterRef,
     attachVectorCanvas,
     syncFromMap,
     zoomIn,
     zoomOut,
+    panToLocation,
     flyToCity,
     flyToLocation,
   } = useViewport(cityPreset);
@@ -175,9 +179,16 @@ export default function App() {
     useState<SegmentOperationStatus>('operational');
   const [brushAlignment, setBrushAlignment] =
     useState<TrackAlignmentType>('underground');
+  const [cameraDimension, setCameraDimension] =
+    useState<MapCameraDimension>('2d');
+  const [reset25dCameraSignal, setReset25dCameraSignal] = useState(0);
   const [trackedPassenger, setTrackedPassenger] =
     useState<TrackedPassengerPlan | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveCameraDimension(cameraDimension);
+  }, [cameraDimension, setActiveCameraDimension]);
 
   useEffect(() => {
     if (customCity) {
@@ -258,7 +269,9 @@ export default function App() {
       else if (e.key === '4') setToolMode('erase');
       else if (e.key === '5') setToolMode('build-depot');
       else if (e.key === '6') setToolMode('build-substation');
-      else if (e.key === 'Escape') {
+      else if (e.key === 'v' || e.key === 'V') {
+        setCameraDimension((prev) => (prev === '2d' ? '2.5d' : '2d'));
+      } else if (e.key === 'Escape') {
         setToolMode((curr) => {
           if (curr !== 'select') return 'select';
           selectTarget(null);
@@ -499,13 +512,13 @@ export default function App() {
   };
 
   const handleFocusGeoPoint = (pt: GeoPoint) => {
-    mapRef.current?.panTo([pt.lat, pt.lng], { animate: true });
+    panToLocation(pt);
   };
 
   const handleFocusEventStation = (stationId: string) => {
     const st = stations[stationId];
     if (!st) return;
-    mapRef.current?.panTo([st.position.lat, st.position.lng], { animate: true });
+    panToLocation(st.position);
     selectTarget({ kind: 'station', stationId });
   };
 
@@ -513,13 +526,10 @@ export default function App() {
     const stA = stations[fault.fromId];
     const stB = stations[fault.toId];
     if (stA && stB) {
-      mapRef.current?.panTo(
-        [
-          (stA.position.lat + stB.position.lat) / 2,
-          (stA.position.lng + stB.position.lng) / 2,
-        ],
-        { animate: true }
-      );
+      panToLocation({
+        lat: (stA.position.lat + stB.position.lat) / 2,
+        lng: (stA.position.lng + stB.position.lng) / 2,
+      });
     }
     const line = lines.find((l) => l.id === fault.lineId);
     if (!line) return;
@@ -780,7 +790,10 @@ export default function App() {
           initialCenter={viewport.center}
           initialZoom={viewport.zoom}
           zoomLevel={viewport.zoom}
+          cameraDimension={cameraDimension}
+          reset25dCameraSignal={reset25dCameraSignal}
           onAttachMap={attachMap}
+          onAttachVectorMap={attachVectorMap}
           onAttachVectorCanvas={attachVectorCanvas}
           onSyncFromMap={syncFromMap}
           stations={stations}
@@ -848,6 +861,9 @@ export default function App() {
           economyMode={economyMode}
           instantBuild={economyMode !== 'business' && instantBuild}
           onToggleInstantBuild={handleToggleInstantBuild}
+          cameraDimension={cameraDimension}
+          onChangeCameraDimension={setCameraDimension}
+          onReset25dCamera={() => setReset25dCameraSignal((n) => n + 1)}
         />
       )}
 

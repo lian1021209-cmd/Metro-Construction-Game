@@ -1,47 +1,34 @@
-import React, { Component, useEffect, useMemo, useState } from 'react';
+import React, { Component, useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import {
-  BadgeCheck,
   Check,
-  ChevronDown,
-  ChevronUp,
-  Cloud,
-  CloudOff,
   Copy,
   FileJson2,
   FolderInput,
-  LogIn,
-  LogOut,
   MessageSquare,
+  RefreshCw,
   Send,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
-import { auth, googleProvider } from '../firebase';
 import type { MetroBlueprintSnapshot } from '../types/metro';
 import { serializeBlueprintToJson } from '../utils/blueprintShare';
 import {
-  appendFeedbackEntry,
-  createCloudFeedbackEntry,
-  deleteCloudFeedbackEntry,
-  deleteFeedbackEntry,
-  FEEDBACK_ADMIN_EMAIL,
+  appendLocalPendingFeedbackEntry,
+  copyTextSafely,
   FEEDBACK_CATEGORY_LABELS,
   FEEDBACK_LIMITS,
   type FeedbackCategory,
   type FeedbackEntry,
-  formatFeedbackCopyReport,
-  generateFeedbackDocId,
-  getDefaultFeedbackWebhookUrl,
-  loadFeedbackEntries,
-  saveFeedbackEntries,
-  submitFeedbackWebhook,
-  subscribeCloudFeedbackEntries,
+  fetchCloudFeedbackMessages,
+  formatFeedbackCopyText,
+  generateFeedbackId,
+  loadLocalPendingFeedbackEntries,
+  postCloudFeedbackMessage,
+  removeLocalPendingFeedbackEntry,
+  resolveFeedbackApiBase,
+  saveLocalPendingFeedbackEntries,
+  subscribeFirestoreFeedbackMessages,
 } from '../utils/feedbackStorage';
 
 interface FeedbackModalProps {
@@ -53,6 +40,8 @@ interface FeedbackModalProps {
 }
 
 const CATEGORY_TABS: FeedbackCategory[] = ['suggestion', 'bug', 'blueprint'];
+
+type CloudConnectionState = 'checking' | 'online' | 'offline';
 
 function formatShortTime(ms: number): string {
   const d = new Date(ms);
@@ -85,27 +74,27 @@ class FeedbackErrorBoundary extends Component<
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/30 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 text-slate-900 shadow-2xl space-y-3">
-            <h2 className="text-sm font-semibold">留言箱暂时无法连接云端</h2>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              请刷新页面或稍后再试；您的城市规划进度不受影响。
+          <div className="w-full max-w-md space-y-3 rounded-2xl border border-slate-200/90 bg-white/95 p-5 text-slate-900 shadow-2xl backdrop-blur-md">
+            <h2 className="text-sm font-semibold">留言箱載入發生異常</h2>
+            <p className="text-xs leading-relaxed text-slate-600">
+              請重新開啟留言箱或稍後再試；您的城市路線進度不會受到影響。
             </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => this.setState({ hasError: false })}
-                className="h-8 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="h-8 cursor-pointer rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                重试
+                重試
               </button>
               <button
                 type="button"
                 onClick={this.props.onClose}
-                className="h-8 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+                className="h-8 cursor-pointer rounded-lg bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800"
               >
-                关闭
+                關閉
               </button>
             </div>
           </div>
@@ -127,158 +116,170 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
   const [nickname, setNickname] = useState('');
   const [content, setContent] = useState('');
   const [blueprintCode, setBlueprintCode] = useState('');
-  const [webhookExpanded, setWebhookExpanded] = useState(false);
-  const [webhookUrl, setWebhookUrl] = useState(() =>
-    getDefaultFeedbackWebhookUrl()
-  );
   const [submitting, setSubmitting] = useState(false);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [authBusy, setAuthBusy] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const [cloudEntries, setCloudEntries] = useState<FeedbackEntry[]>([]);
-  const [localEntries, setLocalEntries] = useState<FeedbackEntry[]>(() =>
-    loadFeedbackEntries()
+  const [localPendingEntries, setLocalPendingEntries] = useState<FeedbackEntry[]>(
+    () => loadLocalPendingFeedbackEntries()
   );
-  const [cloudStatus, setCloudStatus] = useState<
-    'syncing' | 'connected' | 'fallback'
-  >('syncing');
+  const [cloudStatus, setCloudStatus] = useState<CloudConnectionState>('checking');
+  const [refreshing, setRefreshing] = useState(false);
 
-  const [lastSubmitted, setLastSubmitted] = useState<FeedbackEntry | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [statusBanner, setStatusBanner] = useState<{
+  const [offlineFallbackPrompt, setOfflineFallbackPrompt] = useState<{
+    entry: FeedbackEntry;
+    reason: string;
+  } | null>(null);
+  const [copiedFeedbackKey, setCopiedFeedbackKey] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{
     kind: 'ok' | 'info' | 'error';
     text: string;
   } | null>(null);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-      setAuthReady(true);
-      if (user?.displayName) {
-        setNickname((prev) => prev || user.displayName!.slice(0, 24));
+  const reconcilePendingWithCloud = useCallback((cloudList: FeedbackEntry[]) => {
+    const cloudIds = new Set(cloudList.map((item) => item.id));
+    setLocalPendingEntries((prev) => {
+      const filtered = prev.filter((item) => !cloudIds.has(item.id));
+      if (filtered.length !== prev.length) {
+        saveLocalPendingFeedbackEntries(filtered);
       }
+      return filtered;
     });
-    return unsubscribe;
   }, []);
+
+  const refreshCloudMessages = useCallback(
+    async (signal?: AbortSignal) => {
+      setCloudStatus('checking');
+      setRefreshing(true);
+      const result = await fetchCloudFeedbackMessages(signal);
+      if (signal?.aborted) return;
+
+      setRefreshing(false);
+      if (result.ok) {
+        setCloudEntries(result.entries);
+        setCloudStatus('online');
+        reconcilePendingWithCloud(result.entries);
+      } else {
+        setCloudStatus('offline');
+      }
+    },
+    [reconcilePendingWithCloud]
+  );
 
   useEffect(() => {
     if (!open) return;
-    setLocalEntries(loadFeedbackEntries());
-    setStatusBanner(null);
-    setCopiedId(null);
+    setLocalPendingEntries(loadLocalPendingFeedbackEntries());
+    setStatusNotice(null);
+    setOfflineFallbackPrompt(null);
+    setCopiedFeedbackKey(null);
+
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, open]);
 
-  useEffect(() => {
-    if (!open || !authReady) return;
-    setCloudStatus('syncing');
-    const unsubscribe = subscribeCloudFeedbackEntries(
-      (entries) => {
+    const hasCustomRestApi = Boolean(resolveFeedbackApiBase());
+    if (hasCustomRestApi) {
+      const controller = new AbortController();
+      void refreshCloudMessages(controller.signal);
+      return () => {
+        controller.abort();
+        window.removeEventListener('keydown', onKey);
+      };
+    }
+
+    // 預設使用內建 Firebase Firestore 即時雲端同步（含 5 秒逾時自動降級）
+    setCloudStatus('checking');
+    setRefreshing(true);
+    const unsubscribe = subscribeFirestoreFeedbackMessages({
+      onSynced: (entries, fromServer) => {
         setCloudEntries(entries);
-        setCloudStatus('connected');
+        if (fromServer) {
+          setCloudStatus('online');
+          setRefreshing(false);
+          reconcilePendingWithCloud(entries);
+        }
       },
-      () => {
-        setCloudStatus('fallback');
-      }
-    );
-    return unsubscribe;
-  }, [open, authReady]);
+      onOfflineFallback: () => {
+        setCloudStatus('offline');
+        setRefreshing(false);
+      },
+    });
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose, open, reconcilePendingWithCloud, refreshCloudMessages]);
 
   const entries = useMemo(() => {
-    const seenIds = new Set(cloudEntries.map((item) => item.id));
-    const localOnly = localEntries.filter((item) => !seenIds.has(item.id));
-    return [...cloudEntries, ...localOnly].sort(
+    const cloudIds = new Set(cloudEntries.map((item) => item.id));
+    const pendingOnly = localPendingEntries.filter(
+      (item) => !cloudIds.has(item.id)
+    );
+    return [...pendingOnly, ...cloudEntries].sort(
       (a, b) => b.createdAt - a.createdAt
     );
-  }, [cloudEntries, localEntries]);
-
-  const hasLocalOnlyEntries = useMemo(
-    () =>
-      localEntries.some(
-        (localItem) => !cloudEntries.some((c) => c.id === localItem.id)
-      ),
-    [cloudEntries, localEntries]
-  );
-
-  const isAdminUser = Boolean(
-    currentUser?.emailVerified &&
-      currentUser.email?.toLowerCase() === FEEDBACK_ADMIN_EMAIL
-  );
+  }, [cloudEntries, localPendingEntries]);
 
   if (!open) return null;
 
-  const handleGoogleSignIn = async () => {
-    if (authBusy) return;
-    setAuthBusy(true);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user.displayName && !nickname.trim()) {
-        setNickname(cred.user.displayName.slice(0, 24));
-      }
-      setStatusBanner({
-        kind: 'ok',
-        text: `已使用 ${cred.user.displayName || cred.user.email || 'Google 账号'} 登录，后续留言将附带认证徽章并可管理删除。`,
-      });
-    } catch {
-      setStatusBanner({
-        kind: 'info',
-        text: '已取消账号登录，您仍可直接免登录浏览与发布全服留言。',
-      });
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    if (authBusy) return;
-    setAuthBusy(true);
-    try {
-      await signOut(auth);
-      setStatusBanner({
-        kind: 'info',
-        text: '已退出账号登录，留言箱仍保持全服实时同步。',
-      });
-    } finally {
-      setAuthBusy(false);
-    }
+  const markCopied = (key: string) => {
+    setCopiedFeedbackKey(key);
+    window.setTimeout(() => {
+      setCopiedFeedbackKey((curr) => (curr === key ? null : curr));
+    }, 2200);
   };
 
   const handleAttachCurrentBlueprint = () => {
     const compact = serializeBlueprintToJson(exportSnapshot(), false);
     if (compact.length > FEEDBACK_LIMITS.blueprintMax) {
-      setStatusBanner({
+      setStatusNotice({
         kind: 'error',
-        text: `当前路网 JSON 长度（${compact.length} 字符）超过云端单条 ${FEEDBACK_LIMITS.blueprintMax} 字符限制，请先精简后再附带。`,
+        text: `目前路網藍圖長度（${compact.length} 字元）超過上限 ${FEEDBACK_LIMITS.blueprintMax} 字元，請精簡後再附帶。`,
       });
       return;
     }
     setBlueprintCode(compact);
-    setStatusBanner({
+    setStatusNotice({
       kind: 'ok',
-      text: '已自动填入当前路网 JSON 蓝图代码。',
+      text: '已填入目前城市的路網藍圖代碼。',
     });
   };
 
-  const handleCopyReport = async (entry: FeedbackEntry) => {
-    const report = formatFeedbackCopyReport(entry);
-    try {
-      await navigator.clipboard.writeText(report);
-      setCopiedId(entry.id);
-      setStatusBanner({
+  const handleCopyFullMessageText = async (
+    entry: FeedbackEntry,
+    keyOverride?: string
+  ) => {
+    const copyText = formatFeedbackCopyText(entry);
+    const copied = await copyTextSafely(copyText);
+    if (copied) {
+      markCopied(keyOverride ?? `msg:${entry.id}`);
+      setStatusNotice({
         kind: 'ok',
-        text: '留言报告已复制到剪贴板，可直接粘贴发送给作者或分享至社群。',
+        text: '已複製完整留言文字，可直接貼至 QQ 群、微信或 B 站評論區給作者。',
       });
-      window.setTimeout(() => setCopiedId(null), 2000);
-    } catch {
-      setStatusBanner({
+    } else {
+      setStatusNotice({
         kind: 'error',
-        text: '当前环境受剪贴板权限限制，请手动展开复制内容。',
+        text: '瀏覽器限制剪貼簿讀取，請手動選取留言內容複製。',
+      });
+    }
+  };
+
+  const handleCopyBlueprintCode = async (entry: FeedbackEntry) => {
+    if (!entry.blueprintCode) return;
+    const copied = await copyTextSafely(entry.blueprintCode);
+    if (copied) {
+      markCopied(`bp:${entry.id}`);
+      setStatusNotice({
+        kind: 'ok',
+        text: '藍圖代碼已複製到剪貼簿，可在「藍圖導入」中直接貼上使用。',
+      });
+    } else {
+      setStatusNotice({
+        kind: 'error',
+        text: '無法寫入剪貼簿，請確認瀏覽器權限設定。',
       });
     }
   };
@@ -289,9 +290,9 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
     if (res.ok) {
       onClose();
     } else {
-      setStatusBanner({
+      setStatusNotice({
         kind: 'error',
-        text: res.error || '该蓝图代码格式异常，无法直接导入。',
+        text: res.error || '藍圖代碼格式無法解析，請確認完整性。',
       });
     }
   };
@@ -299,13 +300,14 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+
     const trimmedContent = content.trim();
     const trimmedBlueprint = blueprintCode.trim();
 
     if (!trimmedContent && !(category === 'blueprint' && trimmedBlueprint)) {
-      setStatusBanner({
+      setStatusNotice({
         kind: 'error',
-        text: '请填写留言内容，或在蓝图分享模式下填入蓝图代码。',
+        text: '請填寫留言內容，或在藍圖分享模式下貼入藍圖代碼。',
       });
       return;
     }
@@ -314,91 +316,82 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
       category === 'blueprint' &&
       trimmedBlueprint.length > FEEDBACK_LIMITS.blueprintMax
     ) {
-      setStatusBanner({
+      setStatusNotice({
         kind: 'error',
-        text: `蓝图代码超过 ${FEEDBACK_LIMITS.blueprintMax} 字符上限，请精简后再发布。`,
+        text: `藍圖代碼超過 ${FEEDBACK_LIMITS.blueprintMax} 字元上限，請精簡後再送出。`,
       });
       return;
     }
 
     setSubmitting(true);
+    setOfflineFallbackPrompt(null);
+
     try {
-      const docId = generateFeedbackDocId();
-      const resolvedNickname = (nickname.trim() || '匿名规划师').slice(
+      const id = generateFeedbackId();
+      const createdAt = Date.now();
+      const resolvedNickname = (nickname.trim() || '匿名規劃師').slice(
         0,
         FEEDBACK_LIMITS.nicknameMax
       );
       const resolvedContent = (
         trimmedContent ||
-        `分享 ${cityLabel} 轨道交通蓝图方案（共 ${exportSnapshot().lines.length} 条线路）。`
+        `分享 ${cityLabel} 軌道交通藍圖方案（共 ${exportSnapshot().lines.length} 條路線）。`
       ).slice(0, FEEDBACK_LIMITS.contentMax);
       const resolvedBlueprint =
         category === 'blueprint' && trimmedBlueprint ? trimmedBlueprint : '';
       const resolvedCity = cityLabel.slice(0, FEEDBACK_LIMITS.cityLabelMax);
 
-      let cloudSavedEntry: FeedbackEntry | null = null;
-      let cloudFailed = false;
-      try {
-        cloudSavedEntry = await createCloudFeedbackEntry({
-          id: docId,
-          category,
-          nickname: resolvedNickname,
-          content: resolvedContent,
-          blueprintCode: resolvedBlueprint,
-          cityLabel: resolvedCity,
-        });
-      } catch {
-        cloudFailed = true;
-      }
-
-      const baseEntry: FeedbackEntry = cloudSavedEntry ?? {
-        id: docId,
+      const postResult = await postCloudFeedbackMessage({
+        id,
         category,
         nickname: resolvedNickname,
         content: resolvedContent,
-        ...(resolvedBlueprint ? { blueprintCode: resolvedBlueprint } : {}),
-        ...(resolvedCity ? { cityLabel: resolvedCity } : {}),
-        createdAt: Date.now(),
-        deliveryStatus: 'local-only',
-        source: 'local',
-      };
+        blueprintCode: resolvedBlueprint,
+        cityLabel: resolvedCity,
+        createdAt,
+      });
 
-      const webhookResult = await submitFeedbackWebhook(baseEntry, webhookUrl);
-
-      if (cloudSavedEntry) {
-        setLastSubmitted(cloudSavedEntry);
+      if (postResult.ok) {
+        setCloudStatus('online');
         setContent('');
         if (category === 'blueprint') {
           setBlueprintCode('');
         }
-        setStatusBanner({
+        setStatusNotice({
           kind: 'ok',
-          text: webhookResult.sent
-            ? '已发布至全服云端留言箱（所有访客立即可见），并已同步推送至外部接口。'
-            : '已发布至全服云端留言箱，其他设备与 IP 的玩家均可即时查看！',
+          text: '留言已送出並同步至雲端留言板，所有玩家皆可即時查看。',
         });
+        if (resolveFeedbackApiBase()) {
+          await refreshCloudMessages();
+        }
       } else {
-        const fallbackEntry: FeedbackEntry = {
-          ...baseEntry,
-          deliveryStatus: webhookResult.sent
-            ? 'webhook-sent'
-            : webhookUrl.trim()
-            ? 'webhook-fallback'
-            : 'local-only',
+        const pendingEntry: FeedbackEntry = {
+          id,
+          category,
+          nickname: resolvedNickname,
+          content: resolvedContent,
+          ...(resolvedBlueprint ? { blueprintCode: resolvedBlueprint } : {}),
+          ...(resolvedCity ? { cityLabel: resolvedCity } : {}),
+          createdAt,
+          deliveryStatus: 'local-pending',
           source: 'local',
         };
-        const nextLocal = appendFeedbackEntry(fallbackEntry);
-        setLocalEntries(nextLocal);
-        setLastSubmitted(fallbackEntry);
+        const nextPending = appendLocalPendingFeedbackEntry(pendingEntry);
+        setLocalPendingEntries(nextPending);
+        setCloudStatus('offline');
         setContent('');
         if (category === 'blueprint') {
           setBlueprintCode('');
         }
-        setStatusBanner({
-          kind: cloudFailed ? 'info' : 'ok',
-          text: webhookResult.sent
-            ? '云端同步受限，已推送至外部接口并暂存本地留言板。'
-            : '当前网络暂无法连接云端，已暂存至本地留言板（可一键复制报告）。',
+        setOfflineFallbackPrompt({
+          entry: pendingEntry,
+          reason:
+            postResult.reason ||
+            '目前無法連線至雲端伺服器，留言已自動保存至本機待發清單。',
+        });
+        setStatusNotice({
+          kind: 'info',
+          text: '雲端連線逾時或網路受限，留言已保存在本機待發清單；您可一鍵複製留言文字發送給作者。',
         });
       }
     } finally {
@@ -406,165 +399,167 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
     }
   };
 
-  const handleDelete = async (entry: FeedbackEntry) => {
-    if (entry.source === 'cloud') {
-      if (deletingId) return;
-      setDeletingId(entry.id);
-      try {
-        await deleteCloudFeedbackEntry(entry.id);
-        if (lastSubmitted?.id === entry.id) setLastSubmitted(null);
-        setStatusBanner({
-          kind: 'info',
-          text: '已从全服留言箱移除该条留言。',
+  const handleRetryPending = async (entry: FeedbackEntry) => {
+    if (retryingId) return;
+    setRetryingId(entry.id);
+    try {
+      const res = await postCloudFeedbackMessage({
+        id: entry.id,
+        category: entry.category,
+        nickname: entry.nickname,
+        content: entry.content,
+        blueprintCode: entry.blueprintCode,
+        cityLabel: entry.cityLabel,
+        createdAt: entry.createdAt,
+      });
+      if (res.ok) {
+        const remaining = removeLocalPendingFeedbackEntry(entry.id);
+        setLocalPendingEntries(remaining);
+        setCloudStatus('online');
+        setOfflineFallbackPrompt((prev) =>
+          prev?.entry.id === entry.id ? null : prev
+        );
+        setStatusNotice({
+          kind: 'ok',
+          text: '待發留言已成功同步至雲端共享留言板！',
         });
-      } catch {
-        setStatusBanner({
-          kind: 'error',
-          text: '无权删除他人的云端留言（仅作者本人或管理员可删除）。',
+        if (resolveFeedbackApiBase()) {
+          await refreshCloudMessages();
+        }
+      } else {
+        setCloudStatus('offline');
+        setOfflineFallbackPrompt({
+          entry,
+          reason: res.reason || '雲端仍無法連線，留言持續保留於本機待發清單。',
         });
-      } finally {
-        setDeletingId(null);
       }
-      return;
+    } finally {
+      setRetryingId(null);
     }
-
-    const next = deleteFeedbackEntry(entry.id);
-    setLocalEntries(next);
-    if (lastSubmitted?.id === entry.id) setLastSubmitted(null);
   };
 
-  const handleClearLocalOnly = () => {
-    const cloudIds = new Set(cloudEntries.map((e) => e.id));
-    const remaining = localEntries.filter((e) => cloudIds.has(e.id));
-    saveFeedbackEntries(remaining);
-    setLocalEntries(remaining);
-    setLastSubmitted(null);
+  const handleDeleteLocalPending = (entryId: string) => {
+    const next = removeLocalPendingFeedbackEntry(entryId);
+    setLocalPendingEntries(next);
+    if (offlineFallbackPrompt?.entry.id === entryId) {
+      setOfflineFallbackPrompt(null);
+    }
+  };
+
+  const handleClearAllLocalPending = () => {
+    saveLocalPendingFeedbackEntries([]);
+    setLocalPendingEntries([]);
+    setOfflineFallbackPrompt(null);
   };
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="玩家留言箱与蓝图意见箱"
-      className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs"
+      aria-label="MetroForge 玩家留言箱"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-900/28 p-4 backdrop-blur-xs"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white/96 text-slate-900 shadow-2xl backdrop-blur-md">
-        {/* 头部 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <MessageSquare className="h-4 w-4 text-emerald-600 shrink-0" />
-            <h2 className="text-sm font-semibold tracking-wide text-slate-900 truncate">
-              全服玩家留言箱（跨设备 / 跨 IP 共享可见）
+      <div
+        className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-200/90 text-slate-900 shadow-2xl"
+        style={{
+          backgroundColor: 'rgba(255, 255, 255, 0.9)',
+          backdropFilter: 'blur(14px)',
+          WebkitBackdropFilter: 'blur(14px)',
+        }}
+      >
+        {/* 頂部標題欄 */}
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200/80 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <MessageSquare className="h-4 w-4 shrink-0 text-slate-700" />
+            <h2 className="truncate text-sm font-semibold tracking-wide text-slate-900">
+              玩家留言與藍圖交流箱
             </h2>
-            <span
-              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium shrink-0 ${
-                cloudStatus === 'connected'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                  : cloudStatus === 'syncing'
-                  ? 'border-sky-200 bg-sky-50 text-sky-700'
-                  : 'border-amber-200 bg-amber-50 text-amber-800'
-              }`}
-            >
-              {cloudStatus === 'connected' ? (
-                <Cloud className="h-3 w-3" />
-              ) : cloudStatus === 'syncing' ? (
-                <Cloud className="h-3 w-3 animate-pulse" />
-              ) : (
-                <CloudOff className="h-3 w-3" />
-              )}
-              {cloudStatus === 'connected'
-                ? '云端实时同步'
-                : cloudStatus === 'syncing'
-                ? '同步中…'
-                : '本地兼容模式'}
-            </span>
           </div>
 
-          <div className="flex items-center gap-2">
-            {currentUser ? (
-              <div className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] text-slate-700">
-                <BadgeCheck className="h-3.5 w-3.5 text-sky-600 shrink-0" />
-                <span className="max-w-[140px] truncate">
-                  {currentUser.displayName || currentUser.email}
-                </span>
-                {isAdminUser && (
-                  <span className="rounded bg-sky-100 px-1 py-0.2 text-[9px] font-semibold text-sky-700">
-                    管理员
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleSignOut()}
-                  disabled={authBusy}
-                  aria-label="退出登录"
-                  className="ml-1 inline-flex items-center gap-0.5 text-slate-500 hover:text-slate-900 cursor-pointer"
-                >
-                  <LogOut className="h-3 w-3" />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignIn()}
-                disabled={authBusy}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-sky-300 hover:text-sky-700 cursor-pointer whitespace-nowrap"
-              >
-                <LogIn className="h-3 w-3" />
-                Google 登录管理
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭留言箱"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="關閉留言箱"
+            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
-        {statusBanner && (
-          <div
-            className={`flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2 text-xs ${
-              statusBanner.kind === 'ok'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                : statusBanner.kind === 'error'
-                ? 'border-rose-200 bg-rose-50 text-rose-800'
-                : 'border-sky-200 bg-sky-50 text-sky-900'
-            }`}
-          >
-            <span>{statusBanner.text}</span>
-            {lastSubmitted && (
+        {/* 離線降級保護彈出提示（支援一鍵複製留言文字貼至 QQ 群 / 微信 / B 站） */}
+        {offlineFallbackPrompt && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200/90 bg-amber-50/90 px-5 py-3 text-xs text-amber-950">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <p className="font-semibold">
+                已自動保存至本機待發清單（不會卡死或遺失）
+              </p>
+              <p className="text-[11px] leading-relaxed text-amber-800">
+                {offlineFallbackPrompt.reason}{' '}
+                可點擊右側按鈕直接複製完整留言文字，貼到 QQ 群、微信或 B
+                站評論區給作者。
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleCopyReport(lastSubmitted)}
-                className="inline-flex h-7 items-center gap-1 rounded border border-sky-300 bg-white px-2.5 text-[11px] font-semibold text-sky-700 transition-colors hover:bg-sky-50 whitespace-nowrap cursor-pointer"
+                onClick={() =>
+                  void handleCopyFullMessageText(
+                    offlineFallbackPrompt.entry,
+                    `popup:${offlineFallbackPrompt.entry.id}`
+                  )
+                }
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 whitespace-nowrap"
               >
-                {copiedId === lastSubmitted.id ? (
-                  <Check className="h-3 w-3 text-emerald-600" />
+                {copiedFeedbackKey ===
+                `popup:${offlineFallbackPrompt.entry.id}` ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
-                  <Copy className="h-3 w-3" />
+                  <Copy className="h-3.5 w-3.5" />
                 )}
-                {copiedId === lastSubmitted.id ? '已复制报告' : '一键复制留言报告'}
+                {copiedFeedbackKey ===
+                `popup:${offlineFallbackPrompt.entry.id}`
+                  ? '已複製留言文字'
+                  : '一鍵複製留言文字'}
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setOfflineFallbackPrompt(null)}
+                aria-label="關閉提示"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-amber-300/80 bg-white/80 text-amber-800 hover:bg-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
-        {/* 主体双栏 */}
-        <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto px-5 py-4 md:grid-cols-12">
-          {/* 左：提交表单 */}
+        {/* 一般操作提示條 */}
+        {statusNotice && !offlineFallbackPrompt && (
+          <div
+            className={`border-b px-5 py-2 text-xs ${
+              statusNotice.kind === 'ok'
+                ? 'border-emerald-200/80 bg-emerald-50/85 text-emerald-800'
+                : statusNotice.kind === 'error'
+                ? 'border-rose-200/80 bg-rose-50/85 text-rose-800'
+                : 'border-slate-200/80 bg-slate-50/85 text-slate-700'
+            }`}
+          >
+            {statusNotice.text}
+          </div>
+        )}
+
+        {/* 主體雙欄 */}
+        <div className="grid flex-1 grid-cols-1 gap-6 overflow-y-auto px-5 py-4 md:grid-cols-12">
+          {/* 左欄：發送留言表單 */}
           <form onSubmit={handleSubmit} className="space-y-3.5 md:col-span-5">
             <div>
               <span className="mb-1.5 block text-xs font-medium text-slate-500">
-                留言类型
+                留言類型
               </span>
-              <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/80 bg-slate-100 p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200/90 bg-slate-100/80 p-1">
                 {CATEGORY_TABS.map((tab) => {
                   const active = category === tab;
                   return (
@@ -572,7 +567,7 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
                       key={tab}
                       type="button"
                       onClick={() => setCategory(tab)}
-                      className={`h-7 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                      className={`h-7 cursor-pointer rounded-md px-2 text-xs font-medium transition-colors whitespace-nowrap ${
                         active
                           ? 'bg-white text-slate-900 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -590,7 +585,7 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
                 htmlFor="feedback-nickname"
                 className="mb-1.5 block text-xs font-medium text-slate-500"
               >
-                玩家昵称（选填，全服公开显示）
+                玩家暱稱（選填）
               </label>
               <input
                 id="feedback-nickname"
@@ -598,8 +593,8 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
                 maxLength={FEEDBACK_LIMITS.nicknameMax}
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
-                placeholder="例如：申城线网规划师"
-                className="h-8 w-full rounded-md border border-slate-300 bg-white px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                placeholder="例如：申城線網規劃師"
+                className="h-9 w-full rounded-lg border border-slate-200 bg-white/90 px-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
               />
             </div>
 
@@ -608,135 +603,148 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
                 htmlFor="feedback-content"
                 className="mb-1.5 block text-xs font-medium text-slate-500"
               >
-                意见描述 / 蓝图简介
+                留言內容
               </label>
               <textarea
                 id="feedback-content"
-                rows={4}
+                rows={5}
                 maxLength={FEEDBACK_LIMITS.contentMax}
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 placeholder={
                   category === 'bug'
-                    ? '请描述触发 Bug 的操作步骤、当前城市或线路状况…'
+                    ? '請描述遇到的問題、操作步驟與當時的城市狀況…'
                     : category === 'blueprint'
-                    ? '介绍一下你的城市线网亮点（例如：双环放射+快慢车通勤架构）…'
-                    : '欢迎提出新功能建议、真实城市参数优化或游玩手感反馈…'
+                    ? '介紹這份地鐵藍圖的路線設計巧思或客流亮點…'
+                    : '歡迎分享功能建議、手感回饋或希望新增的城市底圖…'
                 }
-                className="w-full resize-none rounded-md border border-slate-300 bg-white p-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
+                className="w-full resize-none rounded-lg border border-slate-200 bg-white/90 p-3 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
               />
             </div>
 
             {category === 'blueprint' && (
-              <div className="space-y-1.5 rounded-md border border-slate-200 bg-slate-50/80 p-2.5">
+              <div className="space-y-2 rounded-lg border border-slate-200/90 bg-slate-50/80 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-slate-600">
-                    附带蓝图 JSON 代码
+                    附帶藍圖代碼（選填）
                   </span>
                   <button
                     type="button"
                     onClick={handleAttachCurrentBlueprint}
-                    className="inline-flex items-center gap-1 rounded border border-sky-300 bg-white px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-50 cursor-pointer whitespace-nowrap"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:text-slate-900 whitespace-nowrap"
                   >
                     <FileJson2 className="h-3 w-3" />
-                    填入当前路网代码
+                    填入目前路網代碼
                   </button>
                 </div>
                 <textarea
                   rows={3}
                   value={blueprintCode}
                   onChange={(e) => setBlueprintCode(e.target.value)}
-                  placeholder="点击右上方「填入当前路网代码」，或粘贴你想分享的蓝图 JSON…"
-                  className="font-mono-tabular w-full resize-none rounded border border-slate-200 bg-white p-2 text-[10px] leading-relaxed text-slate-700 focus:border-sky-500 focus:outline-none"
+                  placeholder="點擊右上方按鈕自動填入，或貼入要分享的藍圖 JSON 代碼…"
+                  className="font-mono-tabular w-full resize-none rounded-md border border-slate-200 bg-white p-2 text-[10px] leading-relaxed text-slate-700 focus:border-slate-500 focus:outline-none"
                 />
               </div>
             )}
 
-            <div className="rounded-md border border-slate-200/80 bg-slate-50/70 px-3 py-2">
-              <button
-                type="button"
-                onClick={() => setWebhookExpanded((v) => !v)}
-                className="flex w-full items-center justify-between text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-              >
-                <span>可选：额外 Webhook / API 推送接口</span>
-                {webhookExpanded ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
-              {webhookExpanded && (
-                <div className="mt-2 space-y-1.5">
-                  <input
-                    type="url"
-                    value={webhookUrl}
-                    onChange={(e) => setWebhookUrl(e.target.value)}
-                    placeholder="https://example.com/api/metroforge-feedback（可留空）"
-                    className="font-mono-tabular h-8 w-full rounded border border-slate-300 bg-white px-2.5 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
-                  />
-                  <p className="text-[10px] leading-relaxed text-slate-500">
-                    无论是否填写外部接口，留言都会优先同步至全服云端留言墙，所有访客均可看到。
-                  </p>
-                </div>
-              )}
-            </div>
-
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-md bg-sky-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-sky-500 disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-wait disabled:opacity-60 whitespace-nowrap"
             >
               <Send className="h-3.5 w-3.5" />
-              {submitting ? '正在发布至全服…' : '发布至全服留言箱'}
+              {submitting ? '傳送中（最多 5 秒）…' : '送出留言'}
             </button>
           </form>
 
-          {/* 右：全服云端留言墙 */}
-          <section className="flex flex-col space-y-2.5 md:col-span-7">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-900">
-                全服玩家留言墙（{entries.length}）
-              </span>
-              {hasLocalOnlyEntries && (
+          {/* 右欄：共享留言列表 */}
+          <section className="flex flex-col space-y-3 md:col-span-7">
+            {/* 列表頂部：明確連線狀態標示 + 操作按鈕 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/75 px-3 py-2">
+              <div className="flex items-center gap-2.5">
+                {cloudStatus === 'online' ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                    <span aria-hidden="true" className="text-[11px] leading-none">
+                      ●
+                    </span>
+                    雲端同步中
+                  </span>
+                ) : cloudStatus === 'checking' ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700">
+                    <span
+                      aria-hidden="true"
+                      className="animate-pulse text-[11px] leading-none"
+                    >
+                      ●
+                    </span>
+                    正在連接雲端…
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                    <span
+                      aria-hidden="true"
+                      className="text-[11px] leading-none text-slate-500"
+                    >
+                      ○
+                    </span>
+                    離線模式（僅本機可見）
+                  </span>
+                )}
+                <span className="text-[11px] text-slate-400">
+                  共 {entries.length} 則
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {localPendingEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearAllLocalPending}
+                    className="cursor-pointer text-[11px] text-slate-500 transition-colors hover:text-rose-600 whitespace-nowrap"
+                  >
+                    清空本機待發（{localPendingEntries.length}）
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleClearLocalOnly}
-                  className="text-[11px] text-slate-500 hover:text-rose-600 cursor-pointer"
+                  onClick={() => void refreshCloudMessages()}
+                  disabled={refreshing}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:text-slate-900 disabled:opacity-50 whitespace-nowrap"
                 >
-                  清空本地缓存
+                  <RefreshCw
+                    className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`}
+                  />
+                  重新整理
                 </button>
-              )}
+              </div>
             </div>
 
             {entries.length === 0 ? (
-              <div className="flex flex-1 min-h-[260px] flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-slate-50/70 p-4 text-center text-xs text-slate-500">
-                <p>
-                  {cloudStatus === 'syncing'
-                    ? '正在从云端加载全服玩家留言…'
-                    : '暂无留言记录，快来抢沙发！'}
+              <div className="flex min-h-[260px] flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-slate-300/80 bg-slate-50/60 p-5 text-center text-xs text-slate-500">
+                <p className="font-medium text-slate-600">
+                  {cloudStatus === 'checking'
+                    ? '正在向雲端讀取公開留言（逾時 5 秒將自動切換離線模式）…'
+                    : '目前尚無留言紀錄'}
                 </p>
-                <p className="mt-1 text-[11px] text-slate-400">
-                  所有访客发布的建议、Bug 回报与城市蓝图都会在这里跨设备实时共享展示。
+                <p className="mt-1.5 max-w-sm text-[11px] leading-relaxed text-slate-400">
+                  {cloudStatus === 'online'
+                    ? '歡迎留下你的第一則建議、問題回報或城市路網藍圖！'
+                    : '目前處於離線模式，送出的留言會安全保存於本機待發清單，並可一鍵複製文字傳給作者。'}
                 </p>
               </div>
             ) : (
               <div className="max-h-[440px] flex-1 space-y-2.5 overflow-y-auto pr-1">
                 {entries.map((entry) => {
-                  const canDelete =
-                    entry.source === 'local' ||
-                    (Boolean(currentUser?.emailVerified) &&
-                      (isAdminUser ||
-                        (Boolean(entry.authorUid) &&
-                          entry.authorUid === currentUser?.uid)));
+                  const isPendingLocal = entry.source === 'local';
                   return (
-                    <div
+                    <article
                       key={entry.id}
-                      className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 space-y-2"
+                      className="space-y-2 rounded-xl border border-slate-200/90 bg-white/85 p-3.5 shadow-2xs"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex min-w-0 items-center gap-2">
                           <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
                               entry.category === 'bug'
                                 ? 'border-rose-200 bg-rose-50 text-rose-700'
                                 : entry.category === 'blueprint'
@@ -746,81 +754,107 @@ const FeedbackModalInner: React.FC<FeedbackModalProps> = ({
                           >
                             {FEEDBACK_CATEGORY_LABELS[entry.category]}
                           </span>
-                          <span className="text-xs font-semibold text-slate-800 truncate">
+                          <span className="truncate text-xs font-semibold text-slate-800">
                             {entry.nickname}
                           </span>
-                          {entry.authorVerified && (
-                            <BadgeCheck
-                              aria-label="已验证账号"
-                              className="h-3.5 w-3.5 text-sky-600 shrink-0"
-                            />
-                          )}
                           {entry.cityLabel && (
-                            <span className="text-[10px] text-slate-500 shrink-0">
+                            <span className="shrink-0 text-[10px] text-slate-400">
                               · {entry.cityLabel}
                             </span>
                           )}
                         </div>
-                        <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0">
+                        <span className="font-mono-tabular shrink-0 text-[10px] text-slate-400">
                           {formatShortTime(entry.createdAt)}
                         </span>
                       </div>
 
-                      <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-700 break-words">
+                      <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-700">
                         {entry.content}
                       </p>
 
                       {entry.blueprintCode && (
-                        <div className="font-mono-tabular rounded border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-500 truncate">
-                          蓝图代码：{entry.blueprintCode}
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50/90 px-2.5 py-1.5">
+                          <span className="font-mono-tabular min-w-0 flex-1 truncate text-[10px] text-slate-500">
+                            藍圖代碼：{entry.blueprintCode}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyBlueprintCode(entry)}
+                            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[10px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:text-slate-900 whitespace-nowrap"
+                          >
+                            {copiedFeedbackKey === `bp:${entry.id}` ? (
+                              <Check className="h-3 w-3 text-emerald-600" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            {copiedFeedbackKey === `bp:${entry.id}`
+                              ? '已複製代碼'
+                              : '複製藍圖代碼'}
+                          </button>
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2">
                         <span className="text-[10px] text-slate-400">
-                          {entry.source === 'cloud'
-                            ? '全服云端可见'
-                            : entry.deliveryStatus === 'webhook-sent'
-                            ? '已推送至外部接口 + 本地暂存'
-                            : '本地暂存（未上传云端）'}
+                          {isPendingLocal
+                            ? '○ 本機待發（僅自己可見）'
+                            : '● 已同步至雲端公開留言板'}
                         </span>
+
                         <div className="flex items-center gap-1.5">
                           {entry.blueprintCode && onImportJson && (
                             <button
                               type="button"
                               onClick={() => handleImportSharedBlueprint(entry)}
-                              className="inline-flex h-6 items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 cursor-pointer whitespace-nowrap"
+                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-100 whitespace-nowrap"
                             >
                               <FolderInput className="h-3 w-3" />
-                              导入蓝图
+                              匯入藍圖
                             </button>
                           )}
+
+                          {isPendingLocal && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRetryPending(entry)}
+                              disabled={retryingId === entry.id}
+                              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2 text-[10px] font-medium text-sky-700 transition-colors hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <UploadCloud className="h-3 w-3" />
+                              {retryingId === entry.id ? '重傳中…' : '重試同步'}
+                            </button>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => void handleCopyReport(entry)}
-                            className="inline-flex h-6 items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[10px] font-medium text-slate-700 hover:border-sky-300 hover:text-sky-700 cursor-pointer whitespace-nowrap"
+                            onClick={() =>
+                              void handleCopyFullMessageText(entry)
+                            }
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[10px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:text-slate-900 whitespace-nowrap"
                           >
-                            {copiedId === entry.id ? (
+                            {copiedFeedbackKey === `msg:${entry.id}` ? (
                               <Check className="h-3 w-3 text-emerald-600" />
                             ) : (
                               <Copy className="h-3 w-3" />
                             )}
-                            {copiedId === entry.id ? '已复制' : '一键复制'}
+                            {copiedFeedbackKey === `msg:${entry.id}`
+                              ? '已複製留言'
+                              : '複製留言文字'}
                           </button>
-                          {canDelete && (
+
+                          {isPendingLocal && (
                             <button
                               type="button"
-                              onClick={() => void handleDelete(entry)}
-                              disabled={deletingId === entry.id}
-                              aria-label="删除此留言"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded border border-rose-200 bg-white text-rose-500 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                              onClick={() => handleDeleteLocalPending(entry.id)}
+                              aria-label="刪除本機待發留言"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-rose-200 bg-white text-rose-500 transition-colors hover:bg-rose-50"
                             >
                               <Trash2 className="h-3 w-3" />
                             </button>
                           )}
                         </div>
                       </div>
-                    </div>
+                    </article>
                   );
                 })}
               </div>

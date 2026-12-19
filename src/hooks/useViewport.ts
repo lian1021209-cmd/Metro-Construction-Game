@@ -1,12 +1,20 @@
 import { useCallback, useRef, useState } from 'react';
 import L from 'leaflet';
+import type { Map as MapLibreMap } from 'maplibre-gl';
 import { CITY_BOUNDS_DELTA, CITY_PRESETS } from '../data/defaultBlueprint';
-import type { CityPresetId, GeoPoint, MapViewportState } from '../types/metro';
+import type {
+  CityPresetId,
+  GeoPoint,
+  MapCameraDimension,
+  MapViewportState,
+} from '../types/metro';
 import { wgs84ToGcj02 } from '../utils/geometry';
 
 export function useViewport(initialCity: CityPresetId = 'shanghai') {
   const preset = CITY_PRESETS[initialCity] ?? CITY_PRESETS.shanghai;
   const mapRef = useRef<L.Map | null>(null);
+  const vectorMapRef = useRef<MapLibreMap | null>(null);
+  const cameraDimensionRef = useRef<MapCameraDimension>('2d');
   const vectorCanvasGetterRef = useRef<(() => HTMLCanvasElement | null) | null>(
     null
   );
@@ -18,6 +26,14 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
 
   const attachMap = useCallback((map: L.Map | null) => {
     mapRef.current = map;
+  }, []);
+
+  const attachVectorMap = useCallback((mlMap: MapLibreMap | null) => {
+    vectorMapRef.current = mlMap;
+  }, []);
+
+  const setActiveCameraDimension = useCallback((dim: MapCameraDimension) => {
+    cameraDimensionRef.current = dim;
   }, []);
 
   const attachVectorCanvas = useCallback(
@@ -32,11 +48,30 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
   }, []);
 
   const zoomIn = useCallback(() => {
+    if (cameraDimensionRef.current === '2.5d' && vectorMapRef.current) {
+      vectorMapRef.current.zoomIn({ duration: 220 });
+      return;
+    }
     mapRef.current?.zoomIn();
   }, []);
 
   const zoomOut = useCallback(() => {
+    if (cameraDimensionRef.current === '2.5d' && vectorMapRef.current) {
+      vectorMapRef.current.zoomOut({ duration: 220 });
+      return;
+    }
     mapRef.current?.zoomOut();
+  }, []);
+
+  const panToLocation = useCallback((center: GeoPoint) => {
+    if (cameraDimensionRef.current === '2.5d' && vectorMapRef.current) {
+      vectorMapRef.current.easeTo({
+        center: [center.lng, center.lat],
+        duration: 420,
+      });
+      return;
+    }
+    mapRef.current?.panTo([center.lat, center.lng], { animate: true });
   }, []);
 
   const flyToLocation = useCallback(
@@ -62,6 +97,13 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
           animate: false,
         });
       }
+      if (cameraDimensionRef.current === '2.5d' && vectorMapRef.current) {
+        vectorMapRef.current.easeTo({
+          center: [displayCenter.lng, displayCenter.lat],
+          zoom: Math.max(0, zoom - 1),
+          duration: 480,
+        });
+      }
     },
     []
   );
@@ -78,11 +120,14 @@ export function useViewport(initialCity: CityPresetId = 'shanghai') {
     viewport,
     mapRef,
     attachMap,
+    attachVectorMap,
+    setActiveCameraDimension,
     vectorCanvasGetterRef,
     attachVectorCanvas,
     syncFromMap,
     zoomIn,
     zoomOut,
+    panToLocation,
     flyToCity,
     flyToLocation,
   };

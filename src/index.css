@@ -92,10 +92,16 @@
   background: #ffffff !important;
   font-family: var(--font-sans) !important;
   outline: none;
+  transition: opacity 260ms ease;
 }
 
 .leaflet-container.metroforge-vector-host {
   background: transparent !important;
+}
+
+.leaflet-container.is-25d-hidden {
+  opacity: 0 !important;
+  pointer-events: none !important;
 }
 
 /* 防止 maplibre-gl.css 未分层的 .maplibregl-map { position: relative } 覆盖 Tailwind @layer utilities 导致容器高度塌陷为 0 */
@@ -107,6 +113,25 @@
   height: 100% !important;
   z-index: 0 !important;
   pointer-events: none !important;
+}
+
+.metroforge-ml-host.is-25d,
+.metroforge-ml-host.is-25d.maplibregl-map {
+  z-index: 20 !important;
+  pointer-events: auto !important;
+}
+
+.metroforge-ml-host.is-25d .maplibregl-canvas-container,
+.metroforge-ml-host.is-25d .maplibregl-canvas {
+  pointer-events: auto !important;
+}
+
+.metroforge-ml-host .maplibregl-marker {
+  pointer-events: auto;
+}
+
+.metroforge-ml-host .maplibregl-control-container {
+  pointer-events: none;
 }
 
 .metroforge-tile-osm {

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Compass,
   Eraser,
   GitBranch,
   Map as MapIcon,
@@ -17,6 +18,7 @@ import type {
   EconomyMode,
   EditorToolMode,
   LineRollingStockType,
+  MapCameraDimension,
   MapViewMode,
   MetroLine,
   SegmentOperationStatus,
@@ -60,6 +62,9 @@ interface PlanningToolDockProps {
     rollingStockType: LineRollingStockType,
     speedKmh: DesignSpeedKmh
   ) => void;
+  cameraDimension?: MapCameraDimension;
+  onChangeCameraDimension?: (dimension: MapCameraDimension) => void;
+  onReset25dCamera?: () => void;
 }
 
 const TOOL_ITEMS: ReadonlyArray<{
@@ -142,6 +147,9 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
   substationBuildTier = 'standard',
   onChangeSubstationBuildTier,
   onSelectLineStandard,
+  cameraDimension = '2d',
+  onChangeCameraDimension,
+  onReset25dCamera,
 }) => {
   const activeLine = lines.find((l) => l.id === activeLineId) ?? lines[0] ?? null;
   const isLoop = activeLine ? isLineHasLoop(activeLine) : false;
@@ -438,6 +446,73 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
             </div>
           );
         })}
+
+        {onChangeCameraDimension && (
+          <>
+            <span
+              className="mx-0.5 h-5 w-px bg-slate-900/[0.09] shrink-0"
+              aria-hidden="true"
+            />
+            <div
+              role="group"
+              aria-label="地图维度切换"
+              className="flex items-center gap-0.5 rounded-full bg-slate-900/[0.05] p-1"
+            >
+              {(['2d', '2.5d'] as MapCameraDimension[]).map((dim) => {
+                const active = cameraDimension === dim;
+                const label = dim === '2d' ? '2D' : '2.5D';
+                const tooltip =
+                  dim === '2d'
+                    ? '2D 垂直俯视规划视角 (V)'
+                    : '2.5D 立体建筑倾斜视角 · 右键拖曳旋转 (V)';
+                return (
+                  <div key={dim} className="group relative">
+                    <button
+                      type="button"
+                      aria-label={tooltip}
+                      aria-pressed={active}
+                      onClick={() => onChangeCameraDimension(dim)}
+                      className={`inline-flex h-8 items-center justify-center rounded-full px-2.5 text-[11px] font-semibold tracking-tight transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+                        active
+                          ? dim === '2.5d'
+                            ? 'bg-slate-900 text-white shadow-sm'
+                            : 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                    <span
+                      role="tooltip"
+                      className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 rounded-full bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 shadow-md backdrop-blur-sm transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 whitespace-nowrap"
+                    >
+                      {tooltip}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {cameraDimension === '2.5d' && onReset25dCamera && (
+              <div className="group relative">
+                <button
+                  type="button"
+                  aria-label="指北回正视角"
+                  onClick={onReset25dCamera}
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-full text-slate-600 transition-colors hover:bg-slate-900/[0.06] hover:text-slate-950 cursor-pointer shrink-0"
+                >
+                  <Compass className="h-[17px] w-[17px] stroke-[1.75]" />
+                </button>
+                <span
+                  role="tooltip"
+                  className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 rounded-full bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 shadow-md backdrop-blur-sm transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 whitespace-nowrap"
+                >
+                  指北回正
+                </span>
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

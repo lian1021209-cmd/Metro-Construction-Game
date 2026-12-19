@@ -1,4 +1,9 @@
 import type { LayerSpecification, StyleSpecification } from 'maplibre-gl';
+import {
+  BUILDING_EXTRUSION_LAYER_ID,
+  buildExtrusionLayerSpec,
+  detectBuildingSourceInfo,
+} from './buildingExtrusion';
 
 const CARTO_VOYAGER_STYLE_URL =
   'https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json';
@@ -36,8 +41,8 @@ function buildCleanNoLabelsFullRoadStyle(
   const transformedLayers: LayerSpecification[] = [];
 
   for (const rawLayer of baseStyle.layers ?? []) {
-    // 1. 彻底移除所有底图文字与标注图标图层
-    if (rawLayer.type === 'symbol') {
+    // 1. 彻底移除所有底图文字与标注图标图层，以及默认 3D 建筑图层（由自定义白色美学挤压图层接管）
+    if (rawLayer.type === 'symbol' || rawLayer.type === 'fill-extrusion') {
       continue;
     }
 
@@ -199,6 +204,16 @@ function buildCleanNoLabelsFullRoadStyle(
     }
 
     transformedLayers.push(nextLayer);
+  }
+
+  const buildingSrc = detectBuildingSourceInfo(baseStyle);
+  if (
+    buildingSrc &&
+    !transformedLayers.some((l) => l.id === BUILDING_EXTRUSION_LAYER_ID)
+  ) {
+    transformedLayers.push(
+      buildExtrusionLayerSpec(buildingSrc.source, buildingSrc.sourceLayer)
+    );
   }
 
   return {
