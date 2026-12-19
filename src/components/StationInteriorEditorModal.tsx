@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownUp,
+  Box,
   DoorOpen,
   Eraser,
   Eye,
@@ -9,6 +10,7 @@ import {
   Layers,
   LayoutGrid,
   Plus,
+  RotateCcw,
   RotateCw,
   Save,
   ShieldCheck,
@@ -42,6 +44,11 @@ import {
   normalizeExitLabels,
   type StationInteriorTemplateId,
 } from '../utils/stationInterior';
+
+import {
+  StationInterior3DView,
+  type StationCutawayMode,
+} from './StationInterior3DView';
 
 type BrushTool = StationInteriorTileKind | 'erase';
 
@@ -289,6 +296,9 @@ export const StationInteriorEditorModal: React.FC<
   );
   const [history, setHistory] = useState<StationInteriorLayout[]>([]);
   const [activeFloor, setActiveFloor] = useState<StationFloorId>('B2');
+  const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
+  const [cutawayMode, setCutawayMode] = useState<StationCutawayMode>('all');
+  const [resetCameraSignal, setResetCameraSignal] = useState(0);
   const [showGhost, setShowGhost] = useState(true);
   const [activeBrush, setActiveBrush] = useState<BrushTool>('paid-floor');
   const [brushRotation, setBrushRotation] = useState<0 | 90 | 180 | 270>(0);
@@ -516,13 +526,21 @@ export const StationInteriorEditorModal: React.FC<
 
   return (
     <div
-      className="fixed inset-0 z-[1200] flex flex-col bg-slate-100/75 backdrop-blur-xl"
+      className={`fixed inset-0 z-[1200] flex flex-col ${
+        viewMode === '3d'
+          ? 'bg-[#e8edf3]'
+          : 'bg-slate-100/75 backdrop-blur-xl'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label={`${station.name} 站內月台設計器`}
     >
       {/* 頂部工具列 */}
-      <header className="mf-glass flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 px-4">
+      <header
+        className={`flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200/80 px-4 ${
+          viewMode === '3d' ? 'bg-white' : 'mf-glass'
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
             <LayoutGrid className="h-4 w-4" />
@@ -551,21 +569,50 @@ export const StationInteriorEditorModal: React.FC<
           </div>
         </div>
 
-        {/* 預設模板快捷鍵 */}
-        <div className="hidden items-center gap-1 rounded-full border border-slate-200/90 bg-white/80 p-1 lg:flex">
-          <span className="px-2 text-[10px] font-semibold text-slate-400 whitespace-nowrap">
-            預設模板
-          </span>
-          {TEMPLATE_OPTIONS.map((tpl) => (
+        {/* 2D 編輯 / 3D 建模 切換膠囊 + 預設模板 */}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5 rounded-full border border-slate-300/90 bg-slate-100 p-0.5">
             <button
-              key={tpl.id}
               type="button"
-              onClick={() => handleApplyTemplate(tpl.id)}
-              className="h-6 rounded-full px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900 hover:text-white whitespace-nowrap cursor-pointer"
+              onClick={() => setViewMode('2d')}
+              className={`flex h-7 items-center gap-1 rounded-full px-3 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                viewMode === '2d'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              {tpl.label}
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span>2D 編輯</span>
             </button>
-          ))}
+            <button
+              type="button"
+              onClick={() => setViewMode('3d')}
+              className={`flex h-7 items-center gap-1 rounded-full px-3 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                viewMode === '3d'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Box className="h-3.5 w-3.5" />
+              <span>3D 建模</span>
+            </button>
+          </div>
+
+          <div className="hidden items-center gap-1 rounded-full border border-slate-200/90 bg-white/90 p-1 xl:flex">
+            <span className="px-2 text-[10px] font-semibold text-slate-400 whitespace-nowrap">
+              預設模板
+            </span>
+            {TEMPLATE_OPTIONS.map((tpl) => (
+              <button
+                key={tpl.id}
+                type="button"
+                onClick={() => handleApplyTemplate(tpl.id)}
+                className="h-6 rounded-full px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-900 hover:text-white whitespace-nowrap cursor-pointer"
+              >
+                {tpl.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -609,7 +656,11 @@ export const StationInteriorEditorModal: React.FC<
       {/* 主編輯工作區 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左側：樓層切換 + 上下層陰影參考 + 線路槽位選擇 */}
-        <aside className="flex w-52 shrink-0 flex-col gap-3 border-r border-slate-200/80 bg-white/75 p-3 backdrop-blur-md">
+        <aside
+          className={`flex w-52 shrink-0 flex-col gap-3 border-r border-slate-200/80 p-3 ${
+            viewMode === '3d' ? 'bg-white' : 'bg-white/75 backdrop-blur-md'
+          }`}
+        >
           <div>
             <div className="mb-1.5 flex items-center justify-between">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
@@ -743,8 +794,62 @@ export const StationInteriorEditorModal: React.FC<
           </div>
         </aside>
 
-        {/* 中央網格編輯畫布 */}
-        <main className="relative flex min-w-0 flex-1 flex-col items-center justify-center overflow-auto bg-[#f1f4f8] p-5 pb-20">
+        {/* 中央畫布：2D 藍圖編輯器 / 3D 立體建築剖面模型 */}
+        <main
+          className={`relative flex min-w-0 flex-1 flex-col items-center justify-center ${
+            viewMode === '3d'
+              ? 'overflow-hidden bg-[#e8edf3]'
+              : 'overflow-auto bg-[#f1f4f8] p-5 pb-20'
+          }`}
+        >
+          {viewMode === '3d' ? (
+            <>
+              <StationInterior3DView
+                layout={layout}
+                activeFloor={activeFloor}
+                servingLines={servingLines}
+                cutawayMode={cutawayMode}
+                resetCameraSignal={resetCameraSignal}
+              />
+
+              {/* 底部極簡剖面檢視控制條（實色表面避免 WebGL 上覆蓋毛玻璃） */}
+              <div className="fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-1.5 shadow-lg">
+                {(
+                  [
+                    { id: 'all', label: '全部樓層剖面' },
+                    { id: 'ghost-upper', label: '上層半透明' },
+                    { id: 'single', label: `僅顯示 ${activeFloor}` },
+                  ] as Array<{ id: StationCutawayMode; label: string }>
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setCutawayMode(mode.id)}
+                    className={`h-8 rounded-full px-3 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      cutawayMode === mode.id
+                        ? 'bg-slate-900 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+                <span className="mx-0.5 h-5 w-px bg-slate-200" />
+                <button
+                  type="button"
+                  onClick={() => setResetCameraSignal((n) => n + 1)}
+                  className="flex h-8 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>重置視角</span>
+                </button>
+                <span className="hidden pl-2 pr-1 text-[10px] text-slate-400 md:inline whitespace-nowrap">
+                  左鍵旋轉 · 右鍵平移 · 滾輪縮放
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
           <div
             className="select-none rounded-2xl border border-slate-200/90 bg-white p-3 shadow-sm"
             onContextMenu={(e) => e.preventDefault()}
@@ -858,10 +963,16 @@ export const StationInteriorEditorModal: React.FC<
               );
             })}
           </div>
+            </>
+          )}
         </main>
 
         {/* 右側：即時營運指標與造價評估 */}
-        <aside className="flex w-64 shrink-0 flex-col gap-3 overflow-y-auto border-l border-slate-200/80 bg-white/80 p-3.5 backdrop-blur-md">
+        <aside
+          className={`flex w-64 shrink-0 flex-col gap-3 overflow-y-auto border-l border-slate-200/80 p-3.5 ${
+            viewMode === '3d' ? 'bg-white' : 'bg-white/80 backdrop-blur-md'
+          }`}
+        >
           <div>
             <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
               即時營運評估
