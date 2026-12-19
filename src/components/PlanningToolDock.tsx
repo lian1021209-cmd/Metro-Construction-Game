@@ -24,6 +24,7 @@ import type {
   SegmentOperationStatus,
   SubstationTier,
   TrackAlignmentType,
+  TrackRenderMode,
 } from '../types/metro';
 import {
   getLineSections,
@@ -65,6 +66,8 @@ interface PlanningToolDockProps {
   cameraDimension?: MapCameraDimension;
   onChangeCameraDimension?: (dimension: MapCameraDimension) => void;
   onReset25dCamera?: () => void;
+  trackRenderMode?: TrackRenderMode;
+  onChangeTrackRenderMode?: (mode: TrackRenderMode) => void;
 }
 
 const TOOL_ITEMS: ReadonlyArray<{
@@ -150,6 +153,8 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
   cameraDimension = '2d',
   onChangeCameraDimension,
   onReset25dCamera,
+  trackRenderMode = 'simple',
+  onChangeTrackRenderMode,
 }) => {
   const activeLine = lines.find((l) => l.id === activeLineId) ?? lines[0] ?? null;
   const isLoop = activeLine ? isLineHasLoop(activeLine) : false;
@@ -511,6 +516,53 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
                 </span>
               </div>
             )}
+          </>
+        )}
+        {onChangeTrackRenderMode && (
+          <>
+            <span
+              className="mx-0.5 h-5 w-px bg-slate-900/[0.09] shrink-0"
+              aria-hidden="true"
+            />
+            <div
+              role="group"
+              aria-label="軌道繪製樣式切換"
+              className="flex items-center gap-0.5 rounded-full bg-slate-900/[0.05] p-1"
+            >
+              {(['simple', 'schematic'] as TrackRenderMode[]).map((mode) => {
+                const active = trackRenderMode === mode;
+                const label = mode === 'simple' ? '簡約' : '軌道';
+                const tooltip =
+                  mode === 'simple'
+                    ? '簡約單線視圖 (T)'
+                    : '真實雙線軌道與車站股道視圖 (T)';
+                return (
+                  <div key={mode} className="group relative">
+                    <button
+                      type="button"
+                      aria-label={tooltip}
+                      aria-pressed={active}
+                      onClick={() => onChangeTrackRenderMode(mode)}
+                      className={`inline-flex h-8 items-center justify-center rounded-full px-2.5 text-[11px] font-semibold tracking-tight transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+                        active
+                          ? mode === 'schematic'
+                            ? 'bg-slate-900 text-white shadow-sm'
+                            : 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-950'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                    <span
+                      role="tooltip"
+                      className="pointer-events-none absolute bottom-full left-1/2 mb-2.5 -translate-x-1/2 translate-y-1 rounded-full bg-slate-900/90 px-2.5 py-1 text-[11px] font-medium text-white opacity-0 shadow-md backdrop-blur-sm transition-all duration-150 group-hover:translate-y-0 group-hover:opacity-100 whitespace-nowrap"
+                    >
+                      {tooltip}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           </>
         )}
       </div>

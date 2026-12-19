@@ -175,3 +175,70 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.48);
 }
+
+/* 建造回放：站點/設施彈出縮放進場與滑塊樣式 */
+@keyframes mfReplayPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.28);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.14);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.mf-replay-pop {
+  animation: mfReplayPop 360ms cubic-bezier(0.22, 1.32, 0.36, 1) both;
+}
+
+.mf-replay-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+.mf-replay-slider:focus {
+  outline: none;
+}
+
+.mf-replay-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  background: transparent;
+}
+
+.mf-replay-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -4px;
+  border-radius: 9999px;
+  background: #0284c7;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
+  transition: transform 120ms ease;
+}
+
+.mf-replay-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+}
+
+.mf-replay-slider::-moz-range-track {
+  height: 6px;
+  background: transparent;
+}
+
+.mf-replay-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #0284c7;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
+}
+

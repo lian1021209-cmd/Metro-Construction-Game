@@ -412,6 +412,11 @@ export function computeStationEffectiveTransferPenaltyMin(
   lineAId: string,
   lineBId: string
 ): number {
+  const pairKey = lineAId < lineBId ? `${lineAId}|${lineBId}` : `${lineBId}|${lineAId}`;
+  const customMin = station?.interiorMetrics?.linePairTransferMinutes?.[pairKey];
+  if (typeof customMin === 'number' && Number.isFinite(customMin) && customMin > 0) {
+    return Number(customMin.toFixed(1));
+  }
   const base = TRANSFER_TYPE_SPECS[getStationTransferType(station)].transferPenaltyMin;
   const depthDiff = computeDepthDiffTransferPenalty(station, lineAId, lineBId);
   return Number((base + depthDiff.extraWalkMinutes).toFixed(1));

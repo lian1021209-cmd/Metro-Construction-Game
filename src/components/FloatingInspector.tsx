@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Crosshair,
+  LayoutGrid,
   MapPin,
   Minus,
   Navigation,
@@ -207,6 +208,7 @@ interface FloatingInspectorProps {
     targetType: TransferType
   ) => boolean;
   onToggleStationPsd?: (stationId: string) => boolean;
+  onOpenInteriorEditor?: (stationId: string) => void;
   onToggleThroughService?: (
     stationId: string,
     lineAId: string,
@@ -320,6 +322,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onUpgradeStationTurnback,
   onUpgradeStationTransferType,
   onToggleStationPsd,
+  onOpenInteriorEditor,
   onToggleThroughService,
   onUpgradeLineStationsPlatformLength,
   onRegenerateCandidates,
@@ -499,6 +502,7 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
             onUpgradeStationTurnback={onUpgradeStationTurnback}
             onUpgradeStationTransferType={onUpgradeStationTransferType}
             onToggleStationPsd={onToggleStationPsd}
+            onOpenInteriorEditor={onOpenInteriorEditor}
             onToggleThroughService={onToggleThroughService}
             onUpdateLine={onUpdateLine}
             onRegenerateCandidates={onRegenerateCandidates}
@@ -1027,6 +1031,7 @@ interface StationInspectorBodyProps {
     targetType: TransferType
   ) => boolean;
   onToggleStationPsd?: (stationId: string) => boolean;
+  onOpenInteriorEditor?: (stationId: string) => void;
   onToggleThroughService?: (
     stationId: string,
     lineAId: string,
@@ -1077,6 +1082,7 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   onUpgradeStationTurnback,
   onUpgradeStationTransferType,
   onToggleStationPsd,
+  onOpenInteriorEditor,
   onToggleThroughService,
   onUpdateLine,
   onRegenerateCandidates,
@@ -1144,6 +1150,30 @@ const StationInspectorBody: React.FC<StationInspectorBodyProps> = ({
   return (
     <>
       <section className="space-y-3.5">
+        {onOpenInteriorEditor && (
+          <div className="rounded-xl border border-slate-200/90 bg-gradient-to-r from-slate-50 to-sky-50/60 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold text-slate-900">
+                  站內空間與月台佈局
+                </div>
+                <div className="truncate font-mono-tabular text-[10px] text-slate-500">
+                  {station.interiorMetrics
+                    ? `${station.interiorMetrics.detectedLayoutLabel} · 容量 ${station.interiorMetrics.capacityBonusFactor.toFixed(2)}× · 步行 ${station.interiorMetrics.estimatedTransferMinutes.toFixed(1)}分`
+                    : 'B1 站廳 / B2 站台 / 扶梯與閘機自由設計'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onOpenInteriorEditor(station.id)}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-slate-900 px-3 text-[11px] font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span>編輯站內月台</span>
+              </button>
+            </div>
+          </div>
+        )}
         <div>
           <label
             htmlFor="station-name-input"

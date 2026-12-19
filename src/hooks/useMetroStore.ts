@@ -91,6 +91,7 @@ import {
   computeNetworkPowerGrid,
   findAutoMatchedLineIdsForSubstation,
 } from '../utils/powerGridEngine';
+import { getMaxBuildIndex } from '../utils/buildTimeline';
 import {
   getCachedStationNameCandidates,
   resolveLocalizedStationNames,
@@ -354,6 +355,23 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const lastSimMinuteRef = useRef<number | null>(null);
   const todAccumMinsRef = useRef<number>(0);
   const namingSeqRef = useRef<Record<string, number>>({});
+  const buildSeqRef = useRef<number>(0);
+
+  const nextBuildStamp = useCallback((explicitMinute?: number) => {
+    const existingMax = getMaxBuildIndex(
+      stationsRef.current,
+      linesRef.current,
+      depotsRef.current,
+      substationsRef.current
+    );
+    const nextIdx = Math.max(buildSeqRef.current, existingMax) + 1;
+    buildSeqRef.current = nextIdx;
+    const builtAt =
+      typeof explicitMinute === 'number' && Number.isFinite(explicitMinute)
+        ? explicitMinute
+        : currentSimTotalMinuteRef.current;
+    return { buildIndex: nextIdx, builtAt };
+  }, []);
 
   const setInstantBuild = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
     if (economyModeRef.current === 'business') {
@@ -1057,6 +1075,11 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const existingNames = Object.values(stations).map((s) => s.name);
       const cached = getCachedStationNameCandidates(pos, { existingNames });
 
+      const stStamp = nextBuildStamp();
+      const segStamp =
+        insertOnSegment || targetSec.length > 0 ? nextBuildStamp() : null;
+      const segStamp2 = insertOnSegment ? nextBuildStamp() : null;
+
       const baseStation: MetroStation = {
         id: stationId,
         name: cached?.candidates[0] ?? '定位命名中',
@@ -1066,6 +1089,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         platformType: 'island',
         depthMeters: -14,
         lineDepthsMeters: { [targetLineId]: -14 },
+        buildIndex: stStamp.buildIndex,
+        builtAt: stStamp.builtAt,
         namingContext: {
           districtName: cached?.districtName,
           nearbyContext: cached?.nearbyContext,
@@ -1121,6 +1146,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                     ? { status: 'under-construction' }
                     : {}),
                   ...(firstWps.length > 0 ? { waypoints: firstWps } : {}),
+                  ...(segStamp
+                    ? { buildIndex: segStamp.buildIndex, builtAt: segStamp.builtAt }
+                    : {}),
                 };
                 nextMeta[segmentKey(stationId, nextId)] = {
                   alignment: inherited.alignment,
@@ -1129,6 +1157,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                     ? { status: 'under-construction' }
                     : {}),
                   ...(secondWps.length > 0 ? { waypoints: secondWps } : {}),
+                  ...(segStamp2
+                    ? { buildIndex: segStamp2.buildIndex, builtAt: segStamp2.builtAt }
+                    : {}),
                 };
               }
             }
@@ -1141,9 +1172,12 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                 ? [line.stationIds[0], stationId]
                 : [stationId];
             if (baseSingle.length >= 2) {
+              const firstSegStamp = segStamp ?? nextBuildStamp();
               nextMeta[segmentKey(baseSingle[0], baseSingle[1])] = {
                 alignment: 'underground',
                 designSpeedKmh: 80,
+                buildIndex: firstSegStamp.buildIndex,
+                builtAt: firstSegStamp.builtAt,
               };
               return syncLineWithSections(line, [baseSingle], nextMeta);
             }
@@ -1162,6 +1196,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             nextMeta[segmentKey(prevLast, stationId)] = {
               alignment: 'underground',
               designSpeedKmh: 80,
+              ...(segStamp
+                ? { buildIndex: segStamp.buildIndex, builtAt: segStamp.builtAt }
+                : {}),
             };
           }
           return syncLineWithSections(line, nextSections, nextMeta);
@@ -1189,6 +1226,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       extensionHooks,
       fetchAndApplyStationNaming,
       lines,
+      nextBuildStamp,
       snapToGrid,
       stations,
       trySpendConstruction,
@@ -1226,6 +1264,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const cached = getCachedStationNameCandidates(pos, { existingNames });
       const codeNum = String(existingList.length + 1).padStart(2, '0');
 
+      const stStamp = nextBuildStamp();
       const baseStation: MetroStation = {
         id: stationId,
         name: cached?.candidates[0] ?? '定位命名中',
@@ -1234,6 +1273,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         alignment: 'underground',
         platformType: 'island',
         depthMeters: -14,
+        buildIndex: stStamp.buildIndex,
+        builtAt: stStamp.builtAt,
         namingContext: {
           districtName: cached?.districtName,
           nearbyContext: cached?.nearbyContext,
@@ -1267,7 +1308,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
       return stationId;
     },
-    [extensionHooks, fetchAndApplyStationNaming, snapToGrid, trySpendConstruction]
+    [extensionHooks, fetchAndApplyStationNaming, nextBuildStamp, snapToGrid, trySpendConstruction]
   );
 
   /**
@@ -1592,6 +1633,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         return next;
       });
 
+      const segStamp = nextBuildStamp(startTotalMinute);
       setLines((prev) => {
         const list = createdAutoLine ? [...prev, createdAutoLine] : prev;
         return list.map((line) => {
@@ -1600,6 +1642,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           nextMeta[segmentKey(segFromId, segToId)] = {
             alignment: alignmentUsed,
             designSpeedKmh: defaultSpeedKmh,
+            buildIndex: segStamp.buildIndex,
+            builtAt: segStamp.builtAt,
             ...(orientedWaypoints && orientedWaypoints.length > 0
               ? { waypoints: orientedWaypoints }
               : {}),
@@ -1634,7 +1678,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         connectedEndStationId,
       };
     },
-    [trySpendConstruction]
+    [nextBuildStamp, trySpendConstruction]
   );
 
   /**
@@ -1677,6 +1721,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         .toString(36)
         .slice(2, 5)}`;
 
+      const depotStamp = nextBuildStamp();
       const newDepot: MetroDepot = {
         id: depotId,
         name: baseName,
@@ -1684,6 +1729,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         tier,
         connectedStationId: null,
         connectedLineId: activeLineIdRef.current ?? null,
+        buildIndex: depotStamp.buildIndex,
+        builtAt: depotStamp.builtAt,
       };
 
       setDepots((prev) => ({
@@ -1694,7 +1741,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       setInspectorCollapsed(false);
       return depotId;
     },
-    [snapToGrid, trySpendConstruction]
+    [nextBuildStamp, snapToGrid, trySpendConstruction]
   );
 
   const moveDepot = useCallback(
@@ -1927,11 +1974,14 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         stationsRef.current
       );
 
+      const subStamp = nextBuildStamp();
       const newSub: MetroSubstation = {
         id: substationId,
         name: baseName,
         position: pos,
         tier,
+        buildIndex: subStamp.buildIndex,
+        builtAt: subStamp.builtAt,
         ...(autoLines.length > 0 ? { connectedLineIds: autoLines } : {}),
       };
 
@@ -1943,7 +1993,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       setInspectorCollapsed(false);
       return substationId;
     },
-    [snapToGrid, trySpendConstruction]
+    [nextBuildStamp, snapToGrid, trySpendConstruction]
   );
 
   const moveSubstation = useCallback(
@@ -2322,6 +2372,11 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
               status,
             };
             if (updated.status === 'operational') {
+              if (existing.status === 'under-construction') {
+                const openStamp = nextBuildStamp();
+                updated.openedBuildIndex = openStamp.buildIndex;
+                updated.openedAt = openStamp.builtAt;
+              }
               delete updated.status;
               delete updated.constructionStartTotalMinute;
               delete updated.constructionDurationMinutes;
@@ -2338,7 +2393,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         })
       );
     },
-    []
+    [nextBuildStamp]
   );
 
   const moveStation = useCallback(
@@ -3175,6 +3230,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             lineChanged = true;
             anyPromoted = true;
             const cleaned: SegmentMeta = { ...meta };
+            const openStamp = nextBuildStamp(simTotalMinute);
+            cleaned.openedBuildIndex = openStamp.buildIndex;
+            cleaned.openedAt = openStamp.builtAt;
             delete cleaned.status;
             delete cleaned.constructionStartTotalMinute;
             delete cleaned.constructionDurationMinutes;
@@ -3196,7 +3254,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       }
       return completedLabels;
     },
-    []
+    [nextBuildStamp]
   );
 
   const completeAllActiveConstruction = useCallback((): number => {
@@ -3213,6 +3271,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             changed = true;
             count += 1;
             const cleaned = { ...meta };
+            const openStamp = nextBuildStamp();
+            cleaned.openedBuildIndex = openStamp.buildIndex;
+            cleaned.openedAt = openStamp.builtAt;
             delete cleaned.status;
             delete cleaned.constructionStartTotalMinute;
             delete cleaned.constructionDurationMinutes;
@@ -3223,7 +3284,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       })
     );
     return count;
-  }, []);
+  }, [nextBuildStamp]);
 
   const exportBlueprintSnapshot = useCallback((): MetroBlueprintSnapshot => {
     return {
@@ -3255,6 +3316,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setSelection(null);
     setBudgetAlert(null);
     todAccumMinsRef.current = 0;
+    buildSeqRef.current = 0;
     setTodSimDay(1);
 
     const nextMode = snapshot.economyMode ?? 'business';

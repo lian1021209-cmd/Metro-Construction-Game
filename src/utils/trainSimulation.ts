@@ -106,6 +106,10 @@ export interface SimulatedTrainSample {
   bearingDeg: number;
   isDwelling: boolean;
   serviceRole?: DispatchServiceRole;
+  /** 所屬區間起訖站與區間進度（0~1），用於真實軌道視圖精準貼軌取樣 */
+  fromId?: string;
+  toId?: string;
+  legProgress?: number;
 }
 
 export type StationCrowdingStatus = 'normal' | 'busy' | 'overloaded';
@@ -846,6 +850,9 @@ export function sampleTrainsOnNetwork(
                 bearingDeg: sampled.bearingDeg,
                 isDwelling: false,
                 serviceRole: role,
+                fromId: leg.fromId,
+                toId: leg.toId,
+                legProgress: t,
               });
             } else {
               const endSample = samplePolylinePointAndBearing(leg.curvePoints, 1);
@@ -857,6 +864,9 @@ export function sampleTrainsOnNetwork(
                 bearingDeg: endSample.bearingDeg,
                 isDwelling: true,
                 serviceRole: role,
+                fromId: leg.fromId,
+                toId: leg.toId,
+                legProgress: 1,
               });
             }
             break;
@@ -875,10 +885,11 @@ export function getStationComfortCapacity(
   distinctLineCount: number
 ): number {
   const baseCap = 160 + Math.max(0, distinctLineCount - 1) * 70;
-  if (distinctLineCount < 2) return baseCap;
+  const interiorFactor = station?.interiorMetrics?.capacityBonusFactor ?? 1;
+  if (distinctLineCount < 2) return Math.round(baseCap * interiorFactor);
   const factor =
     TRANSFER_TYPE_SPECS[getStationTransferType(station)].crowdingCapacityFactor;
-  return Math.round(baseCap * factor);
+  return Math.round(baseCap * factor * interiorFactor);
 }
 
 /**

@@ -13,6 +13,7 @@ import type {
   SegmentFault,
   SelectionTarget,
   TrackAlignmentType,
+  TrackRenderMode,
   TrackedPassengerLiveState,
   TrackedPassengerPlan,
 } from '../types/metro';
@@ -40,6 +41,11 @@ import {
 import { getStationTodMultiplier } from './todProsperity';
 import { findActiveFaultOnSpan } from './trainSimulation';
 import { BUILDING_EXTRUSION_LAYER_ID } from './buildingExtrusion';
+import type { ReplayOverlayState } from './buildTimeline';
+import {
+  buildNetworkTrackSchematics,
+  computeHalfGaugeMeters,
+} from './trackSchematic';
 
 const SRC_DISTRICTS = 'metro-25d-districts-src';
 const SRC_GRATICULE = 'metro-25d-graticule-src';
@@ -48,6 +54,8 @@ const SRC_SUBSTATION_COV = 'metro-25d-sub-cov-src';
 const SRC_LINES = 'metro-25d-lines-src';
 const SRC_OD = 'metro-25d-od-src';
 const SRC_PREVIEW = 'metro-25d-preview-src';
+const SRC_REPLAY = 'metro-25d-replay-src';
+const SRC_PLATFORMS = 'metro-25d-platforms-src';
 
 export const ML_25D_LAYER_IDS = [
   'metro-25d-districts-line',
@@ -58,16 +66,26 @@ export const ML_25D_LAYER_IDS = [
   'metro-25d-lines-sel',
   'metro-25d-lines-elevated-shadow',
   'metro-25d-lines-casing',
+  'metro-25d-platforms-fill',
+  'metro-25d-platforms-line',
   'metro-25d-lines-fence',
   'metro-25d-lines-core-solid',
   'metro-25d-lines-core-elevated',
   'metro-25d-lines-core-atgrade',
   'metro-25d-lines-core-planned',
+  'metro-25d-lines-core-provision',
+  'metro-25d-platforms-buffer',
+  'metro-25d-platforms-buffer-bar',
   'metro-25d-od-glow',
   'metro-25d-od-core',
   'metro-25d-preview-casing',
   'metro-25d-preview-core',
   'metro-25d-preview-points',
+  'metro-25d-replay-ghost-line',
+  'metro-25d-replay-ghost-pt',
+  'metro-25d-replay-glow',
+  'metro-25d-replay-core',
+  'metro-25d-replay-brush',
 ] as const;
 
 const EMPTY_FC: GeoJSON.FeatureCollection = {
@@ -132,6 +150,8 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
   ensureSource(SRC_LINES);
   ensureSource(SRC_OD);
   ensureSource(SRC_PREVIEW);
+  ensureSource(SRC_REPLAY);
+  ensureSource(SRC_PLATFORMS);
 
   if (!mlMap.getLayer('metro-25d-districts-line')) {
     mlMap.addLayer({
@@ -251,6 +271,35 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
     });
   }
 
+  if (!mlMap.getLayer('metro-25d-platforms-fill')) {
+    mlMap.addLayer({
+      id: 'metro-25d-platforms-fill',
+      type: 'fill',
+      source: SRC_PLATFORMS,
+      filter: ['==', ['geometry-type'], 'Polygon'],
+      layout: { visibility: 'none' },
+      paint: {
+        'fill-color': ['get', 'color'],
+        'fill-opacity': 0.88,
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-platforms-line')) {
+    mlMap.addLayer({
+      id: 'metro-25d-platforms-line',
+      type: 'line',
+      source: SRC_PLATFORMS,
+      filter: ['==', ['geometry-type'], 'Polygon'],
+      layout: { visibility: 'none', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'strokeColor'],
+        'line-width': 1.4,
+        'line-opacity': 0.82,
+      },
+    });
+  }
+
   if (!mlMap.getLayer('metro-25d-lines-fence')) {
     mlMap.addLayer({
       id: 'metro-25d-lines-fence',
@@ -296,6 +345,38 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
   addCoreLayer('metro-25d-lines-core-elevated', 'elevated', [2.4, 1.3]);
   addCoreLayer('metro-25d-lines-core-atgrade', 'at-grade', [1.0, 1.2]);
   addCoreLayer('metro-25d-lines-core-planned', 'planned', [1.4, 1.4]);
+  addCoreLayer('metro-25d-lines-core-provision', 'provision', [1.6, 1.6]);
+
+  if (!mlMap.getLayer('metro-25d-platforms-buffer')) {
+    mlMap.addLayer({
+      id: 'metro-25d-platforms-buffer',
+      type: 'circle',
+      source: SRC_PLATFORMS,
+      filter: ['==', ['geometry-type'], 'Point'],
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': 2.6,
+        'circle-color': '#ffffff',
+        'circle-stroke-width': 1.8,
+        'circle-stroke-color': ['get', 'color'],
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-platforms-buffer-bar')) {
+    mlMap.addLayer({
+      id: 'metro-25d-platforms-buffer-bar',
+      type: 'line',
+      source: SRC_PLATFORMS,
+      filter: ['==', ['geometry-type'], 'LineString'],
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': '#0f172a',
+        'line-width': 2.4,
+        'line-opacity': 0.92,
+      },
+    });
+  }
 
   if (!mlMap.getLayer('metro-25d-od-glow')) {
     mlMap.addLayer({
@@ -369,6 +450,87 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
         'circle-radius': 4.5,
         'circle-color': '#ffffff',
         'circle-stroke-width': 2,
+        'circle-stroke-color': ['get', 'color'],
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-replay-ghost-line')) {
+    mlMap.addLayer({
+      id: 'metro-25d-replay-ghost-line',
+      type: 'line',
+      source: SRC_REPLAY,
+      filter: ['==', ['get', 'kind'], 'ghost-line'],
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': 2.2,
+        'line-opacity': 0.22,
+        'line-dasharray': [2.2, 2.2],
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-replay-ghost-pt')) {
+    mlMap.addLayer({
+      id: 'metro-25d-replay-ghost-pt',
+      type: 'circle',
+      source: SRC_REPLAY,
+      filter: ['==', ['get', 'kind'], 'ghost-pt'],
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': 3,
+        'circle-color': '#ffffff',
+        'circle-stroke-width': 1.2,
+        'circle-stroke-color': '#94a3b8',
+        'circle-opacity': 0.45,
+        'circle-stroke-opacity': 0.45,
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-replay-glow')) {
+    mlMap.addLayer({
+      id: 'metro-25d-replay-glow',
+      type: 'line',
+      source: SRC_REPLAY,
+      filter: ['==', ['get', 'kind'], 'glow'],
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': 11,
+        'line-blur': 4,
+        'line-opacity': 0.38,
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-replay-core')) {
+    mlMap.addLayer({
+      id: 'metro-25d-replay-core',
+      type: 'line',
+      source: SRC_REPLAY,
+      filter: ['==', ['get', 'kind'], 'core'],
+      layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': 4.8,
+        'line-opacity': 0.96,
+      },
+    });
+  }
+
+  if (!mlMap.getLayer('metro-25d-replay-brush')) {
+    mlMap.addLayer({
+      id: 'metro-25d-replay-brush',
+      type: 'circle',
+      source: SRC_REPLAY,
+      filter: ['==', ['get', 'kind'], 'brush'],
+      layout: { visibility: 'none' },
+      paint: {
+        'circle-radius': 7,
+        'circle-color': '#ffffff',
+        'circle-stroke-width': 3.5,
         'circle-stroke-color': ['get', 'color'],
       },
     });
@@ -536,6 +698,8 @@ export function sync25dLinesLayer(params: {
   odEvaluation: NetworkOdEvaluation;
   activeFaults: SegmentFault[];
   hideUiForScreenshot: boolean;
+  trackRenderMode?: TrackRenderMode;
+  zoomLevel?: number;
   dragStationOverride?: { stationId: string; position: GeoPoint } | null;
   dragDepotOverride?: { depotId: string; position: GeoPoint } | null;
   dragSubstationOverride?: { substationId: string; position: GeoPoint } | null;
@@ -559,11 +723,17 @@ export function sync25dLinesLayer(params: {
     odEvaluation,
     activeFaults,
     hideUiForScreenshot,
+    trackRenderMode = 'simple',
+    zoomLevel,
     dragStationOverride,
     dragDepotOverride,
     dragSubstationOverride,
     dragWaypointOverride,
   } = params;
+  const isSchematic = trackRenderMode === 'schematic';
+  const effectiveZoom = zoomLevel ?? Math.max(10, Math.min(18, mlMap.getZoom() + 1));
+  const refCenter = mlMap.getCenter();
+  const halfGaugeMeters = computeHalfGaugeMeters(refCenter.lat, effectiveZoom);
 
   const getStationPos = (st: MetroStation): GeoPoint =>
     dragStationOverride?.stationId === st.id
@@ -694,13 +864,68 @@ export function sync25dLinesLayer(params: {
     });
   }
 
-  for (const line of lines) {
-    const isActive = line.id === activeLineId;
-    const sections = getLineSections(line);
-    sections.forEach((sec, sectionIndex) => {
-      for (let idx = 0; idx < sec.length - 1; idx += 1) {
-        const fromId = sec[idx];
-        const toId = sec[idx + 1];
+  const platformFeatures: GeoJSON.Feature[] = [];
+
+  if (isSchematic) {
+    const schematics = buildNetworkTrackSchematics({
+      lines,
+      stations,
+      halfGaugeMeters,
+      getStationPos,
+      dragWaypointOverride,
+    });
+    const railWidth = effectiveZoom >= 14 ? 2.5 : 1.9;
+    const casingWidth = railWidth + 2.4;
+
+    for (const sc of schematics) {
+      const line = lines.find((l) => l.id === sc.lineId);
+      if (!line) continue;
+      const isActive = line.id === activeLineId;
+      const lineRailWidth = isActive ? railWidth + 0.3 : railWidth;
+      const fullUpCoords = sc.fullUpTrack.map((p) => [p.lng, p.lat]);
+      const fullDownCoords = sc.fullDownTrack.map((p) => [p.lng, p.lat]);
+
+      // 1) 整段連續白色套管描邊（確保轉彎／站口 0 斷裂缺口）
+      const casingOpacity = mapViewMode === 'od-flow' ? 0.35 : 0.8;
+      lineFeatures.push(
+        {
+          type: 'Feature',
+          properties: { kind: 'casing', width: casingWidth, opacity: casingOpacity },
+          geometry: { type: 'LineString', coordinates: fullUpCoords },
+        },
+        {
+          type: 'Feature',
+          properties: { kind: 'casing', width: casingWidth, opacity: casingOpacity },
+          geometry: { type: 'LineString', coordinates: fullDownCoords },
+        }
+      );
+
+      // 2) 雙島四線平滑 S 型分叉外側越行軌道
+      for (const outer of sc.outerBypassTracks) {
+        const oCoords = outer.map((p) => [p.lng, p.lat]);
+        lineFeatures.push(
+          {
+            type: 'Feature',
+            properties: { kind: 'casing', width: casingWidth, opacity: casingOpacity },
+            geometry: { type: 'LineString', coordinates: oCoords },
+          },
+          {
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind: 'solid',
+              color: sc.lineColor,
+              width: Math.max(1.6, lineRailWidth - 0.25),
+              opacity: mapViewMode === 'od-flow' ? 0.38 : 0.94,
+            },
+            geometry: { type: 'LineString', coordinates: oCoords },
+          }
+        );
+      }
+
+      // 3) 依區間切片繪製著色軌道（共享精準邊界頂點 + 圓頭連接）
+      for (const seg of sc.segments) {
+        const { fromId, toId, sectionIndex, segmentIndex } = seg;
         const fromSt = stations[fromId];
         const toSt = stations[toId];
         if (!fromSt || !toSt) continue;
@@ -711,36 +936,19 @@ export function sync25dLinesLayer(params: {
           toId
         );
         const underConstruction = !isSegmentOperational(segMeta);
-        const activeWaypoints =
-          dragWaypointOverride &&
-          dragWaypointOverride.lineId === line.id &&
-          dragWaypointOverride.fromId === fromId &&
-          dragWaypointOverride.toId === toId
-            ? dragWaypointOverride.waypoints
-            : segMeta.waypoints;
-
-        const curveGeoPts = sampleSegmentCurve(
-          getStationPos(fromSt),
-          getStationPos(toSt),
-          activeWaypoints
-        );
-        const coords = curveGeoPts.map((pt) => [pt.lng, pt.lat]);
-
         const isSelected =
           selection?.kind === 'segment' &&
           selection.lineId === line.id &&
           selection.sectionIndex === sectionIndex &&
-          selection.segmentIndex === idx;
-
+          selection.segmentIndex === segmentIndex;
         const segFlow =
           odEvaluation.segments[undirectedSegmentKey(line.id, fromId, toId)];
 
         let strokeColor = line.color;
-        let baseWeight = isActive ? 6 : 4.5;
         let restOpacity = underConstruction
           ? isSelected
             ? 0.85
-            : 0.58
+            : 0.56
           : isActive || isSelected
           ? 1
           : 0.94;
@@ -751,22 +959,11 @@ export function sync25dLinesLayer(params: {
             restOpacity = 0.45;
           } else {
             const lf = segFlow?.loadFactor ?? 0;
-            if (lf >= 0.9) {
-              strokeColor = '#e11d48';
-              baseWeight = 7.2;
-              restOpacity = 0.98;
-            } else if (lf >= 0.65) {
-              strokeColor = '#d97706';
-              baseWeight = 6.2;
-              restOpacity = 0.96;
-            } else {
-              strokeColor = '#16a34a';
-              baseWeight = 5.2;
-              restOpacity = 0.92;
-            }
+            strokeColor = lf >= 0.9 ? '#e11d48' : lf >= 0.65 ? '#d97706' : '#16a34a';
+            restOpacity = 0.96;
           }
         } else if (mapViewMode === 'od-flow') {
-          restOpacity = underConstruction ? 0.24 : 0.44;
+          restOpacity = underConstruction ? 0.22 : 0.42;
         }
 
         const dashKind = underConstruction
@@ -777,54 +974,32 @@ export function sync25dLinesLayer(params: {
           ? 'at-grade'
           : 'solid';
 
+        const centerCoords = seg.centerLine.map((p) => [p.lng, p.lat]);
+        const upCoords = seg.upTrack.map((p) => [p.lng, p.lat]);
+        const downCoords = seg.downTrack.map((p) => [p.lng, p.lat]);
+
         if (isSelected) {
           lineFeatures.push({
             type: 'Feature',
-            properties: {
-              kind: 'selection',
-              width: baseWeight + 9,
-            },
-            geometry: { type: 'LineString', coordinates: coords },
+            properties: { kind: 'selection', width: lineRailWidth * 4 + 6 },
+            geometry: { type: 'LineString', coordinates: centerCoords },
           });
         }
 
         if (segMeta.alignment === 'elevated' && !underConstruction) {
           lineFeatures.push({
             type: 'Feature',
-            properties: {
-              kind: 'elevated-shadow',
-              width: baseWeight + 4,
-            },
-            geometry: { type: 'LineString', coordinates: coords },
+            properties: { kind: 'elevated-shadow', width: lineRailWidth * 2 + 5 },
+            geometry: { type: 'LineString', coordinates: centerCoords },
           });
         }
 
-        lineFeatures.push({
-          type: 'Feature',
-          properties: {
-            kind: 'casing',
-            width: baseWeight + 5,
-            opacity:
-              mapViewMode === 'od-flow'
-                ? 0.55
-                : underConstruction
-                ? 0.82
-                : 0.98,
-          },
-          geometry: { type: 'LineString', coordinates: coords },
-        });
-
+        const segFault = findActiveFaultOnSpan(activeFaults, line.id, fromId, toId);
         const curveGeoInfo = analyzeSegmentCurveGeometry(
           getStationPos(fromSt),
           getStationPos(toSt),
-          activeWaypoints,
+          segMeta.waypoints,
           segMeta.designSpeedKmh ?? 80
-        );
-        const segFault = findActiveFaultOnSpan(
-          activeFaults,
-          line.id,
-          fromId,
-          toId
         );
         const isTimedConstruction =
           underConstruction &&
@@ -838,57 +1013,332 @@ export function sync25dLinesLayer(params: {
             properties: {
               kind: 'fence',
               color: isTimedConstruction ? '#f59e0b' : '#94a3b8',
-              width: baseWeight + 4,
-              opacity: 0.44,
+              width: lineRailWidth * 2 + 6,
+              opacity: 0.4,
             },
-            geometry: { type: 'LineString', coordinates: coords },
+            geometry: { type: 'LineString', coordinates: centerCoords },
           });
-        }
-
-        if (curveGeoInfo.hasSharpBend && !segFault) {
+        } else if (curveGeoInfo.hasSharpBend && !segFault) {
           lineFeatures.push({
             type: 'Feature',
             properties: {
               kind: 'fence',
               color: '#f59e0b',
-              width: baseWeight + 4.5,
-              opacity: 0.72,
+              width: lineRailWidth * 2 + 6,
+              opacity: 0.65,
             },
-            geometry: { type: 'LineString', coordinates: coords },
+            geometry: { type: 'LineString', coordinates: centerCoords },
           });
         }
-
         if (segFault) {
-          const isCriticalFault =
+          const isCritical =
             segFault.type === 'single-track-block' ||
             segFault.type === 'track-intrusion';
           lineFeatures.push({
             type: 'Feature',
             properties: {
               kind: 'fence',
-              color: isCriticalFault ? '#e11d48' : '#d97706',
-              width: baseWeight + 8,
-              opacity: 0.75,
+              color: isCritical ? '#e11d48' : '#d97706',
+              width: lineRailWidth * 2 + 9,
+              opacity: 0.72,
             },
-            geometry: { type: 'LineString', coordinates: coords },
+            geometry: { type: 'LineString', coordinates: centerCoords },
           });
         }
 
+        lineFeatures.push(
+          {
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind,
+              color: strokeColor,
+              width: underConstruction ? Math.max(1.4, lineRailWidth - 0.5) : lineRailWidth,
+              opacity: restOpacity,
+            },
+            geometry: { type: 'LineString', coordinates: upCoords },
+          },
+          {
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind,
+              color: strokeColor,
+              width: underConstruction ? Math.max(1.4, lineRailWidth - 0.5) : lineRailWidth,
+              opacity: restOpacity,
+            },
+            geometry: { type: 'LineString', coordinates: downCoords },
+          }
+        );
+      }
+
+      // 4) 站台多邊形（貼合曲線切線）
+      for (const plat of sc.platforms) {
+        const ring = plat.corners.map((p) => [p.lng, p.lat]);
+        ring.push(ring[0]);
+        platformFeatures.push({
+          type: 'Feature',
+          properties: {
+            color: plat.color,
+            strokeColor: plat.strokeColor,
+          },
+          geometry: { type: 'Polygon', coordinates: [ring] },
+        });
+      }
+
+      // 5) 單渡線 / 八字交叉渡線 / 折返線 / 中置存車袋軌
+      for (const extra of sc.crossoverTracks) {
+        if (extra.length < 2) continue;
+        const eCoords = extra.map((p) => [p.lng, p.lat]);
+        lineFeatures.push(
+          {
+            type: 'Feature',
+            properties: { kind: 'casing', width: casingWidth - 0.6, opacity: 0.72 },
+            geometry: { type: 'LineString', coordinates: eCoords },
+          },
+          {
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind: 'solid',
+              color: sc.lineColor,
+              width: Math.max(1.5, lineRailWidth - 0.45),
+              opacity: mapViewMode === 'od-flow' ? 0.42 : 0.92,
+            },
+            geometry: { type: 'LineString', coordinates: eCoords },
+          }
+        );
+      }
+
+      // 6) 預留延伸道與預留換乘聯絡線（虛線淡色呈現）
+      for (const prov of sc.provisionTracks) {
+        if (prov.length < 2) continue;
         lineFeatures.push({
           type: 'Feature',
           properties: {
             kind: 'core',
-            dashKind,
-            color: strokeColor,
-            width: baseWeight,
-            opacity: restOpacity,
+            dashKind: 'provision',
+            color: sc.lineColor,
+            width: Math.max(1.3, lineRailWidth - 0.7),
+            opacity: mapViewMode === 'od-flow' ? 0.25 : 0.48,
           },
-          geometry: { type: 'LineString', coordinates: coords },
+          geometry: {
+            type: 'LineString',
+            coordinates: prov.map((p) => [p.lng, p.lat]),
+          },
         });
       }
-    });
+
+      // 7) 止衝擋 T 型垂直橫線（Buffer Stop）
+      for (const [b1, b2] of sc.bufferStopBars) {
+        platformFeatures.push({
+          type: 'Feature',
+          properties: { color: '#0f172a' },
+          geometry: {
+            type: 'LineString',
+            coordinates: [
+              [b1.lng, b1.lat],
+              [b2.lng, b2.lat],
+            ],
+          },
+        });
+      }
+    }
+  } else {
+    for (const line of lines) {
+      const isActive = line.id === activeLineId;
+      const sections = getLineSections(line);
+      sections.forEach((sec, sectionIndex) => {
+        for (let idx = 0; idx < sec.length - 1; idx += 1) {
+          const fromId = sec[idx];
+          const toId = sec[idx + 1];
+          const fromSt = stations[fromId];
+          const toSt = stations[toId];
+          if (!fromSt || !toSt) continue;
+
+          const segMeta = resolveOrientedSegmentMeta(
+            line.segmentMeta,
+            fromId,
+            toId
+          );
+          const underConstruction = !isSegmentOperational(segMeta);
+          const activeWaypoints =
+            dragWaypointOverride &&
+            dragWaypointOverride.lineId === line.id &&
+            dragWaypointOverride.fromId === fromId &&
+            dragWaypointOverride.toId === toId
+              ? dragWaypointOverride.waypoints
+              : segMeta.waypoints;
+
+          const curveGeoPts = sampleSegmentCurve(
+            getStationPos(fromSt),
+            getStationPos(toSt),
+            activeWaypoints
+          );
+          const coords = curveGeoPts.map((pt) => [pt.lng, pt.lat]);
+
+          const isSelected =
+            selection?.kind === 'segment' &&
+            selection.lineId === line.id &&
+            selection.sectionIndex === sectionIndex &&
+            selection.segmentIndex === idx;
+
+          const segFlow =
+            odEvaluation.segments[undirectedSegmentKey(line.id, fromId, toId)];
+
+          let strokeColor = line.color;
+          let baseWeight = isActive ? 6 : 4.5;
+          let restOpacity = underConstruction
+            ? isSelected
+              ? 0.85
+              : 0.58
+            : isActive || isSelected
+            ? 1
+            : 0.94;
+
+          if (mapViewMode === 'congestion') {
+            if (underConstruction) {
+              strokeColor = '#94a3b8';
+              restOpacity = 0.45;
+            } else {
+              const lf = segFlow?.loadFactor ?? 0;
+              if (lf >= 0.9) {
+                strokeColor = '#e11d48';
+                baseWeight = 7.2;
+                restOpacity = 0.98;
+              } else if (lf >= 0.65) {
+                strokeColor = '#d97706';
+                baseWeight = 6.2;
+                restOpacity = 0.96;
+              } else {
+                strokeColor = '#16a34a';
+                baseWeight = 5.2;
+                restOpacity = 0.92;
+              }
+            }
+          } else if (mapViewMode === 'od-flow') {
+            restOpacity = underConstruction ? 0.24 : 0.44;
+          }
+
+          const dashKind = underConstruction
+            ? 'planned'
+            : segMeta.alignment === 'elevated'
+            ? 'elevated'
+            : segMeta.alignment === 'at-grade'
+            ? 'at-grade'
+            : 'solid';
+
+          if (isSelected) {
+            lineFeatures.push({
+              type: 'Feature',
+              properties: { kind: 'selection', width: baseWeight + 9 },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+
+          if (segMeta.alignment === 'elevated' && !underConstruction) {
+            lineFeatures.push({
+              type: 'Feature',
+              properties: { kind: 'elevated-shadow', width: baseWeight + 4 },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+
+          lineFeatures.push({
+            type: 'Feature',
+            properties: {
+              kind: 'casing',
+              width: baseWeight + 5,
+              opacity:
+                mapViewMode === 'od-flow'
+                  ? 0.55
+                  : underConstruction
+                  ? 0.82
+                  : 0.98,
+            },
+            geometry: { type: 'LineString', coordinates: coords },
+          });
+
+          const curveGeoInfo = analyzeSegmentCurveGeometry(
+            getStationPos(fromSt),
+            getStationPos(toSt),
+            activeWaypoints,
+            segMeta.designSpeedKmh ?? 80
+          );
+          const segFault = findActiveFaultOnSpan(
+            activeFaults,
+            line.id,
+            fromId,
+            toId
+          );
+          const isTimedConstruction =
+            underConstruction &&
+            typeof segMeta.constructionStartTotalMinute === 'number' &&
+            typeof segMeta.constructionDurationMinutes === 'number' &&
+            segMeta.constructionDurationMinutes > 0;
+
+          if (underConstruction) {
+            lineFeatures.push({
+              type: 'Feature',
+              properties: {
+                kind: 'fence',
+                color: isTimedConstruction ? '#f59e0b' : '#94a3b8',
+                width: baseWeight + 4,
+                opacity: 0.44,
+              },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+
+          if (curveGeoInfo.hasSharpBend && !segFault) {
+            lineFeatures.push({
+              type: 'Feature',
+              properties: {
+                kind: 'fence',
+                color: '#f59e0b',
+                width: baseWeight + 4.5,
+                opacity: 0.72,
+              },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+
+          if (segFault) {
+            const isCriticalFault =
+              segFault.type === 'single-track-block' ||
+              segFault.type === 'track-intrusion';
+            lineFeatures.push({
+              type: 'Feature',
+              properties: {
+                kind: 'fence',
+                color: isCriticalFault ? '#e11d48' : '#d97706',
+                width: baseWeight + 8,
+                opacity: 0.75,
+              },
+              geometry: { type: 'LineString', coordinates: coords },
+            });
+          }
+
+          lineFeatures.push({
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind,
+              color: strokeColor,
+              width: baseWeight,
+              opacity: restOpacity,
+            },
+            geometry: { type: 'LineString', coordinates: coords },
+          });
+        }
+      });
+    }
   }
 
+  setSourceData(mlMap, SRC_PLATFORMS, {
+    type: 'FeatureCollection',
+    features: platformFeatures,
+  });
   setSourceData(mlMap, SRC_LINES, {
     type: 'FeatureCollection',
     features: lineFeatures,
@@ -1113,3 +1563,111 @@ export function sync25dPreviewLayer(params: {
 export function resolve25dAlignmentLabel(align: TrackAlignmentType): string {
   return align === 'elevated' ? '高架' : align === 'at-grade' ? '地面' : '地下';
 }
+
+function slicePolylineByFraction(
+  pts: GeoPoint[],
+  fraction: number
+): { sliced: GeoPoint[]; tip: GeoPoint | null } {
+  if (pts.length === 0) return { sliced: [], tip: null };
+  if (pts.length === 1) return { sliced: [pts[0]], tip: pts[0] };
+  const clamped = Math.max(0, Math.min(1, fraction));
+  if (clamped <= 0.001) return { sliced: [pts[0]], tip: pts[0] };
+  if (clamped >= 0.999) return { sliced: pts, tip: pts[pts.length - 1] };
+
+  const segLens: number[] = [];
+  let total = 0;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const dx = pts[i + 1].lng - pts[i].lng;
+    const dy = pts[i + 1].lat - pts[i].lat;
+    const len = Math.hypot(dx, dy);
+    segLens.push(len);
+    total += len;
+  }
+  if (total <= 1e-12) return { sliced: [pts[0]], tip: pts[0] };
+
+  const target = total * clamped;
+  let accum = 0;
+  const sliced: GeoPoint[] = [pts[0]];
+  for (let i = 0; i < segLens.length; i += 1) {
+    const segLen = segLens[i];
+    if (accum + segLen >= target) {
+      const localT = segLen > 1e-12 ? (target - accum) / segLen : 0;
+      const tip: GeoPoint = {
+        lat: pts[i].lat + (pts[i + 1].lat - pts[i].lat) * localT,
+        lng: pts[i].lng + (pts[i + 1].lng - pts[i].lng) * localT,
+      };
+      sliced.push(tip);
+      return { sliced, tip };
+    }
+    sliced.push(pts[i + 1]);
+    accum += segLen;
+  }
+  return { sliced: pts, tip: pts[pts.length - 1] };
+}
+
+export function sync25dReplayLayer(
+  mlMap: MapLibreMap,
+  replayOverlay: ReplayOverlayState | null | undefined
+): void {
+  if (!mlMap.getSource(SRC_REPLAY)) return;
+  if (!replayOverlay || !replayOverlay.active) {
+    setSourceData(mlMap, SRC_REPLAY, EMPTY_FC);
+    return;
+  }
+
+  const features: GeoJSON.Feature[] = [];
+
+  if (replayOverlay.showFutureGhost) {
+    for (const seg of replayOverlay.ghostSegments) {
+      const pts = sampleSegmentCurve(seg.fromPos, seg.toPos, seg.waypoints, 18);
+      if (pts.length >= 2) {
+        features.push({
+          type: 'Feature',
+          properties: { kind: 'ghost-line', color: seg.color },
+          geometry: {
+            type: 'LineString',
+            coordinates: pts.map((p) => [p.lng, p.lat]),
+          },
+        });
+      }
+    }
+    for (const st of replayOverlay.ghostStations) {
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'ghost-pt' },
+        geometry: {
+          type: 'Point',
+          coordinates: [st.position.lng, st.position.lat],
+        },
+      });
+    }
+  }
+
+  for (const grow of replayOverlay.growingSegments) {
+    const fullPts = sampleSegmentCurve(grow.fromPos, grow.toPos, grow.waypoints, 28);
+    const { sliced, tip } = slicePolylineByFraction(fullPts, grow.progress);
+    if (sliced.length >= 2) {
+      const coords = sliced.map((p) => [p.lng, p.lat]);
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'glow', color: grow.color },
+        geometry: { type: 'LineString', coordinates: coords },
+      });
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'core', color: grow.color },
+        geometry: { type: 'LineString', coordinates: coords },
+      });
+    }
+    if (tip && grow.progress > 0.02 && grow.progress < 0.995) {
+      features.push({
+        type: 'Feature',
+        properties: { kind: 'brush', color: grow.color },
+        geometry: { type: 'Point', coordinates: [tip.lng, tip.lat] },
+      });
+    }
+  }
+
+  setSourceData(mlMap, SRC_REPLAY, { type: 'FeatureCollection', features });
+}
+

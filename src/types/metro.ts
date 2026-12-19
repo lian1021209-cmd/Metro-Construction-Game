@@ -93,6 +93,10 @@ export interface MetroStation {
     isLoading?: boolean;
     manuallyEdited?: boolean;
   };
+  /** 建造順序序號（遞增整數，用於建造回放時間軸；舊存檔自動補齊） */
+  buildIndex?: number;
+  /** 建造時的遊戲總分鐘數（用於建造回放時間顯示） */
+  builtAt?: number;
   /** 預留擴展字段：後續接入客流仿真模塊 */
   flowMetrics?: {
     dailyBoardings: number | null;
@@ -100,6 +104,70 @@ export interface MetroStation {
     transferVolume: number | null;
     congestionRatio: number | null;
   };
+  /** 自訂站內月台與站廳網格設計 */
+  interiorLayout?: StationInteriorLayout;
+  /** 由站內月台設計器即時計算並回寫營運的指標 */
+  interiorMetrics?: StationInteriorMetrics;
+}
+
+export type StationFloorId = 'B1' | 'B2' | 'B3';
+
+export type StationInteriorTileKind =
+  | 'floor'
+  | 'paid-floor'
+  | 'track'
+  | 'escalator'
+  | 'stairs'
+  | 'elevator'
+  | 'gate'
+  | 'exit'
+  | 'psd'
+  | 'wall';
+
+export interface StationInteriorCell {
+  kind: StationInteriorTileKind;
+  rotation?: 0 | 90 | 180 | 270;
+  lineId?: string;
+  exitLabel?: string;
+}
+
+export interface StationInteriorFloorLayout {
+  cols: number;
+  rows: number;
+  cells: Record<string, StationInteriorCell>;
+}
+
+export interface StationInteriorLayout {
+  floors: Partial<Record<StationFloorId, StationInteriorFloorLayout>>;
+  hasB3?: boolean;
+}
+
+export interface StationInteriorMetrics {
+  totalAreaCells: number;
+  concourseAreaCells: number;
+  platformAreaCells: number;
+  trackCellCount: number;
+  escalatorCount: number;
+  stairsCount: number;
+  elevatorCount: number;
+  gateCount: number;
+  exitCount: number;
+  psdCount: number;
+  wallCount: number;
+  /** 站內通行容量倍率（影響擁擠度與候車舒適閾值，約 0.78 ~ 1.95） */
+  capacityBonusFactor: number;
+  /** 預估站內平均步行／換乘時間（分鐘） */
+  estimatedTransferMinutes: number;
+  /** 各組線路對的精準換乘步行時間（key: minLineId|maxLineId） */
+  linePairTransferMinutes: Record<string, number>;
+  /** 是否偵測到屏蔽門完整覆蓋 */
+  hasFullPsdCoverage: boolean;
+  /** 估算站體土建與機電造價（億元） */
+  estimatedBuildCostYi: number;
+  /** 估算站內每日維護成本（萬元／日） */
+  estimatedDailyMaintWan: number;
+  /** 自動識別的站台型態標籤 */
+  detectedLayoutLabel: string;
 }
 
 export type SegmentOperationStatus = 'operational' | 'under-construction';
@@ -119,6 +187,14 @@ export interface SegmentMeta {
   waypoints?: GeoPoint[];
   /** 是否经由实景水系（地图水体图层实时检测或流域几何判定，用于盾构/沉管造价与工期） */
   crossesWater?: boolean;
+  /** 建造順序序號（遞增整數） */
+  buildIndex?: number;
+  /** 建造時的遊戲總分鐘數 */
+  builtAt?: number;
+  /** 正式開通時的建造順序序號（由在建/預留轉為營運時記錄） */
+  openedBuildIndex?: number;
+  /** 正式開通時的遊戲總分鐘數 */
+  openedAt?: number;
   /** 预留扩展字段：后续接入区间断面客流 */
   flowMetrics?: {
     sectionFlow: number | null;
@@ -169,6 +245,10 @@ export interface MetroDepot {
   leadWaypoints?: GeoPoint[];
   /** 出入段线是否跨江跨河 */
   crossesWater?: boolean;
+  /** 建造順序序號 */
+  buildIndex?: number;
+  /** 建造時的遊戲總分鐘數 */
+  builtAt?: number;
 }
 
 export interface MetroSubstation {
@@ -178,6 +258,10 @@ export interface MetroSubstation {
   tier: SubstationTier;
   /** 显式指定供电接入的线路 ID（空数组或未指定时自动覆盖辐射半径内运营线路） */
   connectedLineIds?: string[];
+  /** 建造順序序號 */
+  buildIndex?: number;
+  /** 建造時的遊戲總分鐘數 */
+  builtAt?: number;
 }
 
 export interface MetroLine {
@@ -242,6 +326,8 @@ export interface LayerVisibility {
 }
 
 export type MapCameraDimension = '2d' | '2.5d';
+
+export type TrackRenderMode = 'simple' | 'schematic';
 
 export type EditorToolMode =
   | 'select'

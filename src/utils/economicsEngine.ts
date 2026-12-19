@@ -958,6 +958,13 @@ export function computeDailyFinanceReport(
   let dailyStationOpWan = 0;
   for (const st of Object.values(stations)) {
     if (!operationalStationIds.has(st.id)) continue;
+    if (
+      typeof st.interiorMetrics?.estimatedDailyMaintWan === 'number' &&
+      st.interiorMetrics.estimatedDailyMaintWan > 0
+    ) {
+      dailyStationOpWan += st.interiorMetrics.estimatedDailyMaintWan;
+      continue;
+    }
     const base = STATION_OP_WAN_PER_DAY[st.alignment];
     const mult = STATION_OP_PLATFORM_FACTOR[st.platformType];
     const carFactor = getStationPlatformCostFactor(

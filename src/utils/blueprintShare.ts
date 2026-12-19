@@ -128,6 +128,8 @@ export function serializeBlueprintToJson(
             },
           }
         : {}),
+      ...(typeof st.buildIndex === 'number' ? { buildIndex: st.buildIndex } : {}),
+      ...(typeof st.builtAt === 'number' ? { builtAt: st.builtAt } : {}),
     };
   }
 
@@ -147,6 +149,8 @@ export function serializeBlueprintToJson(
         ? { leadWaypoints: dp.leadWaypoints }
         : {}),
       ...(dp.crossesWater ? { crossesWater: true } : {}),
+      ...(typeof dp.buildIndex === 'number' ? { buildIndex: dp.buildIndex } : {}),
+      ...(typeof dp.builtAt === 'number' ? { builtAt: dp.builtAt } : {}),
     };
   }
 
@@ -163,6 +167,8 @@ export function serializeBlueprintToJson(
       ...(sub.connectedLineIds && sub.connectedLineIds.length > 0
         ? { connectedLineIds: [...sub.connectedLineIds] }
         : {}),
+      ...(typeof sub.buildIndex === 'number' ? { buildIndex: sub.buildIndex } : {}),
+      ...(typeof sub.builtAt === 'number' ? { builtAt: sub.builtAt } : {}),
     };
   }
 
@@ -433,6 +439,12 @@ export function parseAndValidateBlueprintJson(
             },
           }
         : {}),
+      ...(typeof rec.buildIndex === 'number' && Number.isFinite(rec.buildIndex)
+        ? { buildIndex: rec.buildIndex }
+        : {}),
+      ...(typeof rec.builtAt === 'number' && Number.isFinite(rec.builtAt)
+        ? { builtAt: rec.builtAt }
+        : {}),
     };
   }
 
@@ -493,6 +505,12 @@ export function parseAndValidateBlueprintJson(
           : {}),
         ...(leadWaypoints.length > 0 ? { leadWaypoints } : {}),
         ...(dRec.crossesWater === true ? { crossesWater: true } : {}),
+        ...(typeof dRec.buildIndex === 'number' && Number.isFinite(dRec.buildIndex)
+          ? { buildIndex: dRec.buildIndex }
+          : {}),
+        ...(typeof dRec.builtAt === 'number' && Number.isFinite(dRec.builtAt)
+          ? { builtAt: dRec.builtAt }
+          : {}),
       };
     }
   }
@@ -538,6 +556,12 @@ export function parseAndValidateBlueprintJson(
         tier,
         ...(connectedLineIds && connectedLineIds.length > 0
           ? { connectedLineIds }
+          : {}),
+        ...(typeof sRec.buildIndex === 'number' && Number.isFinite(sRec.buildIndex)
+          ? { buildIndex: sRec.buildIndex }
+          : {}),
+        ...(typeof sRec.builtAt === 'number' && Number.isFinite(sRec.builtAt)
+          ? { builtAt: sRec.builtAt }
           : {}),
       };
     }
@@ -629,6 +653,19 @@ export function parseAndValidateBlueprintJson(
           ...(status ? { status } : {}),
           ...(waypoints.length > 0 ? { waypoints } : {}),
           ...(mv.crossesWater === true ? { crossesWater: true } : {}),
+          ...(typeof mv.buildIndex === 'number' && Number.isFinite(mv.buildIndex)
+            ? { buildIndex: mv.buildIndex }
+            : {}),
+          ...(typeof mv.builtAt === 'number' && Number.isFinite(mv.builtAt)
+            ? { builtAt: mv.builtAt }
+            : {}),
+          ...(typeof mv.openedBuildIndex === 'number' &&
+          Number.isFinite(mv.openedBuildIndex)
+            ? { openedBuildIndex: mv.openedBuildIndex }
+            : {}),
+          ...(typeof mv.openedAt === 'number' && Number.isFinite(mv.openedAt)
+            ? { openedAt: mv.openedAt }
+            : {}),
         };
       }
     }

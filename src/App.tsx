@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Crosshair, Navigation, X } from 'lucide-react';
 import { AchievementsModal } from './components/AchievementsModal';
 import { AnnualReportModal } from './components/AnnualReportModal';
+import { BuildReplayBar, type ReplaySpeed } from './components/BuildReplayBar';
 import {
   CityMissionBar,
   CityMissionSummaryContent,
@@ -14,6 +15,7 @@ import { OperationGradeModal } from './components/OperationGradeModal';
 import { PlanningToolDock } from './components/PlanningToolDock';
 import { SaveShareModal } from './components/SaveShareModal';
 import { StartScreen } from './components/StartScreen';
+import { StationInteriorEditorModal } from './components/StationInteriorEditorModal';
 import { TopToolbar } from './components/TopToolbar';
 import { BASEMAP_SOURCES, CITY_PRESETS } from './data/defaultBlueprint';
 import { useCityMissions } from './hooks/useCityMissions';
@@ -33,11 +35,16 @@ import type {
   SegmentOperationStatus,
   SubstationTier,
   TrackAlignmentType,
+  TrackRenderMode,
   TrackedPassengerPlan,
 } from './types/metro';
 import { ACHIEVEMENT_SPECS } from './utils/achievementsAndReports';
+import {
+  buildTimelineEvents,
+  projectNetworkAtReplayStep,
+} from './utils/buildTimeline';
 import { exportCleanBlueprintPng } from './utils/exportBlueprintPng';
-import { getLineSections } from './utils/lineSections';
+import { getLineSections, getLineUniqueStationIds } from './utils/lineSections';
 import { evaluateOperationGrade } from './utils/operationGrade';
 import {
   computeLiveTrainTelemetry,
@@ -181,11 +188,22 @@ export default function App() {
     useState<TrackAlignmentType>('underground');
   const [cameraDimension, setCameraDimension] =
     useState<MapCameraDimension>('2d');
+  const [trackRenderMode, setTrackRenderMode] =
+    useState<TrackRenderMode>('simple');
   const [reset25dCameraSignal, setReset25dCameraSignal] = useState(0);
   const [trackedPassenger, setTrackedPassenger] =
     useState<TrackedPassengerPlan | null>(null);
   const [followingTrainId, setFollowingTrainId] = useState<string | null>(null);
   const [followBearingEnabled, setFollowBearingEnabled] = useState(false);
+  const [editingInteriorStationId, setEditingInteriorStationId] = useState<
+    string | null
+  >(null);
+  const [replayMode, setReplayMode] = useState(false);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replayProgress, setReplayProgress] = useState(0);
+  const [replaySpeed, setReplaySpeed] = useState<ReplaySpeed>(4);
+  const [replayShowFutureGhost, setReplayShowFutureGhost] = useState(true);
+  const [replayShowTrains, setReplayShowTrains] = useState(true);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -273,7 +291,16 @@ export default function App() {
       else if (e.key === '6') setToolMode('build-substation');
       else if (e.key === 'v' || e.key === 'V') {
         setCameraDimension((prev) => (prev === '2d' ? '2.5d' : '2d'));
+      } else if (e.key === 't' || e.key === 'T') {
+        setTrackRenderMode((prev) =>
+          prev === 'simple' ? 'schematic' : 'simple'
+        );
       } else if (e.key === 'Escape') {
+        if (replayMode) {
+          setReplayMode(false);
+          setReplayPlaying(false);
+          return;
+        }
         if (followingTrainId) {
           setFollowingTrainId(null);
           return;
@@ -287,7 +314,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [followingTrainId, selectTarget]);
+  }, [followingTrainId, replayMode, selectTarget]);
 
   const currentCityLabel = customCity
     ? customCity.name
@@ -404,7 +431,97 @@ export default function App() {
 
   useEffect(() => {
     setTrackedPassenger(null);
+    setReplayMode(false);
+    setReplayPlaying(false);
   }, [networkEpoch]);
+
+  const replayTimeline = useMemo(() => {
+    if (!replayMode) return null;
+    return buildTimelineEvents(
+      stations,
+      lines,
+      depots,
+      substations,
+      displayTotalMinute
+    );
+    // 進入回放後固定參考當前總分鐘基線，避免時鐘滴答重算整個時間軸
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replayMode, stations, lines, depots, substations]);
+
+  const replayProjection = useMemo(() => {
+    if (!replayMode || !replayTimeline) return null;
+    return projectNetworkAtReplayStep(
+      { stations, lines, depots, substations },
+      replayTimeline,
+      replayProgress,
+      { showFutureGhost: replayShowFutureGhost }
+    );
+  }, [
+    depots,
+    lines,
+    replayMode,
+    replayProgress,
+    replayShowFutureGhost,
+    replayTimeline,
+    stations,
+    substations,
+  ]);
+
+  useEffect(() => {
+    if (!replayMode || !replayPlaying || !replayTimeline) return;
+    const totalSteps = replayTimeline.totalSteps;
+    if (totalSteps === 0) {
+      setReplayPlaying(false);
+      return;
+    }
+    let lastMs = performance.now();
+    let rafId = 0;
+    const tick = (nowMs: number) => {
+      const dtSec = Math.min(0.1, Math.max(0, (nowMs - lastMs) / 1000));
+      lastMs = nowMs;
+      // 1x 約 1.5s 一節點，4x / 12x / 24x 逐級加速
+      const stepDelta = dtSec * replaySpeed * 0.65;
+      setReplayProgress((prev) => {
+        const next = prev + stepDelta;
+        if (next >= totalSteps) {
+          setReplayPlaying(false);
+          return totalSteps;
+        }
+        return next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [replayMode, replayPlaying, replaySpeed, replayTimeline]);
+
+  const handleToggleReplayMode = useCallback(() => {
+    if (replayMode) {
+      setReplayMode(false);
+      setReplayPlaying(false);
+      return;
+    }
+    const checkTimeline = buildTimelineEvents(
+      stations,
+      lines,
+      depots,
+      substations,
+      displayTotalMinute
+    );
+    if (checkTimeline.totalSteps === 0) {
+      setStatusToast('目前尚無可回放的車站或線路，請先建造路網後再開啟回放');
+      return;
+    }
+    setFollowingTrainId(null);
+    selectTarget(null);
+    setToolMode('select');
+    setReplayProgress(0);
+    setReplayPlaying(true);
+    setReplayMode(true);
+    if (checkTimeline.hasSyntheticStamps) {
+      setStatusToast('已依現有路網順序補齊預設時間軸並開始回放');
+    }
+  }, [depots, displayTotalMinute, lines, replayMode, selectTarget, stations, substations]);
 
   const trackedPassengerState = useMemo(() => {
     if (!trackedPassenger) return null;
@@ -738,6 +855,8 @@ export default function App() {
           onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
           onExportScreenshot={() => void handleExportScreenshot()}
           isExportingScreenshot={screenshotMode}
+          isReplayMode={replayMode}
+          onToggleReplayMode={handleToggleReplayMode}
           missionSummaryContent={
             <CityMissionSummaryContent
               stage={gameplayState.stage}
@@ -911,26 +1030,29 @@ export default function App() {
           initialZoom={viewport.zoom}
           zoomLevel={viewport.zoom}
           cameraDimension={cameraDimension}
+          trackRenderMode={trackRenderMode}
           reset25dCameraSignal={reset25dCameraSignal}
           onAttachMap={attachMap}
           onAttachVectorMap={attachVectorMap}
           onAttachVectorCanvas={attachVectorCanvas}
           onSyncFromMap={syncFromMap}
-          stations={stations}
-          depots={depots}
-          substations={substations}
+          stations={replayProjection ? replayProjection.stations : stations}
+          depots={replayProjection ? replayProjection.depots : depots}
+          substations={
+            replayProjection ? replayProjection.substations : substations
+          }
           powerGridReport={powerGridReport}
-          lines={lines}
-          activeLineId={activeLineId}
-          toolMode={toolMode}
+          lines={replayProjection ? replayProjection.lines : lines}
+          activeLineId={replayMode ? null : activeLineId}
+          toolMode={replayMode ? 'select' : toolMode}
           depotBuildTier={depotBuildTier}
           substationBuildTier={substationBuildTier}
           brushBuildStatus={brushBuildStatus}
           brushAlignment={brushAlignment}
           instantBuild={economyMode !== 'business' && instantBuild}
           displayTotalMinute={displayTotalMinute}
-          selection={selection}
-          onSelect={selectTarget}
+          selection={replayMode ? null : selection}
+          onSelect={replayMode ? () => {} : selectTarget}
           onAddOrInsertStation={addOrInsertStation}
           onPlaceStandaloneStation={placeStandaloneStation}
           onPlaceDepot={placeDepot}
@@ -949,20 +1071,52 @@ export default function App() {
           layerVisibility={layerVisibility}
           mapViewMode={mapViewMode}
           odEvaluation={odEvaluation}
-          simSpeed={simSpeed}
+          simSpeed={replayMode ? (replayShowTrains ? Math.max(1, simSpeed) as 1 | 2 | 4 : 0) : simSpeed}
           simMinutesRef={simMinutesRef}
           stationWaiting={effectiveStationWaiting}
-          activeFaults={activeFaults}
-          trackedPassenger={trackedPassenger}
-          trackedPassengerState={trackedPassengerState}
-          followingTrainId={followingTrainId}
+          activeFaults={replayMode ? [] : activeFaults}
+          trackedPassenger={replayMode ? null : trackedPassenger}
+          trackedPassengerState={replayMode ? null : trackedPassengerState}
+          followingTrainId={replayMode ? null : followingTrainId}
           followBearingEnabled={followBearingEnabled}
           onCancelFollowTrain={handleCancelFollowTrain}
+          replayOverlay={replayProjection?.overlay ?? null}
+          hideTrains={replayMode && !replayShowTrains}
           hideUiForScreenshot={screenshotMode}
         />
       </main>
 
-      {!screenshotMode && (
+      {!screenshotMode && replayMode && replayTimeline && replayProjection && (
+        <BuildReplayBar
+          timeline={replayTimeline}
+          progress={replayProgress}
+          isPlaying={replayPlaying}
+          speed={replaySpeed}
+          showFutureGhost={replayShowFutureGhost}
+          showTrains={replayShowTrains}
+          currentEvent={replayProjection.currentEvent}
+          displayTotalMinute={replayProjection.displayTotalMinute}
+          completedStepCount={replayProjection.completedStepCount}
+          onTogglePlay={() => setReplayPlaying((p) => !p)}
+          onScrub={(val) => {
+            setReplayPlaying(false);
+            setReplayProgress(val);
+          }}
+          onChangeSpeed={setReplaySpeed}
+          onToggleFutureGhost={() => setReplayShowFutureGhost((v) => !v)}
+          onToggleShowTrains={() => setReplayShowTrains((v) => !v)}
+          onRestart={() => {
+            setReplayProgress(0);
+            setReplayPlaying(true);
+          }}
+          onExit={() => {
+            setReplayMode(false);
+            setReplayPlaying(false);
+          }}
+        />
+      )}
+
+      {!screenshotMode && !replayMode && (
         <PlanningToolDock
           toolMode={toolMode}
           onChangeToolMode={setToolMode}
@@ -986,11 +1140,13 @@ export default function App() {
           onToggleInstantBuild={handleToggleInstantBuild}
           cameraDimension={cameraDimension}
           onChangeCameraDimension={setCameraDimension}
+          trackRenderMode={trackRenderMode}
+          onChangeTrackRenderMode={setTrackRenderMode}
           onReset25dCamera={() => setReset25dCameraSignal((n) => n + 1)}
         />
       )}
 
-      {!screenshotMode && (
+      {!screenshotMode && !replayMode && (
         <FloatingInspector
           cityPreset={cityPreset}
           customCity={customCity}
@@ -1028,6 +1184,9 @@ export default function App() {
           onBoostParallelLine={boostParallelLine}
           onUpdateStation={updateStation}
           onToggleStationPsd={toggleStationPsd}
+          onOpenInteriorEditor={(stationId) =>
+            setEditingInteriorStationId(stationId)
+          }
           onUpgradeStationTurnback={upgradeStationTurnback}
           onUpgradeStationTransferType={upgradeStationTransferType}
           onToggleThroughService={toggleStationThroughService}
@@ -1155,6 +1314,24 @@ export default function App() {
           onImportJson={handleImportJson}
         />
       )}
+
+      {!screenshotMode &&
+        editingInteriorStationId &&
+        stations[editingInteriorStationId] && (
+          <StationInteriorEditorModal
+            station={stations[editingInteriorStationId]}
+            servingLines={lines.filter((ln) =>
+              getLineUniqueStationIds(ln).includes(editingInteriorStationId)
+            )}
+            onClose={() => setEditingInteriorStationId(null)}
+            onApply={(stationId, patch, metrics) => {
+              updateStation(stationId, patch);
+              setStatusToast(
+                `已套用「${stations[stationId]?.name ?? ''}」站內月台（${metrics.detectedLayoutLabel} · 容量 ${metrics.capacityBonusFactor.toFixed(2)}×）`
+              );
+            }}
+          />
+        )}
 
     </div>
   );

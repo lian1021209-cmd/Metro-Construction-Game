@@ -7,6 +7,7 @@ import {
   FileBarChart2,
   FolderKanban,
   Grid,
+  History,
   Home,
   Layers,
   MessageSquare,
@@ -76,6 +77,8 @@ interface TopToolbarProps {
   onOpenFeedbackModal: () => void;
   onExportScreenshot: () => void;
   isExportingScreenshot: boolean;
+  isReplayMode?: boolean;
+  onToggleReplayMode?: () => void;
   missionSummaryContent?: React.ReactNode;
   children?: React.ReactNode;
 }
@@ -143,6 +146,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenFeedbackModal,
   onExportScreenshot,
   isExportingScreenshot,
+  isReplayMode = false,
+  onToggleReplayMode,
   missionSummaryContent,
   children,
 }) => {
@@ -300,6 +305,27 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </div>
 
           <span className="h-3.5 w-px bg-slate-900/[0.08] shrink-0" aria-hidden="true" />
+
+          {/* 建造順序回放入口 */}
+          {onToggleReplayMode && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleReplayMode}
+                aria-pressed={isReplayMode}
+                title="建造順序回放動畫：依序重播整座路網的誕生過程"
+                className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isReplayMode
+                    ? 'bg-sky-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-900/[0.05] hover:text-slate-900'
+                }`}
+              >
+                <History className="h-3 w-3 shrink-0" />
+                <span>回放</span>
+              </button>
+              <span className="h-3.5 w-px bg-slate-900/[0.08] shrink-0" aria-hidden="true" />
+            </>
+          )}
 
           {/* 展开次要数据与城市设置 */}
           <button
