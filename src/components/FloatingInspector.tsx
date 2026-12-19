@@ -30,6 +30,7 @@ import type {
   GeoPoint,
   LineRollingStockType,
   LiveTrainTelemetry,
+  MapCameraDimension,
   MetroDepot,
   MetroLine,
   MetroStation,
@@ -186,6 +187,11 @@ interface FloatingInspectorProps {
   onSelectTrackedPassengerPlan?: (plan: TrackedPassengerPlan) => void;
   onClearTrackedPassenger?: () => void;
   liveTrainTelemetry?: LiveTrainTelemetry | null;
+  cameraDimension?: MapCameraDimension;
+  followingTrainId?: string | null;
+  followBearingEnabled?: boolean;
+  onToggleFollowTrain?: (trainId: string) => void;
+  onToggleFollowBearing?: () => void;
   segmentWear?: Record<string, number>;
   activeFaults?: SegmentFault[];
   onRepairFault?: (faultId: string) => void;
@@ -300,6 +306,11 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onSelectTrackedPassengerPlan,
   onClearTrackedPassenger,
   liveTrainTelemetry,
+  cameraDimension = '2d',
+  followingTrainId = null,
+  followBearingEnabled = false,
+  onToggleFollowTrain,
+  onToggleFollowBearing,
   segmentWear,
   activeFaults,
   onRepairFault,
@@ -451,6 +462,11 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
         {selection.kind === 'train' && liveTrainTelemetry && (
           <TrainInspectorBody
             telemetry={liveTrainTelemetry}
+            cameraDimension={cameraDimension}
+            isFollowing={followingTrainId === liveTrainTelemetry.trainId}
+            followBearingEnabled={followBearingEnabled}
+            onToggleFollowTrain={onToggleFollowTrain}
+            onToggleFollowBearing={onToggleFollowBearing}
             onSelectTarget={onSelectTarget}
           />
         )}
@@ -757,11 +773,21 @@ const TrackedPassengerLiveCard: React.FC<TrackedPassengerLiveCardProps> = ({
 
 interface TrainInspectorBodyProps {
   telemetry: LiveTrainTelemetry;
+  cameraDimension?: MapCameraDimension;
+  isFollowing?: boolean;
+  followBearingEnabled?: boolean;
+  onToggleFollowTrain?: (trainId: string) => void;
+  onToggleFollowBearing?: () => void;
   onSelectTarget?: (target: SelectionTarget) => void;
 }
 
 const TrainInspectorBody: React.FC<TrainInspectorBodyProps> = ({
   telemetry,
+  cameraDimension = '2d',
+  isFollowing = false,
+  followBearingEnabled = false,
+  onToggleFollowTrain,
+  onToggleFollowBearing,
   onSelectTarget,
 }) => {
   const loadPct = Math.round(telemetry.loadFactor * 1000) / 10;
@@ -781,6 +807,45 @@ const TrainInspectorBody: React.FC<TrainInspectorBodyProps> = ({
 
   return (
     <div className="space-y-4">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => onToggleFollowTrain?.(telemetry.trainId)}
+          className={`inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-all whitespace-nowrap ${
+            isFollowing
+              ? 'border-sky-500 bg-sky-600 text-white shadow-sm hover:bg-sky-500'
+              : 'border-slate-200/90 bg-white/90 text-slate-800 shadow-2xs hover:border-sky-300 hover:bg-sky-50/70 hover:text-sky-700'
+          }`}
+        >
+          <Crosshair className={`h-3.5 w-3.5 shrink-0 ${isFollowing ? 'animate-pulse' : ''}`} />
+          {isFollowing ? '正在跟隨視角' : '自動跟隨視角'}
+        </button>
+
+        {isFollowing && (
+          <button
+            type="button"
+            onClick={() => onToggleFollowBearing?.()}
+            title={
+              cameraDimension === '2.5d'
+                ? '切換正北固定 / 鏡頭隨車頭方向旋轉'
+                : '切換旋轉偏好（2.5D 視角下即時生效）'
+            }
+            className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              followBearingEnabled
+                ? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                : 'border-slate-200 bg-white/90 text-slate-600 hover:border-slate-300 hover:text-slate-900'
+            }`}
+          >
+            <Navigation
+              className={`h-3 w-3 shrink-0 transition-transform ${
+                followBearingEnabled ? 'rotate-45 text-indigo-600' : 'text-slate-500'
+              }`}
+            />
+            {followBearingEnabled ? '車頭旋轉' : '正北固定'}
+          </button>
+        )}
+      </div>
+
       <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">

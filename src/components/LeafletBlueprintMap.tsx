@@ -650,6 +650,9 @@ interface LeafletBlueprintMapProps {
   activeFaults?: SegmentFault[];
   trackedPassenger?: TrackedPassengerPlan | null;
   trackedPassengerState?: TrackedPassengerLiveState | null;
+  followingTrainId?: string | null;
+  followBearingEnabled?: boolean;
+  onCancelFollowTrain?: (reason: 'manual' | 'missing') => void;
   hideUiForScreenshot?: boolean;
 }
 
@@ -708,6 +711,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   activeFaults,
   trackedPassenger = null,
   trackedPassengerState = null,
+  followingTrainId = null,
+  followBearingEnabled = false,
+  onCancelFollowTrain,
   hideUiForScreenshot = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -761,6 +767,31 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   const mlLoadedRef = useRef(false);
   const transition25dTimerRef = useRef<number>(0);
   const rightDragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const followCameraRef = useRef<{
+    activeTrainId: string | null;
+    lastDimension: MapCameraDimension;
+    smoothedLat: number;
+    smoothedLng: number;
+    smoothedBearing: number;
+    lastFrameMs: number;
+    introUntilMs: number;
+    isProgrammaticMove: boolean;
+    missingFrames: number;
+    lastEnrichMs: number;
+    lastUiSyncMs: number;
+  }>({
+    activeTrainId: null,
+    lastDimension: '2d',
+    smoothedLat: 0,
+    smoothedLng: 0,
+    smoothedBearing: 0,
+    lastFrameMs: 0,
+    introUntilMs: 0,
+    isProgrammaticMove: false,
+    missingFrames: 0,
+    lastEnrichMs: 0,
+    lastUiSyncMs: 0,
+  });
   const mlStationMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
   const mlDepotMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
   const mlSubstationMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
@@ -910,6 +941,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     stationWaiting,
     trackedPassenger,
     trackedPassengerState,
+    followingTrainId,
+    followBearingEnabled,
+    onCancelFollowTrain,
   });
 
   latestRef.current = {
@@ -961,6 +995,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     stationWaiting,
     trackedPassenger,
     trackedPassengerState,
+    followingTrainId,
+    followBearingEnabled,
+    onCancelFollowTrain,
   };
 
   const syncVectorCamera = useCallback((map: L.Map) => {
@@ -2491,9 +2528,32 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       syncVectorCamera(map);
     });
 
+    map.on('dragstart', () => {
+      if (latestRef.current.followingTrainId && !followCameraRef.current.isProgrammaticMove) {
+        followCameraRef.current.activeTrainId = null;
+        latestRef.current.onCancelFollowTrain?.('manual');
+      }
+    });
+
+    const handleLeafletWheel = () => {
+      if (latestRef.current.followingTrainId) {
+        followCameraRef.current.activeTrainId = null;
+        latestRef.current.onCancelFollowTrain?.('manual');
+      }
+    };
+    el.addEventListener('wheel', handleLeafletWheel, { passive: true });
+
     map.on('moveend zoomend', () => {
       if (latestRef.current.cameraDimension === '2.5d') return;
       syncVectorCamera(map);
+      if (followCameraRef.current.isProgrammaticMove) {
+        const now = performance.now();
+        if (now - followCameraRef.current.lastUiSyncMs > 600) {
+          followCameraRef.current.lastUiSyncMs = now;
+          updateScaleAndGraticule(map);
+        }
+        return;
+      }
       const c = map.getCenter();
       latestRef.current.onSyncFromMap(
         latestRef.current.fromDisplay(c),
@@ -3028,6 +3088,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     const substationMarkersMap = substationMarkerByIdRef.current;
     const trainsMap = trainMarkerByIdRef.current;
     return () => {
+      el.removeEventListener('wheel', handleLeafletWheel);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
       resizeObserver.disconnect();
       onAttachMap(null);
@@ -3736,8 +3797,53 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           });
         });
 
+        mlMap.on('dragstart', (ev) => {
+          if (
+            latestRef.current.cameraDimension === '2.5d' &&
+            latestRef.current.followingTrainId &&
+            ev.originalEvent
+          ) {
+            followCameraRef.current.activeTrainId = null;
+            latestRef.current.onCancelFollowTrain?.('manual');
+          }
+        });
+
+        mlMap.on('rotatestart', (ev) => {
+          if (
+            latestRef.current.cameraDimension === '2.5d' &&
+            latestRef.current.followingTrainId &&
+            ev.originalEvent
+          ) {
+            followCameraRef.current.activeTrainId = null;
+            latestRef.current.onCancelFollowTrain?.('manual');
+          }
+        });
+
+        mlMap.on('wheel', (ev) => {
+          if (
+            latestRef.current.cameraDimension === '2.5d' &&
+            latestRef.current.followingTrainId &&
+            ev.originalEvent
+          ) {
+            followCameraRef.current.activeTrainId = null;
+            latestRef.current.onCancelFollowTrain?.('manual');
+          }
+        });
+
         mlMap.on('moveend', () => {
           if (latestRef.current.cameraDimension !== '2.5d') return;
+          if (followCameraRef.current.isProgrammaticMove) {
+            const now = performance.now();
+            if (now - followCameraRef.current.lastUiSyncMs > 600) {
+              followCameraRef.current.lastUiSyncMs = now;
+              updateScaleForMlMap(mlMap);
+            }
+            if (now - followCameraRef.current.lastEnrichMs > 1200) {
+              followCameraRef.current.lastEnrichMs = now;
+              runBuildingHeightEnrichment();
+            }
+            return;
+          }
           const c = mlMap.getCenter();
           const z = Math.max(
             MIN_CITY_ZOOM,
@@ -4738,15 +4844,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           }
         }
       }
-      return;
-    }
+    } else {
+      if (mlTrainMarkersRef.current.size > 0) {
+        for (const e of mlTrainMarkersRef.current.values()) e.marker.remove();
+        mlTrainMarkersRef.current.clear();
+      }
 
-    if (mlTrainMarkersRef.current.size > 0) {
-      for (const e of mlTrainMarkersRef.current.values()) e.marker.remove();
-      mlTrainMarkersRef.current.clear();
-    }
-
-    if (!trainsGroup) return;
+      if (trainsGroup) {
 
     const trainMap = trainMarkerByIdRef.current;
     const activeIds = new Set(samples.map((s) => s.trainId));
@@ -4826,7 +4930,144 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           }
         }
       }
+      }
     }
+    }
+    const targetFollowId = latestRef.current.followingTrainId;
+    const followState = followCameraRef.current;
+    if (!targetFollowId) {
+      followState.activeTrainId = null;
+      followState.missingFrames = 0;
+      followState.isProgrammaticMove = false;
+      followState.introUntilMs = 0;
+      return;
+    }
+
+    const followedSample = samples.find((s) => s.trainId === targetFollowId);
+    if (!followedSample) {
+      followState.missingFrames += 1;
+      if (followState.missingFrames >= 6) {
+        followState.activeTrainId = null;
+        followState.missingFrames = 0;
+        latestRef.current.onCancelFollowTrain?.('missing');
+      }
+      return;
+    }
+
+    followState.missingFrames = 0;
+    const nowMs = performance.now();
+    const isFreshLock =
+      followState.activeTrainId !== targetFollowId ||
+      followState.lastDimension !== curDim;
+    const targetCompassBearing = latestRef.current.followBearingEnabled
+      ? followedSample.bearingDeg + 90
+      : 0;
+
+    if (curDim === '2.5d') {
+      const mlMap = mlMapRef.current;
+      if (!mlMap || !mlLoadedRef.current) return;
+
+      if (isFreshLock) {
+        const curCenter = mlMap.getCenter();
+        const curBearing = mlMap.getBearing();
+        const desiredZoom = Math.min(16.0, Math.max(mlMap.getZoom(), 15.1));
+        const desiredPitch = Math.max(50, Math.min(58, mlMap.getPitch() < 38 ? 54 : mlMap.getPitch()));
+        followState.activeTrainId = targetFollowId;
+        followState.lastDimension = curDim;
+        followState.smoothedLat = followedSample.position.lat;
+        followState.smoothedLng = followedSample.position.lng;
+        followState.smoothedBearing = targetCompassBearing;
+        followState.lastFrameMs = nowMs;
+        followState.introUntilMs = nowMs + 680;
+        followState.isProgrammaticMove = true;
+        mlMap.easeTo({
+          center: [followedSample.position.lng, followedSample.position.lat],
+          zoom: desiredZoom,
+          pitch: desiredPitch,
+          bearing:
+            curBearing + ((targetCompassBearing - curBearing + 540) % 360) - 180,
+          duration: 620,
+          easing: (t) => 1 - Math.pow(1 - t, 3),
+        });
+        // 记录目标起始值，避免过渡结束后产生跳跃
+        if (Math.hypot(curCenter.lat - followedSample.position.lat, curCenter.lng - followedSample.position.lng) > 0.08) {
+          followState.introUntilMs = nowMs + 720;
+        }
+        return;
+      }
+
+      if (nowMs < followState.introUntilMs) {
+        followState.smoothedLat = followedSample.position.lat;
+        followState.smoothedLng = followedSample.position.lng;
+        followState.smoothedBearing = targetCompassBearing;
+        followState.lastFrameMs = nowMs;
+        return;
+      }
+
+      const dtSec = Math.min(0.1, Math.max(0.008, (nowMs - followState.lastFrameMs) / 1000));
+      followState.lastFrameMs = nowMs;
+      const posAlpha = 1 - Math.exp(-dtSec * 6.5);
+      const bearingAlpha = 1 - Math.exp(-dtSec * 3.8);
+
+      followState.smoothedLat += (followedSample.position.lat - followState.smoothedLat) * posAlpha;
+      followState.smoothedLng += (followedSample.position.lng - followState.smoothedLng) * posAlpha;
+      const angleDelta =
+        ((targetCompassBearing - followState.smoothedBearing + 540) % 360) - 180;
+      followState.smoothedBearing += angleDelta * bearingAlpha;
+
+      followState.isProgrammaticMove = true;
+      mlMap.jumpTo({
+        center: [followState.smoothedLng, followState.smoothedLat],
+        bearing: followState.smoothedBearing,
+      });
+      followState.isProgrammaticMove = false;
+      return;
+    }
+
+    // 2D Leaflet 平滑鏡頭跟隨
+    const map = mapRef.current;
+    if (!map) return;
+    const targetLatLng = L.latLng(convertDisplay(followedSample.position));
+    if (isFreshLock) {
+      const targetZoom = Math.max(map.getZoom(), 14);
+      followState.activeTrainId = targetFollowId;
+      followState.lastDimension = curDim;
+      followState.smoothedLat = targetLatLng.lat;
+      followState.smoothedLng = targetLatLng.lng;
+      followState.smoothedBearing = 0;
+      followState.lastFrameMs = nowMs;
+      followState.introUntilMs = nowMs + 520;
+      followState.isProgrammaticMove = true;
+      map.flyTo(targetLatLng, targetZoom, {
+        animate: true,
+        duration: 0.48,
+      });
+      window.setTimeout(() => {
+        if (followCameraRef.current.activeTrainId === targetFollowId) {
+          followCameraRef.current.isProgrammaticMove = false;
+        }
+      }, 540);
+      return;
+    }
+
+    if (nowMs < followState.introUntilMs) {
+      followState.smoothedLat = targetLatLng.lat;
+      followState.smoothedLng = targetLatLng.lng;
+      followState.lastFrameMs = nowMs;
+      return;
+    }
+
+    const dtSec = Math.min(0.1, Math.max(0.008, (nowMs - followState.lastFrameMs) / 1000));
+    followState.lastFrameMs = nowMs;
+    const posAlpha = 1 - Math.exp(-dtSec * 6.5);
+    followState.smoothedLat += (targetLatLng.lat - followState.smoothedLat) * posAlpha;
+    followState.smoothedLng += (targetLatLng.lng - followState.smoothedLng) * posAlpha;
+
+    followState.isProgrammaticMove = true;
+    map.setView([followState.smoothedLat, followState.smoothedLng], map.getZoom(), {
+      animate: false,
+    });
+    followState.isProgrammaticMove = false;
   }, [simMinutesRef]);
 
   useEffect(() => {
@@ -4855,7 +5096,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
   useEffect(() => {
     syncTrainsLayer();
-    if (simSpeed === 0) return;
+    if (simSpeed === 0 && !followingTrainId) return;
 
     let rafId = 0;
     const loop = () => {
@@ -4864,7 +5105,19 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     };
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, [simSpeed, lines, stations, depots, substations, basemapId, selection, syncTrainsLayer]);
+  }, [
+    simSpeed,
+    followingTrainId,
+    followBearingEnabled,
+    cameraDimension,
+    lines,
+    stations,
+    depots,
+    substations,
+    basemapId,
+    selection,
+    syncTrainsLayer,
+  ]);
 
   // 同步车站节点 Marker（持久化实例以保证拖拽丝滑不中断，并响应当前工具模式）
   useEffect(() => {

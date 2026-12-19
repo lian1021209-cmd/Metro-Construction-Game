@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Crosshair, Navigation, X } from 'lucide-react';
 import { AchievementsModal } from './components/AchievementsModal';
 import { AnnualReportModal } from './components/AnnualReportModal';
 import {
@@ -184,6 +184,8 @@ export default function App() {
   const [reset25dCameraSignal, setReset25dCameraSignal] = useState(0);
   const [trackedPassenger, setTrackedPassenger] =
     useState<TrackedPassengerPlan | null>(null);
+  const [followingTrainId, setFollowingTrainId] = useState<string | null>(null);
+  const [followBearingEnabled, setFollowBearingEnabled] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -272,6 +274,10 @@ export default function App() {
       else if (e.key === 'v' || e.key === 'V') {
         setCameraDimension((prev) => (prev === '2d' ? '2.5d' : '2d'));
       } else if (e.key === 'Escape') {
+        if (followingTrainId) {
+          setFollowingTrainId(null);
+          return;
+        }
         setToolMode((curr) => {
           if (curr !== 'select') return 'select';
           selectTarget(null);
@@ -281,7 +287,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectTarget]);
+  }, [followingTrainId, selectTarget]);
 
   const currentCityLabel = customCity
     ? customCity.name
@@ -435,6 +441,65 @@ export default function App() {
     selection,
     stations,
   ]);
+
+  const followingTrainTelemetry = useMemo(() => {
+    if (!followingTrainId) return null;
+    if (liveTrainTelemetry?.trainId === followingTrainId) {
+      return liveTrainTelemetry;
+    }
+    return computeLiveTrainTelemetry({
+      trainId: followingTrainId,
+      lines,
+      stations,
+      odEvaluation,
+      simMinutes: displayMinute,
+      realism,
+      depots,
+      activeFaults,
+    });
+  }, [
+    activeFaults,
+    depots,
+    displayMinute,
+    followingTrainId,
+    lines,
+    liveTrainTelemetry,
+    odEvaluation,
+    realism,
+    stations,
+  ]);
+
+  const handleToggleFollowTrain = useCallback((trainId: string) => {
+    setFollowingTrainId((prev) => (prev === trainId ? null : trainId));
+  }, []);
+
+  const handleToggleFollowBearing = useCallback(() => {
+    setFollowBearingEnabled((prev) => !prev);
+  }, []);
+
+  const handleCancelFollowTrain = useCallback((reason: 'manual' | 'missing') => {
+    setFollowingTrainId((prev) => {
+      if (!prev) return null;
+      if (reason === 'missing') {
+        setStatusToast('被跟隨的列車已離線或返回車輛段，已自動結束跟隨視角');
+      }
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (followingTrainId && !followingTrainTelemetry) {
+      setFollowingTrainId(null);
+      setStatusToast('被跟隨的列車已離線或返回車輛段，已自動結束跟隨視角');
+    }
+  }, [followingTrainId, followingTrainTelemetry]);
+
+  const followTrainBadgeLabel = useMemo(() => {
+    if (!followingTrainTelemetry) return '';
+    const match = /-t(\d+)$/.exec(followingTrainTelemetry.trainId);
+    const num = match ? String(Number(match[1]) + 1).padStart(2, '0') : '01';
+    return `${num} 號車`;
+  }, [followingTrainTelemetry]);
 
   const handleTrackRandomPassenger = (
     originStationId: string,
@@ -710,10 +775,61 @@ export default function App() {
         </TopToolbar>
       )}
 
+      {!screenshotMode && followingTrainTelemetry && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mf-glass mf-fade-up fixed top-16 left-1/2 z-[940] flex max-w-[92vw] -translate-x-1/2 items-center gap-2 rounded-full py-1 pl-3 pr-1.5 text-xs text-slate-800"
+        >
+          <span
+            className="inline-block h-2 w-2 shrink-0 rounded-full animate-pulse"
+            style={{ backgroundColor: followingTrainTelemetry.lineColor }}
+          />
+          <span className="truncate whitespace-nowrap font-medium">
+            正在跟隨：{followingTrainTelemetry.lineName} {followTrainBadgeLabel}{' '}
+            <span className="text-slate-400">·</span> 下一站{' '}
+            <strong className="font-semibold text-slate-900">
+              {followingTrainTelemetry.nextStationName}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={handleToggleFollowBearing}
+            title={
+              cameraDimension === '2.5d'
+                ? '切換正北固定 / 鏡頭隨車頭方向旋轉'
+                : '切換旋轉偏好（2.5D 視角下即時生效）'
+            }
+            className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              followBearingEnabled
+                ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                : 'border-slate-200 bg-white/80 text-slate-600 hover:border-slate-300 hover:text-slate-900'
+            }`}
+          >
+            <Navigation
+              className={`h-3 w-3 shrink-0 transition-transform ${
+                followBearingEnabled ? 'rotate-45 text-indigo-600' : 'text-slate-500'
+              }`}
+            />
+            {followBearingEnabled ? '車頭旋轉' : '正北'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFollowingTrainId(null)}
+            className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-slate-900 px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Crosshair className="h-3 w-3 shrink-0" />
+            結束跟隨
+          </button>
+        </div>
+      )}
+
       {!screenshotMode && budgetAlert && (
         <div
           role="alert"
-          className="mf-glass fixed top-16 left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-rose-800"
+          className={`mf-glass fixed left-1/2 z-[950] flex max-w-lg -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-rose-800 ${
+            followingTrainTelemetry ? 'top-[108px]' : 'top-16'
+          }`}
         >
           <AlertTriangle className="h-3.5 w-3.5 text-rose-600 shrink-0" />
           <span className="truncate">{budgetAlert}</span>
@@ -731,7 +847,9 @@ export default function App() {
       {!screenshotMode && gameplayNotice && !budgetAlert && (
         <div
           role="status"
-          className={`mf-glass fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs ${
+          className={`mf-glass fixed left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs ${
+            followingTrainTelemetry ? 'top-[108px]' : 'top-16'
+          } ${
             gameplayNotice.tone === 'success'
               ? 'text-emerald-800'
               : gameplayNotice.tone === 'danger'
@@ -765,7 +883,9 @@ export default function App() {
       {!screenshotMode && statusToast && !budgetAlert && !gameplayNotice && (
         <div
           role="status"
-          className="mf-glass fixed top-16 left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-emerald-800"
+          className={`mf-glass fixed left-1/2 z-[950] flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-full px-4 py-1.5 text-xs text-emerald-800 ${
+            followingTrainTelemetry ? 'top-[108px]' : 'top-16'
+          }`}
         >
           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
           <span className="truncate">{statusToast}</span>
@@ -835,6 +955,9 @@ export default function App() {
           activeFaults={activeFaults}
           trackedPassenger={trackedPassenger}
           trackedPassengerState={trackedPassengerState}
+          followingTrainId={followingTrainId}
+          followBearingEnabled={followBearingEnabled}
+          onCancelFollowTrain={handleCancelFollowTrain}
           hideUiForScreenshot={screenshotMode}
         />
       </main>
@@ -893,6 +1016,11 @@ export default function App() {
           onSelectTrackedPassengerPlan={handleSelectTrackedPassengerPlan}
           onClearTrackedPassenger={() => setTrackedPassenger(null)}
           liveTrainTelemetry={liveTrainTelemetry}
+          cameraDimension={cameraDimension}
+          followingTrainId={followingTrainId}
+          followBearingEnabled={followBearingEnabled}
+          onToggleFollowTrain={handleToggleFollowTrain}
+          onToggleFollowBearing={handleToggleFollowBearing}
           segmentWear={segmentWear}
           activeFaults={activeFaults}
           onRepairFault={repairSegmentFault}
