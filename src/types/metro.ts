@@ -137,9 +137,89 @@ export interface StationInteriorFloorLayout {
   cells: Record<string, StationInteriorCell>;
 }
 
+export interface StationVec2 {
+  x: number;
+  z: number;
+}
+
+export type FreeformSlabKind = 'concourse' | 'paid' | 'platform';
+
+export interface FreeformSlab {
+  id: string;
+  floor: StationFloorId;
+  kind: FreeformSlabKind;
+  /** 世界平面多邊形頂點（公尺，相對於車站中心） */
+  points: StationVec2[];
+}
+
+export interface FreeformTrack {
+  id: string;
+  floor: StationFloorId;
+  lineId: string;
+  /** 樣條控制點（公尺，連續 CatmullRomCurve3） */
+  points: StationVec2[];
+  direction: 'forward' | 'reverse' | 'both';
+  hasStartPortal?: boolean;
+  hasEndPortal?: boolean;
+}
+
+export type FreeformSwitchKind = 'single-crossover' | 'scissors' | 'turnout';
+
+export interface FreeformSwitch {
+  id: string;
+  floor: StationFloorId;
+  kind: FreeformSwitchKind;
+  trackAId: string;
+  tA: number;
+  trackBId: string;
+  tB: number;
+  lineId?: string;
+}
+
+export type FreeformFixtureKind =
+  | 'escalator'
+  | 'stairs'
+  | 'elevator'
+  | 'gate'
+  | 'exit'
+  | 'psd'
+  | 'wall';
+
+export interface FreeformFixture {
+  id: string;
+  floor: StationFloorId;
+  kind: FreeformFixtureKind;
+  /** 連續世界座標（公尺） */
+  x: number;
+  z: number;
+  /** 自由角度旋轉（0° ~ 360°） */
+  rotation: number;
+  /** 線性構件長度（公尺，用於 wall / psd / gate） */
+  length?: number;
+  /** 構件寬度（公尺，選填） */
+  width?: number;
+  /** 是否垂直向下連接下一層（電扶梯／樓梯／垂梯） */
+  connectsDown?: boolean;
+  /** 出入口編號（A/B/C/D...） */
+  label?: string;
+  /** 關聯線路（屏蔽門燈帶顏色等） */
+  lineId?: string;
+}
+
+export interface FreeformStationLayout {
+  version: 2;
+  hasB3: boolean;
+  slabs: FreeformSlab[];
+  tracks: FreeformTrack[];
+  switches: FreeformSwitch[];
+  fixtures: FreeformFixture[];
+}
+
 export interface StationInteriorLayout {
   floors: Partial<Record<StationFloorId, StationInteriorFloorLayout>>;
   hasB3?: boolean;
+  /** 新版自由 3D 工程設計資料（優先使用，向下相容舊網格存檔） */
+  freeform?: FreeformStationLayout;
 }
 
 export interface StationInteriorMetrics {
@@ -154,6 +234,10 @@ export interface StationInteriorMetrics {
   exitCount: number;
   psdCount: number;
   wallCount: number;
+  /** 自由 3D 模式精準幾何數據 */
+  totalAreaSqm?: number;
+  trackLengthMeters?: number;
+  switchCount?: number;
   /** 站內通行容量倍率（影響擁擠度與候車舒適閾值，約 0.78 ~ 1.95） */
   capacityBonusFactor: number;
   /** 預估站內平均步行／換乘時間（分鐘） */

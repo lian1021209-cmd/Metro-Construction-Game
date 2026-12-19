@@ -1323,12 +1323,26 @@ export default function App() {
             servingLines={lines.filter((ln) =>
               getLineUniqueStationIds(ln).includes(editingInteriorStationId)
             )}
+            fundsYi={fundsYi}
+            economyMode={economyMode}
             onClose={() => setEditingInteriorStationId(null)}
-            onApply={(stationId, patch, metrics) => {
+            onApply={(stationId, patch, metrics, netCostDeltaYi) => {
+              if (economyMode === 'business' && netCostDeltaYi > 0.005) {
+                const paid = spendOperationFundsYi(
+                  netCostDeltaYi,
+                  `站內 3D 改擴建（${stations[stationId]?.name ?? ''}）`
+                );
+                if (!paid) return false;
+              }
               updateStation(stationId, patch);
               setStatusToast(
-                `已套用「${stations[stationId]?.name ?? ''}」站內月台（${metrics.detectedLayoutLabel} · 容量 ${metrics.capacityBonusFactor.toFixed(2)}×）`
+                `已套用「${stations[stationId]?.name ?? ''}」3D 設計（${metrics.detectedLayoutLabel} · 容量 ${metrics.capacityBonusFactor.toFixed(2)}×${
+                  economyMode === 'business' && netCostDeltaYi > 0.005
+                    ? ` · 扣款 ¥${netCostDeltaYi.toFixed(2)} 億`
+                    : ''
+                }）`
               );
+              return true;
             }}
           />
         )}
