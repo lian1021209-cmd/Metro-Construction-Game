@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Crosshair, Navigation, X } from 'lucide-react';
 import { AchievementsModal } from './components/AchievementsModal';
+import { AdminModeModal, type AdminSessionState } from './components/AdminModeModal';
 import { AnnualReportModal } from './components/AnnualReportModal';
 import { BuildReplayBar, type ReplaySpeed } from './components/BuildReplayBar';
 import {
@@ -14,6 +15,7 @@ import { LeafletBlueprintMap } from './components/LeafletBlueprintMap';
 import { OperationGradeModal } from './components/OperationGradeModal';
 import { PlanningToolDock } from './components/PlanningToolDock';
 import { SaveShareModal } from './components/SaveShareModal';
+import { SettingsModal } from './components/SettingsModal';
 import { StartScreen } from './components/StartScreen';
 import { StationInteriorEditorModal } from './components/StationInteriorEditorModal';
 import { TopToolbar } from './components/TopToolbar';
@@ -43,6 +45,7 @@ import {
   buildTimelineEvents,
   projectNetworkAtReplayStep,
 } from './utils/buildTimeline';
+import { computeInstantNetRateWanPerDay } from './utils/economicsEngine';
 import { exportCleanBlueprintPng } from './utils/exportBlueprintPng';
 import { getLineSections, getLineUniqueStationIds } from './utils/lineSections';
 import { evaluateOperationGrade } from './utils/operationGrade';
@@ -52,6 +55,14 @@ import {
   sampleTrackedPassengerPlan,
 } from './utils/passengerTracking';
 import { computeStationWaitingMetrics } from './utils/trainSimulation';
+import {
+  applyAppThemeToDocument,
+  loadSavedReducedMotion,
+  loadSavedThemeId,
+  saveReducedMotion,
+  saveThemeId,
+  type AppThemeId,
+} from './utils/themeRegistry';
 
 export default function App() {
   const {
@@ -134,6 +145,9 @@ export default function App() {
     deleteStation,
     updateSegmentMeta,
     grantFundsYi,
+    adminSetFundsYi,
+    adminMaxOutAllLines,
+    adminMaxOutAllStations,
     spendOperationFundsYi,
     runtimeFaults,
     syncRuntimeFaults,
@@ -168,10 +182,19 @@ export default function App() {
     timePeriod,
     resetClock,
     skipNightMaintenance,
+    advanceMinutes,
+    jumpToMinuteOfDay,
   } = useSimClock(realism.peakTideFlow);
 
   const [startScreenOpen, setStartScreenOpen] = useState(true);
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [themeId, setThemeId] = useState<AppThemeId>(() => loadSavedThemeId());
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+    loadSavedReducedMotion()
+  );
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminSession, setAdminSession] = useState<AdminSessionState | null>(null);
   const [financeModalOpen, setFinanceModalOpen] = useState(false);
   const [gradeModalOpen, setGradeModalOpen] = useState(false);
   const [achievementsModalOpen, setAchievementsModalOpen] = useState(false);
@@ -209,6 +232,23 @@ export default function App() {
   useEffect(() => {
     setActiveCameraDimension(cameraDimension);
   }, [cameraDimension, setActiveCameraDimension]);
+
+  useEffect(() => {
+    applyAppThemeToDocument(themeId, reducedMotion);
+    saveThemeId(themeId);
+    saveReducedMotion(reducedMotion);
+  }, [themeId, reducedMotion]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setAdminModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (customCity) {
@@ -842,6 +882,18 @@ export default function App() {
           onChangeEconomyMode={setEconomyMode}
           fundsYi={fundsYi}
           dailyNetWan={dailyFinance.dailyNetWan}
+          {...(() => {
+            const live = computeInstantNetRateWanPerDay(
+              dailyFinance,
+              displayMinute,
+              realism.peakTideFlow,
+              simDay
+            );
+            return {
+              liveNetWanPerDay: live.netWanPerDay,
+              liveWaveTag: live.wave.tag,
+            };
+          })()}
           totalDailyRidership={odEvaluation.totalDailyRidership}
           operationGrade={operationGradeReport.grade}
           operationGradeScore={operationGradeReport.overallScore}
@@ -853,6 +905,9 @@ export default function App() {
           onOpenAnnualReportModal={() => setAnnualReportModalOpen(true)}
           onOpenSaveShareModal={() => setSaveShareModalOpen(true)}
           onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
+          onOpenSettingsModal={() => setSettingsModalOpen(true)}
+          onOpenAdminModal={() => setAdminModalOpen(true)}
+          adminModeActive={Boolean(adminSession)}
           onExportScreenshot={() => void handleExportScreenshot()}
           isExportingScreenshot={screenshotMode}
           isReplayMode={replayMode}
@@ -1026,6 +1081,7 @@ export default function App() {
           realism={realism}
           basemapId={basemapId}
           onChangeBasemap={setBasemapId}
+          themeId={themeId}
           initialCenter={viewport.center}
           initialZoom={viewport.zoom}
           zoomLevel={viewport.zoom}
@@ -1302,6 +1358,27 @@ export default function App() {
           onStartSession={handleStartSession}
           onOpenSaveShareModal={() => setSaveShareModalOpen(true)}
           onOpenFeedbackModal={() => setFeedbackModalOpen(true)}
+          onOpenSettingsModal={() => setSettingsModalOpen(true)}
+          onSecretTriggerAdmin={() => setAdminModalOpen(true)}
+        />
+      )}
+
+      {!screenshotMode && (
+        <SettingsModal
+          open={settingsModalOpen}
+          onClose={() => setSettingsModalOpen(false)}
+          themeId={themeId}
+          onSelectTheme={setThemeId}
+          basemapId={basemapId}
+          onSelectBasemap={setBasemapId}
+          reducedMotion={reducedMotion}
+          onToggleReducedMotion={() => setReducedMotion((v) => !v)}
+          snapToGrid={snapToGrid}
+          onToggleSnapToGrid={() => setSnapToGrid((v) => !v)}
+          layerVisibility={layerVisibility}
+          onToggleLayer={toggleLayerVisibility}
+          adminModeActive={Boolean(adminSession)}
+          onOpenAdminModal={() => setAdminModalOpen(true)}
         />
       )}
 
@@ -1312,6 +1389,34 @@ export default function App() {
           cityLabel={currentCityLabel}
           exportSnapshot={exportBlueprintSnapshot}
           onImportJson={handleImportJson}
+        />
+      )}
+
+      {!screenshotMode && (
+        <AdminModeModal
+          open={adminModalOpen}
+          onClose={() => setAdminModalOpen(false)}
+          session={adminSession}
+          onSessionChange={(next) => {
+            if (!next && simSpeed > 4) setSimSpeed(4);
+            setAdminSession(next);
+          }}
+          economyMode={economyMode}
+          fundsYi={fundsYi}
+          onGrantFundsYi={grantFundsYi}
+          onSetFundsYi={adminSetFundsYi}
+          onCompleteAllConstruction={completeAllActiveConstruction}
+          onMaxOutAllLines={adminMaxOutAllLines}
+          onMaxOutAllStations={adminMaxOutAllStations}
+          activeFaults={activeFaults}
+          onRepairFault={repairSegmentFault}
+          simSpeed={simSpeed}
+          onSelectSimSpeed={setSimSpeed}
+          simDay={simDay}
+          simClockLabel={timePeriod.hhmm}
+          onAdvanceMinutes={advanceMinutes}
+          onJumpToMinuteOfDay={jumpToMinuteOfDay}
+          onNotify={setStatusToast}
         />
       )}
 

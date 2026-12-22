@@ -1,9 +1,123 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
-  :root {
+  :root,
+  [data-mf-theme="paper"] {
     --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+
+    --mf-bg: #ffffff;
+    --mf-map-bg: #faf9f5;
+    --mf-surface: rgba(255, 255, 255, 0.84);
+    --mf-surface-solid: #ffffff;
+    --mf-border: rgba(15, 23, 42, 0.09);
+    --mf-text: #0f172a;
+    --mf-text-muted: #64748b;
+    --mf-accent: #0284c7;
+    --mf-shadow: 0 8px 30px rgba(15, 23, 42, 0.07);
+    --mf-tile-filter: none;
+    --mf-start-overlay: rgba(255, 255, 255, 0.32);
+    --mf-start-radial: radial-gradient(circle at center, rgba(255, 255, 255, 0.8) 0%, rgba(255, 255, 255, 0.3) 52%, rgba(241, 245, 249, 0.18) 100%);
+    --mf-attr-bg: rgba(255, 255, 255, 0.82);
+    --mf-attr-text: #64748b;
+    --mf-scroll: rgba(100, 116, 139, 0.28);
+    --mf-scroll-hover: rgba(100, 116, 139, 0.48);
+  }
+
+  [data-mf-theme="midnight"] {
+    --mf-bg: #0b1220;
+    --mf-map-bg: #0b1220;
+    --mf-surface: rgba(17, 27, 46, 0.86);
+    --mf-surface-solid: #111b2e;
+    --mf-border: rgba(148, 163, 184, 0.18);
+    --mf-text: #e2e8f0;
+    --mf-text-muted: #94a3b8;
+    --mf-accent: #38bdf8;
+    --mf-shadow: 0 12px 34px rgba(2, 6, 23, 0.46);
+    --mf-tile-filter: invert(0.92) hue-rotate(185deg) saturate(0.65) brightness(0.86) contrast(0.95);
+    --mf-start-overlay: rgba(6, 11, 22, 0.56);
+    --mf-start-radial: radial-gradient(circle at center, rgba(11, 18, 32, 0.84) 0%, rgba(11, 18, 32, 0.42) 55%, rgba(6, 10, 19, 0.28) 100%);
+    --mf-attr-bg: rgba(15, 23, 42, 0.78);
+    --mf-attr-text: #94a3b8;
+    --mf-scroll: rgba(148, 163, 184, 0.3);
+    --mf-scroll-hover: rgba(148, 163, 184, 0.5);
+  }
+
+  [data-mf-theme="blueprint"] {
+    --mf-bg: #0c2340;
+    --mf-map-bg: #0c2340;
+    --mf-surface: rgba(14, 38, 69, 0.88);
+    --mf-surface-solid: #0f2c52;
+    --mf-border: rgba(147, 197, 253, 0.22);
+    --mf-text: #e0f2fe;
+    --mf-text-muted: #93c5fd;
+    --mf-accent: #60a5fa;
+    --mf-shadow: 0 12px 36px rgba(4, 15, 34, 0.48);
+    --mf-tile-filter: invert(0.9) sepia(0.55) hue-rotate(175deg) saturate(1.45) brightness(0.76) contrast(1.08);
+    --mf-start-overlay: rgba(9, 26, 49, 0.58);
+    --mf-start-radial: radial-gradient(circle at center, rgba(12, 35, 64, 0.86) 0%, rgba(12, 35, 64, 0.44) 55%, rgba(7, 21, 41, 0.3) 100%);
+    --mf-attr-bg: rgba(12, 35, 64, 0.8);
+    --mf-attr-text: #93c5fd;
+    --mf-scroll: rgba(147, 197, 253, 0.3);
+    --mf-scroll-hover: rgba(147, 197, 253, 0.52);
+  }
+
+  [data-mf-theme="vintage"] {
+    --mf-bg: #f3ede1;
+    --mf-map-bg: #f3ede1;
+    --mf-surface: rgba(251, 247, 239, 0.88);
+    --mf-surface-solid: #fbf7ef;
+    --mf-border: rgba(68, 51, 38, 0.14);
+    --mf-text: #2c221b;
+    --mf-text-muted: #786655;
+    --mf-accent: #b45309;
+    --mf-shadow: 0 10px 30px rgba(68, 51, 38, 0.1);
+    --mf-tile-filter: sepia(0.28) saturate(0.82) brightness(0.97) contrast(0.96);
+    --mf-start-overlay: rgba(243, 237, 225, 0.42);
+    --mf-start-radial: radial-gradient(circle at center, rgba(251, 247, 239, 0.84) 0%, rgba(243, 237, 225, 0.36) 54%, rgba(232, 223, 206, 0.24) 100%);
+    --mf-attr-bg: rgba(251, 247, 239, 0.85);
+    --mf-attr-text: #786655;
+    --mf-scroll: rgba(120, 102, 85, 0.28);
+    --mf-scroll-hover: rgba(120, 102, 85, 0.48);
+  }
+
+  [data-mf-theme="emerald"] {
+    --mf-bg: #eef3ef;
+    --mf-map-bg: #eef3ef;
+    --mf-surface: rgba(248, 251, 249, 0.86);
+    --mf-surface-solid: #f8fbf9;
+    --mf-border: rgba(19, 42, 31, 0.11);
+    --mf-text: #132a1f;
+    --mf-text-muted: #4b6b59;
+    --mf-accent: #059669;
+    --mf-shadow: 0 10px 30px rgba(19, 42, 31, 0.08);
+    --mf-tile-filter: hue-rotate(48deg) saturate(0.55) brightness(0.98) contrast(0.95);
+    --mf-start-overlay: rgba(238, 243, 239, 0.4);
+    --mf-start-radial: radial-gradient(circle at center, rgba(248, 251, 249, 0.82) 0%, rgba(238, 243, 239, 0.36) 54%, rgba(220, 231, 223, 0.22) 100%);
+    --mf-attr-bg: rgba(248, 251, 249, 0.84);
+    --mf-attr-text: #4b6b59;
+    --mf-scroll: rgba(75, 107, 89, 0.28);
+    --mf-scroll-hover: rgba(75, 107, 89, 0.48);
+  }
+
+  [data-mf-theme="carbon"] {
+    --mf-bg: #09090b;
+    --mf-map-bg: #09090b;
+    --mf-surface: rgba(24, 24, 27, 0.88);
+    --mf-surface-solid: #18181b;
+    --mf-border: rgba(161, 161, 170, 0.18);
+    --mf-text: #f4f4f5;
+    --mf-text-muted: #a1a1aa;
+    --mf-accent: #f59e0b;
+    --mf-shadow: 0 12px 36px rgba(0, 0, 0, 0.56);
+    --mf-tile-filter: invert(0.94) grayscale(1) brightness(0.84) contrast(1.06);
+    --mf-start-overlay: rgba(9, 9, 11, 0.58);
+    --mf-start-radial: radial-gradient(circle at center, rgba(9, 9, 11, 0.86) 0%, rgba(9, 9, 11, 0.44) 55%, rgba(0, 0, 0, 0.3) 100%);
+    --mf-attr-bg: rgba(24, 24, 27, 0.8);
+    --mf-attr-text: #a1a1aa;
+    --mf-scroll: rgba(161, 161, 170, 0.28);
+    --mf-scroll-hover: rgba(161, 161, 170, 0.5);
   }
 
   html,
@@ -13,10 +127,11 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: #ffffff;
-    color: #0f172a;
+    background-color: var(--mf-bg);
+    color: var(--mf-text);
     font-family: var(--font-sans);
     overflow: hidden;
+    transition: background-color 220ms ease, color 220ms ease;
   }
 }
 
@@ -26,11 +141,25 @@
 }
 
 .mf-glass {
-  background: rgba(255, 255, 255, 0.78);
+  background: var(--mf-surface);
+  color: var(--mf-text);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.06);
+  border: 1px solid var(--mf-border);
+  box-shadow: var(--mf-shadow);
+  transition: background-color 200ms ease, border-color 200ms ease, color 200ms ease;
+}
+
+.mf-start-backdrop {
+  background-color: var(--mf-start-overlay);
+}
+
+.mf-start-radial {
+  background-image: var(--mf-start-radial);
+}
+
+.mf-map-bg {
+  background-color: var(--mf-map-bg);
 }
 
 @keyframes mfFadeUp {
@@ -87,12 +216,24 @@
   }
 }
 
-/* Leaflet 纯白规划画布样式 */
+[data-mf-reduced-motion="true"] .mf-fade-up,
+[data-mf-reduced-motion="true"] .mf-ambient-map,
+[data-mf-reduced-motion="true"] .mf-drawer-slide,
+[data-mf-reduced-motion="true"] .mf-replay-pop {
+  animation: none !important;
+}
+
+/* Leaflet 规划画布样式（随主题切换，仅对底图图砖套用滤镜，保留地铁线路原色） */
 .leaflet-container {
-  background: #ffffff !important;
+  background: var(--mf-map-bg) !important;
   font-family: var(--font-sans) !important;
   outline: none;
-  transition: opacity 260ms ease;
+  transition: opacity 260ms ease, background-color 220ms ease;
+}
+
+.leaflet-container .leaflet-tile-pane {
+  filter: var(--mf-tile-filter);
+  transition: filter 240ms ease;
 }
 
 .leaflet-container.metroforge-vector-host {
@@ -139,8 +280,8 @@
 }
 
 .leaflet-control-attribution {
-  background: rgba(255, 255, 255, 0.82) !important;
-  color: #64748b !important;
+  background: var(--mf-attr-bg) !important;
+  color: var(--mf-attr-text) !important;
   font-size: 10px !important;
   padding: 2px 6px !important;
   border-top-left-radius: 4px;
@@ -148,7 +289,7 @@
 }
 
 .leaflet-control-attribution a {
-  color: #475569 !important;
+  color: var(--mf-text-muted) !important;
 }
 
 .metro-station-div-icon,
@@ -157,7 +298,7 @@
   border: none !important;
 }
 
-/* 细微浅色滚动条 */
+/* 细微滚动条 */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -168,12 +309,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.28);
+  background: var(--mf-scroll);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.48);
+  background: var(--mf-scroll-hover);
 }
 
 /* 建造回放：站點/設施彈出縮放進場與滑塊樣式 */
@@ -218,7 +359,7 @@
   height: 14px;
   margin-top: -4px;
   border-radius: 9999px;
-  background: #0284c7;
+  background: var(--mf-accent);
   border: 2.5px solid #ffffff;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
   transition: transform 120ms ease;
@@ -237,8 +378,7 @@
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #0284c7;
+  background: var(--mf-accent);
   border: 2.5px solid #ffffff;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.24);
 }
-

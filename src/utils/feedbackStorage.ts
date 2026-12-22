@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -668,3 +669,19 @@ export async function copyTextSafely(text: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function deleteFirestoreFeedbackMessage(
+  entryId: string
+): Promise<void> {
+  const safeId = entryId.trim();
+  if (!safeId || !/^[a-zA-Z0-9_-]{1,128}$/.test(safeId)) {
+    throw new Error('無效的留言編號。');
+  }
+  const path = `${FEEDBACK_COLLECTION}/${safeId}`;
+  try {
+    await deleteDoc(doc(db, FEEDBACK_COLLECTION, safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

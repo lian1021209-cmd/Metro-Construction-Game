@@ -124,7 +124,7 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
               ) : economyMode === 'sandbox' ? (
                 <span className="text-amber-700">无限（沙盒）</span>
               ) : (
-                `¥ ${fundsYi.toFixed(2)} 亿元`
+                `¥ ${Math.abs(fundsYi) >= 1000 ? fundsYi.toFixed(2) : fundsYi.toFixed(4)} 亿元`
               )}
             </div>
           </div>
@@ -136,7 +136,7 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
               ) : (
                 <TrendingDown className="h-3.5 w-3.5 text-rose-600" />
               )}
-              <span>日运营净收支</span>
+              <span>日运营净收支（已加速 ×60）</span>
             </div>
             <div
               className={`font-mono-tabular mt-1 text-base font-semibold ${
@@ -265,7 +265,7 @@ export const FinanceModal: React.FC<FinanceModalProps> = ({
               <div className="flex flex-1 min-h-[140px] items-center justify-center rounded border border-dashed border-slate-300 bg-white/70 px-3 text-center text-xs text-slate-500">
                 暂无近期新增建设记录
                 <br />
-                双击地图建站或改建线路后将在此入账
+                使用「建造站点」工具建站或改建线路后将在此入账
               </div>
             ) : (
               <div className="max-h-[220px] space-y-2 overflow-y-auto pr-1">

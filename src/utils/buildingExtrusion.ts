@@ -39,12 +39,8 @@ export function detectBuildingSourceInfo(
   return null;
 }
 
-export function buildExtrusionLayerSpec(
-  source: string,
-  sourceLayer: string
-): FillExtrusionLayerSpecification {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const rawHeightExpr: any = [
+export function buildRawBuildingHeightExpr(): unknown[] {
+  return [
     'case',
     ['>', ['to-number', ['get', 'render_height'], 0], 0],
     ['to-number', ['get', 'render_height'], 0],
@@ -78,6 +74,14 @@ export function buildExtrusionLayerSpec(
       ],
     ],
   ];
+}
+
+export function buildExtrusionLayerSpec(
+  source: string,
+  sourceLayer: string
+): FillExtrusionLayerSpecification {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const rawHeightExpr: any = buildRawBuildingHeightExpr();
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const rawBaseExpr: any = [
@@ -148,17 +152,17 @@ export function buildExtrusionLayerSpec(
   };
 }
 
-export function createOfflineWhiteStyle(): StyleSpecification {
+export function createOfflineWhiteStyle(backgroundColor = '#faf9f5'): StyleSpecification {
   return {
     version: 8,
-    name: 'MetroForge Offline White Canvas',
+    name: 'MetroForge Offline Canvas',
     sources: {},
     layers: [
       {
         id: 'background',
         type: 'background',
         paint: {
-          'background-color': '#ffffff',
+          'background-color': backgroundColor,
           'background-opacity': 1,
         },
       },

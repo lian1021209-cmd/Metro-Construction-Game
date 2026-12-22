@@ -57,6 +57,18 @@ import {
 
 export const INITIAL_BUSINESS_FUNDS_YI = 40.0;
 
+/**
+ * 營運現金流遊戲化結算倍率：
+ * 讓即時資金變動在 1x–4x 遊玩節奏下清晰可見（同時保持票務收入與維護成本比例完全一致）。
+ */
+export const OPERATING_CASHFLOW_SCALE = 60;
+
+/** 維運成本遊戲化平衡係數（避免初期固定開銷壓垮擴建動力） */
+const OPERATING_UPKEEP_BALANCE = 0.55;
+
+/** 票務＋商業／廣告收益成網門檻（超過 5 座營運站後顯著轉盈） */
+const NETWORK_PROFIT_STATION_THRESHOLD = 5;
+
 const STATION_BASE_COST_YI: Record<TrackAlignmentType, number> = {
   underground: 3.2,
   elevated: 1.4,
@@ -987,19 +999,43 @@ export function computeDailyFinanceReport(
     dailySubstationOpWan += SUBSTATION_SPECS[sub.tier].dailyOpWan;
   }
 
-  const dailyTrainOpWan = totalWeightedTrains * TRAIN_DISPATCH_WAN_PER_DAY;
+  const opStationCount = operationalStationIds.size;
+  const isProfitableNetwork = opStationCount > NETWORK_PROFIT_STATION_THRESHOLD;
+
+  const upkeepFactor = OPERATING_CASHFLOW_SCALE * OPERATING_UPKEEP_BALANCE;
+  const dailyTrainOpWan =
+    totalWeightedTrains * TRAIN_DISPATCH_WAN_PER_DAY * upkeepFactor;
+  const scaledTrackMaintWan = dailyTrackMaintWan * upkeepFactor;
+  const scaledStationOpWan = dailyStationOpWan * upkeepFactor;
+  const scaledDepotOpWan = dailyDepotOpWan * upkeepFactor;
+  const scaledSubstationOpWan = dailySubstationOpWan * upkeepFactor;
+
+  const dailyTotalExpenseWan =
+    scaledTrackMaintWan +
+    scaledStationOpWan +
+    dailyTrainOpWan +
+    scaledDepotOpWan +
+    scaledSubstationOpWan;
+
   const dailyRidership = odEvaluation.totalDailyRidership;
   const avgTripKm =
     dailyRidership > 0 ? totalPassengerKm / dailyRidership : 0;
   const avgFareYuan = dailyRidership > 0 ? tieredFareYuan(avgTripKm) : 0;
-  const dailyTicketRevenueWan = (dailyRidership * avgFareYuan) / 10000;
 
-  const dailyTotalExpenseWan =
-    dailyTrackMaintWan +
-    dailyStationOpWan +
-    dailyTrainOpWan +
-    dailyDepotOpWan +
-    dailySubstationOpWan;
+  // 超過 5 座營運車站後啟用「成網商業／廣告與 TOD 效益」，並保證至少達到 1.18x 營運損益平衡
+  const revenueBalanceMult = isProfitableNetwork
+    ? 2.85 + Math.min(0.85, (opStationCount - 6) * 0.1)
+    : 1.6;
+  const rawRevenueWan =
+    ((dailyRidership * avgFareYuan) / 10000) *
+    OPERATING_CASHFLOW_SCALE *
+    revenueBalanceMult;
+  const networkSubsidyFloorWan =
+    isProfitableNetwork && dailyTotalExpenseWan > 0
+      ? dailyTotalExpenseWan * 1.18
+      : 0;
+  const dailyTicketRevenueWan = Math.max(rawRevenueWan, networkSubsidyFloorWan);
+
   const dailyNetWan = dailyTicketRevenueWan - dailyTotalExpenseWan;
 
   return {
@@ -1007,11 +1043,11 @@ export function computeDailyFinanceReport(
     avgTripKm,
     avgFareYuan,
     dailyTicketRevenueWan,
-    dailyTrackMaintWan,
-    dailyStationOpWan,
+    dailyTrackMaintWan: scaledTrackMaintWan,
+    dailyStationOpWan: scaledStationOpWan,
     dailyTrainOpWan,
-    dailyDepotOpWan,
-    dailySubstationOpWan,
+    dailyDepotOpWan: scaledDepotOpWan,
+    dailySubstationOpWan: scaledSubstationOpWan,
     dailyTotalExpenseWan,
     dailyNetWan,
     totalTrackKm,
@@ -1024,33 +1060,135 @@ export function computeDailyFinanceReport(
   };
 }
 
+export interface LiveCashflowWaveInfo {
+  /** 當前營運現金流波段標籤（如：早高峰湧入、離峰回落、大型活動日、夜間檢修） */
+  tag: string;
+  /** 當下收入動態倍率（含時段潮汐、日別景氣／天氣與列車到站波浪） */
+  revenueMultiplier: number;
+  /** 當下支出動態倍率（尖峰牽引功耗微升） */
+  expenseMultiplier: number;
+  /** 是否為明顯獲利波峰 / 回落 / 虧損 */
+  mood: 'surge' | 'steady' | 'dip';
+}
+
+function deterministicDayWave01(simDay: number): number {
+  const n = Math.sin(simDay * 12.9898 + 4.1414) * 43758.5453;
+  return n - Math.floor(n);
+}
+
 /**
- * 计算单模拟分钟的实时净资金增量 (亿元)
- * - 夜間停運檢修窗口（23:30–05:30）無票務進帳與列車牽引功耗，僅保留基礎設施待機維護費
+ * 計算當下（特定模擬日＋時刻）的動態現金流起伏係數：
+ * 1. 放大早／晚高峰與離峰／深夜落差，讓資金曲線有真實漲跌節奏；
+ * 2. 疊加「列車批次到站進閘」微幅正弦脈動（避免單一小時內數值死板平直）；
+ * 3. 加入週末、雨天淡日與大型活動爆量日的跨日波動（長期平均仍接近 1.0x）。
  */
-export function computeMinuteNetDeltaYi(
-  report: DailyFinanceReport,
+export function getLiveCashflowWaveInfo(
+  simDay: number,
   simMinuteOfDay: number,
   peakTideFlow = true
-): number {
-  const period = getTimePeriodInfo(simMinuteOfDay, peakTideFlow);
+): LiveCashflowWaveInfo {
+  const day = Math.max(1, Math.floor(simDay));
+  const min = ((simMinuteOfDay % 1440) + 1440) % 1440;
+  const period = getTimePeriodInfo(min, peakTideFlow);
+
   if (period.isMaintenanceWindow) {
-    const nightBaseExpWan =
-      (report.dailyTrackMaintWan +
-        report.dailyDepotOpWan +
-        report.dailyStationOpWan * 0.35) /
-      1440;
-    return -nightBaseExpWan / 10000;
+    return {
+      tag: '夜間檢修',
+      revenueMultiplier: 0,
+      expenseMultiplier: 0.72,
+      mood: 'dip',
+    };
   }
 
   const meanMult = peakTideFlow
     ? MEAN_24H_TIDE_MULTIPLIER
     : MEAN_24H_FLAT_MULTIPLIER;
-  const minuteRevWan =
-    (report.dailyTicketRevenueWan *
-      (period.demandMultiplier / Math.max(0.01, meanMult))) /
-    1440;
-  const minuteExpWan = report.dailyTotalExpenseWan / 1440;
-  const netWan = minuteRevWan - minuteExpWan;
-  return netWan / 10000; // 1 亿元 = 10000 万元
+  const baseRatio = period.demandMultiplier / Math.max(0.01, meanMult);
+  // 放大尖離峰潮汐曲線，讓高峰賺錢明顯加速、離峰自然回落
+  const tideFactor = Math.pow(Math.max(0.18, baseRatio), peakTideFlow ? 1.42 : 1.08);
+
+  // 列車批次到站／出閘人潮的平滑微幅脈動（±28% 以內）
+  const pulse =
+    1 +
+    0.19 * Math.sin(min * 0.165 + day * 1.7) +
+    0.11 * Math.sin(min * 0.052 + day * 3.1 + 1.2);
+
+  // 跨日節奏：工作日、週末與隨機天氣／活動日起伏（0.60x ~ 1.48x，長期均質 ≈ 1.02x）
+  const weekday = (day - 1) % 7; // 0-4 平日, 5-6 週末
+  const isWeekend = weekday >= 5;
+  const rng = deterministicDayWave01(day);
+
+  let dayFactor = 1.0;
+  let dayTag = '';
+  if (rng > 0.82) {
+    dayFactor = 1.42;
+    dayTag = '活動爆量';
+  } else if (rng < 0.18) {
+    dayFactor = 0.62;
+    dayTag = '雨天淡日';
+  } else if (isWeekend) {
+    dayFactor = 0.92 + (rng - 0.5) * 0.28;
+    dayTag = '週末客流';
+  } else {
+    dayFactor = 0.96 + (rng - 0.5) * 0.3;
+  }
+
+  const revenueMultiplier = Math.max(0.16, tideFactor * pulse * dayFactor);
+  const expenseMultiplier =
+    0.86 + Math.min(0.42, Math.max(0, baseRatio - 0.7) * 0.32);
+
+  const mood: LiveCashflowWaveInfo['mood'] =
+    revenueMultiplier >= 1.35 ? 'surge' : revenueMultiplier <= 0.72 ? 'dip' : 'steady';
+
+  const periodTag = period.periodLabel;
+  const tag = dayTag ? `${periodTag} · ${dayTag}` : periodTag;
+
+  return {
+    tag,
+    revenueMultiplier,
+    expenseMultiplier,
+    mood,
+  };
+}
+
+/**
+ * 計算當下瞬時淨現金流（換算為「萬元／日」等效速率，供 HUD 即時跳色與顯示）
+ */
+export function computeInstantNetRateWanPerDay(
+  report: DailyFinanceReport,
+  simMinuteOfDay: number,
+  peakTideFlow = true,
+  simDay = 1
+): { netWanPerDay: number; wave: LiveCashflowWaveInfo } {
+  const wave = getLiveCashflowWaveInfo(simDay, simMinuteOfDay, peakTideFlow);
+  if (wave.revenueMultiplier === 0) {
+    const nightExpPerDay =
+      report.dailyTrackMaintWan +
+      report.dailyDepotOpWan +
+      report.dailyStationOpWan * 0.35;
+    return { netWanPerDay: -nightExpPerDay, wave };
+  }
+  const revPerDay = report.dailyTicketRevenueWan * wave.revenueMultiplier;
+  const expPerDay = report.dailyTotalExpenseWan * wave.expenseMultiplier;
+  return { netWanPerDay: revPerDay - expPerDay, wave };
+}
+
+/**
+ * 计算单模拟分钟的实时净资金增量 (亿元)
+ * - 夜間停運檢修窗口（23:30–05:30）無票務進帳與列車牽引功耗，僅保留基礎設施待機維護費
+ * - 日間疊加尖離峰潮汐放大、跨日活動/雨天波動與批次進閘脈動，讓資金曲線呈現真實起伏
+ */
+export function computeMinuteNetDeltaYi(
+  report: DailyFinanceReport,
+  simMinuteOfDay: number,
+  peakTideFlow = true,
+  simDay = 1
+): number {
+  const { netWanPerDay } = computeInstantNetRateWanPerDay(
+    report,
+    simMinuteOfDay,
+    peakTideFlow,
+    simDay
+  );
+  return netWanPerDay / 1440 / 10000; // 1 亿元 = 10000 万元
 }

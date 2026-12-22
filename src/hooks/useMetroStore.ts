@@ -2929,6 +2929,67 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     setFundsYi(nextFunds);
   }, []);
 
+  const adminSetFundsYi = useCallback((targetYi: number) => {
+    if (!Number.isFinite(targetYi) || targetYi < 0 || targetYi > 1e8) return;
+    fundsYiRef.current = targetYi;
+    setFundsYi(targetYi);
+  }, []);
+
+  const adminMaxOutAllLines = useCallback((): number => {
+    let count = 0;
+    setLines((prev) =>
+      prev.map((line) => {
+        count += 1;
+        const nextMeta: Record<string, SegmentMeta> = {};
+        for (const [k, meta] of Object.entries(line.segmentMeta)) {
+          nextMeta[k] = { ...meta, designSpeedKmh: 160 };
+        }
+        return {
+          ...line,
+          segmentMeta: nextMeta,
+          operationPlan: {
+            headwayMinutes: line.operationPlan?.headwayMinutes ?? 2.5,
+            peakHeadwayMinutes: 2,
+            offPeakHeadwayMinutes: 4,
+            fleetCount: line.operationPlan?.fleetCount ?? 20,
+            trainFormation: '8A',
+            rollingStockType: 'A',
+            defaultSpeedKmh: 160,
+            signalingSystem: 'fao',
+            ...(line.operationPlan?.shortTurn ? { shortTurn: line.operationPlan.shortTurn } : {}),
+            ...(line.operationPlan?.expressMode !== undefined
+              ? { expressMode: line.operationPlan.expressMode }
+              : {}),
+          },
+        };
+      })
+    );
+    return count;
+  }, []);
+
+  const adminMaxOutAllStations = useCallback((): number => {
+    let count = 0;
+    setStations((prev) => {
+      const next: Record<string, MetroStation> = {};
+      for (const [id, st] of Object.entries(prev)) {
+        count += 1;
+        next[id] = {
+          ...st,
+          hasPlatformScreenDoors: true,
+          platformLengthCars: 8,
+          turnbackType: 'double-reversing',
+          todState: {
+            level: 5,
+            score: 100,
+            activeDays: Math.max(st.todState?.activeDays ?? 0, 365),
+          },
+        };
+      }
+      return next;
+    });
+    return count;
+  }, []);
+
   const spendOperationFundsYi = useCallback(
     (amountYi: number, label: string): boolean => {
       return trySpendConstruction(amountYi, label, 'upgrade');
@@ -3133,7 +3194,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         totalDeltaYi += computeMinuteNetDeltaYi(
           dailyFinanceRef.current,
           minuteSample,
-          peakTide
+          peakTide,
+          simDay
         );
       }
 
@@ -3518,6 +3580,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     deleteStation,
     updateSegmentMeta,
     grantFundsYi,
+    adminSetFundsYi,
+    adminMaxOutAllLines,
+    adminMaxOutAllStations,
     spendOperationFundsYi,
     runtimeFaults,
     syncRuntimeFaults,

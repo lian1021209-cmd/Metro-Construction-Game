@@ -140,27 +140,66 @@ export interface StationInteriorFloorLayout {
 export interface StationVec2 {
   x: number;
   z: number;
+  /** 單點圓角倒角半徑（公尺，0 或未指定時使用樓板預設 cornerRadius） */
+  filletRadius?: number;
 }
 
+export type FloorVertex = StationVec2;
+
 export type FreeformSlabKind = 'concourse' | 'paid' | 'platform';
+
+export type TactileStyle = 'yellow' | 'gray';
+
+export type PsdMode = 'full' | 'half' | 'none';
+
+export type EscalatorDirection = 'up' | 'down' | 'both';
+
+export interface StationOrigin {
+  x: number;
+  y: number;
+  z: number;
+  /** 整座車站繞 Y 軸旋轉角度（度，0° ~ 360°） */
+  yaw: number;
+}
+
+export type FloorDisplayState = 'solid' | 'ghost' | 'hidden';
 
 export interface FreeformSlab {
   id: string;
   floor: StationFloorId;
   kind: FreeformSlabKind;
-  /** 世界平面多邊形頂點（公尺，相對於車站中心） */
+  /** 世界平面多邊形頂點（公尺，相對於 stationOrigin） */
   points: StationVec2[];
+  /** 多邊形角點圓角倒角半徑（公尺，0 表示銳角） */
+  cornerRadius?: number;
+  /** 是否以二次貝茲平滑連接形成曲線邊緣 */
+  curvedEdges?: boolean;
+  /** 樓板結構厚度（公尺，預設 STATION_CONSTANTS.SLAB_THICKNESS） */
+  thickness?: number;
+  /** 盲道樣式：黃色條紋 / 灰色提示磚 */
+  tactileStyle?: TactileStyle;
 }
 
 export interface FreeformTrack {
   id: string;
   floor: StationFloorId;
   lineId: string;
-  /** 樣條控制點（公尺，連續 CatmullRomCurve3） */
+  /** 樣條控制點（公尺，連續 CatmullRomCurve3，相對於 stationOrigin） */
   points: StationVec2[];
   direction: 'forward' | 'reverse' | 'both';
   hasStartPortal?: boolean;
   hasEndPortal?: boolean;
+  /** 道床類型：整體混凝土 / 碎石道床 */
+  ballastType?: 'slab' | 'ballast';
+  /** 曲線超高（毫米） */
+  cantMm?: number;
+  /** 建議限速（km/h） */
+  speedLimitKmh?: number;
+  /** 是否為折返線／存車線 */
+  isTurnback?: boolean;
+  /** 起終點止衝擋（死端軌道自動啟用） */
+  hasStartBuffer?: boolean;
+  hasEndBuffer?: boolean;
 }
 
 export type FreeformSwitchKind = 'single-crossover' | 'scissors' | 'turnout';
@@ -174,6 +213,8 @@ export interface FreeformSwitch {
   trackBId: string;
   tB: number;
   lineId?: string;
+  /** 道岔號數（9 / 12 / 18 號，對應不同分叉限速） */
+  turnoutNumber?: 9 | 12 | 18;
 }
 
 export type FreeformFixtureKind =
@@ -183,32 +224,71 @@ export type FreeformFixtureKind =
   | 'gate'
   | 'exit'
   | 'psd'
-  | 'wall';
+  | 'wall'
+  | 'tvm'
+  | 'service-desk'
+  | 'signage'
+  | 'ad-box'
+  | 'equipment-room'
+  | 'hydrant';
 
 export interface FreeformFixture {
   id: string;
   floor: StationFloorId;
   kind: FreeformFixtureKind;
-  /** 連續世界座標（公尺） */
+  /** 連續局部座標（公尺，相對於 stationOrigin） */
   x: number;
   z: number;
   /** 自由角度旋轉（0° ~ 360°） */
   rotation: number;
-  /** 線性構件長度（公尺，用於 wall / psd / gate） */
+  /** 線性構件長度（公尺，用於 wall / psd / gate / signage） */
   length?: number;
   /** 構件寬度（公尺，選填） */
   width?: number;
   /** 是否垂直向下連接下一層（電扶梯／樓梯／垂梯） */
   connectsDown?: boolean;
-  /** 出入口編號（A/B/C/D...） */
+  /** 出入口編號（A/B/C/D...）或導視標題 */
   label?: string;
   /** 關聯線路（屏蔽門燈帶顏色等） */
   lineId?: string;
+  /** 屏蔽門樣式：全高 PSD / 半高 APSD / 無門 */
+  psdMode?: PsdMode;
+  /** 屏蔽門頂部路線色 LED 燈帶開關 */
+  ledStripEnabled?: boolean;
+  /** 電扶梯運行方向 */
+  escalatorDirection?: EscalatorDirection;
+  /** 出入口高程自動貼合地形開關 */
+  snapToGround?: boolean;
+}
+
+export type TerrainPreset = 'mountain' | 'plain' | 'basin';
+
+export type TerrainDisplayMode = 'cutaway' | 'ghost' | 'solid' | 'off';
+
+export type TerrainStyle = 'terraced' | 'smooth';
+
+export interface StationTerrainConfig {
+  enabled: boolean;
+  preset: TerrainPreset;
+  /** 2.5D 階梯／擠出等高層模型（預設）或連續平滑曲面 */
+  style?: TerrainStyle;
+  /** 2.5D 等高層階距（公尺，預設 2.5m） */
+  contourStepM?: number;
+  /** 地勢起伏強度（公尺，0 ~ 36） */
+  amplitude: number;
+  /** 隨機種子，確保同一組參數地形可重現 */
+  seed: number;
+  /** 編輯時的地形顯示方式（預設剖面挖空不擋 B1/B2/B3） */
+  displayMode: TerrainDisplayMode;
 }
 
 export interface FreeformStationLayout {
   version: 2;
   hasB3: boolean;
+  /** 單一 stationGroup 原點與旋轉角，平移/旋轉時所有構件同步變換 */
+  stationOrigin?: StationOrigin;
+  /** 可切換的 3D 工程沙盤山地地形設定 */
+  terrain?: StationTerrainConfig;
   slabs: FreeformSlab[];
   tracks: FreeformTrack[];
   switches: FreeformSwitch[];
@@ -220,6 +300,21 @@ export interface StationInteriorLayout {
   hasB3?: boolean;
   /** 新版自由 3D 工程設計資料（優先使用，向下相容舊網格存檔） */
   freeform?: FreeformStationLayout;
+}
+
+/** §7.2 「套用並儲存」回寫欄位契約 */
+export interface StationCommitPayload {
+  stationAreaM2: number;
+  platformType: 'island' | 'side' | 'double_island' | 'spanish' | 'interchange_stack';
+  maxTrainCars: number;
+  passengerCapacity: number;
+  avgTransferWalkTimeSec: number;
+  hasFullPSD: boolean;
+  psdCoverage: number;
+  hasTurnbackTrack: boolean;
+  hasScissorsCrossover: boolean;
+  totalCapex: number;
+  dailyOpex: number;
 }
 
 export interface StationInteriorMetrics {
@@ -238,6 +333,22 @@ export interface StationInteriorMetrics {
   totalAreaSqm?: number;
   trackLengthMeters?: number;
   switchCount?: number;
+  switchLengthMeters?: number;
+  /** 自動連接通道總長（公尺） */
+  entranceCorridorMeters?: number;
+  /** 新增站內機電／服務設施統計 */
+  tvmCount?: number;
+  serviceDeskCount?: number;
+  signageCount?: number;
+  /** 山地工程量測算（挖方／填方／擋土牆／橋墩／最大坡度／深埋出口） */
+  cutVolumeM3?: number;
+  fillVolumeM3?: number;
+  retainingWallMeters?: number;
+  viaductPierCount?: number;
+  deepExitCount?: number;
+  maxGradePermille?: number;
+  terrainExtraCostYi?: number;
+  terrainExtraMaintWan?: number;
   /** 站內通行容量倍率（影響擁擠度與候車舒適閾值，約 0.78 ~ 1.95） */
   capacityBonusFactor: number;
   /** 預估站內平均步行／換乘時間（分鐘） */
@@ -252,6 +363,8 @@ export interface StationInteriorMetrics {
   estimatedDailyMaintWan: number;
   /** 自動識別的站台型態標籤 */
   detectedLayoutLabel: string;
+  /** 標準化回寫契約載荷 */
+  commitPayload?: StationCommitPayload;
 }
 
 export type SegmentOperationStatus = 'operational' | 'under-construction';
@@ -362,7 +475,7 @@ export interface MetroLine {
   operationPlan?: MetroLineOperationPlan;
 }
 
-export type SimSpeed = 0 | 1 | 2 | 4;
+export type SimSpeed = 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64;
 
 export type EconomyMode = 'business' | 'planner' | 'sandbox';
 

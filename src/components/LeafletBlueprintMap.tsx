@@ -74,7 +74,12 @@ import {
   type NetworkOdEvaluation,
   undirectedSegmentKey,
 } from '../utils/odFlowEngine';
-import { loadTerrainFirstOsmStyle } from '../utils/osmVectorStyle';
+import {
+  applyOsmThemeToMapLibre,
+  getOsmBackgroundColor,
+  loadTerrainFirstOsmStyle,
+} from '../utils/osmVectorStyle';
+import type { AppThemeId } from '../utils/themeRegistry';
 import {
   BUILDING_EXTRUSION_MIN_ML_ZOOM,
   type BuildingSourceInfo,
@@ -223,6 +228,8 @@ function buildStationMarkerHtml(
         opacity:${isPlannedOnly ? 0.85 : 1};
         ${outerRing}
         cursor:${cursorCss};
+        user-select:none;
+        -webkit-user-drag:none;
       "></div>`;
 
   const labelBg = isSelected
@@ -242,7 +249,7 @@ function buildStationMarkerHtml(
     : '#0f172a';
 
   return `
-    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
+    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;cursor:${cursorCss};user-select:none;-webkit-user-drag:none;">
       <div style="
         margin-bottom:4px;
         padding:1.5px 6px;
@@ -256,7 +263,10 @@ function buildStationMarkerHtml(
         color:${labelColor};
         text-shadow:0 0 3px #ffffff, 0 0 6px #ffffff, 0 1px 2px #ffffff;
         white-space:nowrap;
-        pointer-events:none;
+        pointer-events:auto;
+        cursor:${cursorCss};
+        user-select:none;
+        -webkit-user-drag:none;
       ">${safeName}</div>
       ${nodeMarkup}
       ${crowdBadge}
@@ -562,6 +572,7 @@ interface LeafletBlueprintMapProps {
   realism?: RealismConfig;
   basemapId: TileBasemapId;
   onChangeBasemap: (id: TileBasemapId) => void;
+  themeId?: AppThemeId;
   initialCenter: GeoPoint;
   initialZoom: number;
   zoomLevel: number;
@@ -674,6 +685,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
   realism,
   basemapId,
   onChangeBasemap,
+  themeId = 'paper',
   initialCenter,
   initialZoom,
   zoomLevel,
@@ -764,6 +776,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     >
   >(new Map());
   const draggingRef = useRef<{ stationId: string; latLng: L.LatLng } | null>(null);
+  const pointerDownStationRef = useRef<string | null>(null);
+  const markerHtmlSigRef = useRef<Map<string, string>>(new Map());
   const draggingDepotRef = useRef<{ depotId: string; latLng: L.LatLng } | null>(
     null
   );
@@ -834,6 +848,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     stationId: string;
     position: GeoPoint;
   } | null>(null);
+  const pointerDown25dStationRef = useRef<string | null>(null);
   const dragging25dDepotRef = useRef<{
     depotId: string;
     position: GeoPoint;
@@ -970,6 +985,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     onCancelFollowTrain,
     replayOverlay,
     hideTrains,
+    themeId,
   });
 
   latestRef.current = {
@@ -1028,6 +1044,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     onCancelFollowTrain,
     replayOverlay,
     hideTrains,
+    themeId,
   };
 
   const syncVectorCamera = useCallback((map: L.Map) => {
@@ -2909,6 +2926,19 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     });
 
     const handleGlobalMouseUp = (ev: MouseEvent) => {
+      if (pointerDownStationRef.current) {
+        pointerDownStationRef.current = null;
+        if (latestRef.current.cameraDimension !== '2.5d') {
+          map.dragging.enable();
+        }
+      }
+      if (pointerDown25dStationRef.current) {
+        pointerDown25dStationRef.current = null;
+        if (latestRef.current.cameraDimension === '2.5d') {
+          mlMapRef.current?.dragPan.enable();
+        }
+      }
+
       const brush = brushRef.current;
       if (!brush.isPointerDown) return;
 
@@ -3230,15 +3260,11 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       const clickPt = map.latLngToContainerPoint(e.latlng);
       const {
         stations: curStations,
-        lines: curLines,
         toDisplay: convertDisplay,
-        fromDisplay: convertCanonical,
         onSelect: selectFn,
-        onAddOrInsertStation: addOrInsertFn,
-        onPlaceStandaloneStation: placeFn,
       } = latestRef.current;
 
-      // 若双击位置靠近现有站点（18px 内），直接选中该站点
+      // 选取与拖拽模式下仅支持双击选中既有站点，不再自动新建或插站
       for (const st of Object.values(curStations)) {
         const stLatLng = L.latLng(convertDisplay(st.position));
         const stPt = map.latLngToContainerPoint(stLatLng);
@@ -3246,76 +3272,6 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           selectFn({ kind: 'station', stationId: st.id });
           return;
         }
-      }
-
-      // 若双击靠近既有线段（14px 内），在线段投影点插站
-      let bestSegment: {
-        lineId: string;
-        sectionIndex: number;
-        segmentIndex: number;
-        dist: number;
-        projectedLatLng: L.LatLng;
-      } | null = null;
-
-      for (const line of curLines) {
-        const sections = getLineSections(line);
-        for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex += 1) {
-          const sec = sections[sectionIndex];
-          for (let idx = 0; idx < sec.length - 1; idx += 1) {
-            const fromId = sec[idx];
-            const toId = sec[idx + 1];
-            const fromSt = curStations[fromId];
-            const toSt = curStations[toId];
-            if (!fromSt || !toSt) continue;
-
-            const segMeta = resolveOrientedSegmentMeta(
-              line.segmentMeta,
-              fromId,
-              toId
-            );
-            const curveGeoPts = sampleSegmentCurve(
-              fromSt.position,
-              toSt.position,
-              segMeta.waypoints
-            );
-
-            for (let k = 0; k < curveGeoPts.length - 1; k += 1) {
-              const pA = map.latLngToContainerPoint(
-                L.latLng(convertDisplay(curveGeoPts[k]))
-              );
-              const pB = map.latLngToContainerPoint(
-                L.latLng(convertDisplay(curveGeoPts[k + 1]))
-              );
-              const dist = L.LineUtil.pointToSegmentDistance(clickPt, pA, pB);
-
-              if (dist <= 14 && (!bestSegment || dist < bestSegment.dist)) {
-                const projectedPt = L.LineUtil.closestPointOnSegment(
-                  clickPt,
-                  pA,
-                  pB
-                );
-                bestSegment = {
-                  lineId: line.id,
-                  sectionIndex,
-                  segmentIndex: idx,
-                  dist,
-                  projectedLatLng: map.containerPointToLatLng(projectedPt),
-                };
-              }
-            }
-          }
-        }
-      }
-
-      if (bestSegment) {
-        addOrInsertFn(convertCanonical(bestSegment.projectedLatLng), {
-          lineId: bestSegment.lineId,
-          sectionIndex: bestSegment.sectionIndex,
-          segmentIndex: bestSegment.segmentIndex,
-        });
-      } else {
-        // 选择模式下双击空白处也放置独立车站，不强行串联既有线路
-        placeFn(convertCanonical(e.latlng));
       }
     });
 
@@ -3941,8 +3897,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     void (async () => {
       try {
         const style = tileUrl
-          ? await loadTerrainFirstOsmStyle()
-          : createOfflineWhiteStyle();
+          ? await loadTerrainFirstOsmStyle(latestRef.current.themeId)
+          : createOfflineWhiteStyle(getOsmBackgroundColor(latestRef.current.themeId));
         if (cancelled || !mlContainerRef.current || !mapRef.current) return;
 
         const is25dNow = latestRef.current.cameraDimension === '2.5d';
@@ -3988,16 +3944,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           setTileSlowFallback(false);
           buildingSourceRef.current = detectBuildingSourceInfo(mlMap.getStyle());
           ensure25dMetroSourcesAndLayers(mlMap);
-          try {
-            mlMap.setLight({
-              anchor: 'viewport',
-              color: '#ffffff',
-              intensity: 0.36,
-              position: [1.2, 165, 38],
-            });
-          } catch {
-            // 忽略不支持光照时的静默回退
-          }
+          applyOsmThemeToMapLibre(mlMap, latestRef.current.themeId);
           const active25d = latestRef.current.cameraDimension === '2.5d';
           set25dLayersVisibility(mlMap, active25d);
           mlMap.resize();
@@ -4322,26 +4269,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           ev.preventDefault();
           if (latestRef.current.toolMode !== 'select') return;
 
+          // 选取与拖拽模式下仅支持双击选中既有站点，不再自动新建或插站
           const nearby = findStationNear25dPoint(mlMap, ev.point, 18);
           if (nearby) {
             latestRef.current.onSelect({
               kind: 'station',
               stationId: nearby.id,
-            });
-            return;
-          }
-
-          const segHit = hitTest25dSegment(mlMap, ev.point, 14);
-          if (segHit) {
-            latestRef.current.onAddOrInsertStation(segHit.projectedGeo, {
-              lineId: segHit.lineId,
-              sectionIndex: segHit.sectionIndex,
-              segmentIndex: segHit.segmentIndex,
-            });
-          } else {
-            latestRef.current.onPlaceStandaloneStation({
-              lat: ev.lngLat.lat,
-              lng: ev.lngLat.lng,
             });
           }
         });
@@ -4462,6 +4395,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     syncVectorCamera,
     updateScaleForMlMap,
   ]);
+
+  // 即時套用視覺風格至開源地圖向量圖層（道路/水系/公園/建物變色；地鐵路網維持原色）
+  useEffect(() => {
+    const mlMap = mlMapRef.current;
+    if (!mlMap || !mlLoadedRef.current) return;
+    applyOsmThemeToMapLibre(mlMap, themeId);
+  }, [themeId]);
 
   // 同步经纬辅助网格开关（2D + 2.5D）
   useEffect(() => {
@@ -5588,6 +5528,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       if (!activeIds.has(id)) {
         markersGroup.removeLayer(marker);
         existingMap.delete(id);
+        markerHtmlSigRef.current.delete(id);
       }
     }
 
@@ -5605,7 +5546,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           : brushVisual.snapTargetId === station.id
           ? 'target'
           : null;
-      const icon = buildStationIcon(
+      const htmlSig = buildStationMarkerHtml(
         station,
         colors,
         isPlannedOnly,
@@ -5617,17 +5558,38 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       const displayLatLng = toDisplay(station.position);
 
       let marker = existingMap.get(station.id);
+      const isBusyDragging =
+        draggingRef.current?.stationId === station.id ||
+        pointerDownStationRef.current === station.id;
+
       if (!marker) {
+        const icon = buildStationIcon(
+          station,
+          colors,
+          isPlannedOnly,
+          isSelected,
+          waiting,
+          brushRole,
+          cursorCss
+        );
         marker = L.marker(displayLatLng, {
           icon,
-          draggable: true,
+          draggable: canDragMarker,
           zIndexOffset: isSelected || brushRole ? 500 : 100,
         });
 
         const stId = station.id;
+        let didDrag = false;
+
         marker.on('mousedown', (e: L.LeafletMouseEvent) => {
-          if (latestRef.current.toolMode !== 'draw-line') return;
+          didDrag = false;
           if (e.originalEvent.button !== 0) return;
+          const curMode = latestRef.current.toolMode;
+          if (curMode === 'select' || curMode === 'build-station') {
+            pointerDownStationRef.current = stId;
+            return;
+          }
+          if (curMode !== 'draw-line') return;
           L.DomEvent.stopPropagation(e);
           mapRef.current?.dragging.disable();
           const brush = brushRef.current;
@@ -5644,6 +5606,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
         marker.on('click', (e: L.LeafletMouseEvent) => {
           L.DomEvent.stopPropagation(e);
+          if (didDrag) {
+            didDrag = false;
+            return;
+          }
           const curMode = latestRef.current.toolMode;
           if (curMode === 'erase') {
             latestRef.current.onDeleteStation(stId);
@@ -5663,6 +5629,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         });
 
         marker.on('dragstart', () => {
+          didDrag = true;
+          pointerDownStationRef.current = stId;
+          mapRef.current?.dragging.disable();
+          marker!.setZIndexOffset(650);
           draggingRef.current = {
             stationId: stId,
             latLng: marker!.getLatLng(),
@@ -5680,6 +5650,11 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         marker.on('dragend', () => {
           const finalLatLng = marker!.getLatLng();
           draggingRef.current = null;
+          pointerDownStationRef.current = null;
+          if (latestRef.current.cameraDimension !== '2.5d') {
+            mapRef.current?.dragging.enable();
+          }
+          marker!.setZIndexOffset(500);
           latestRef.current.onMoveStation(
             stId,
             latestRef.current.fromDisplay(finalLatLng)
@@ -5692,18 +5667,32 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           inner?.classList.add('mf-replay-pop');
         }
         existingMap.set(station.id, marker);
-      } else {
-        marker.setIcon(icon);
-        marker.setZIndexOffset(isSelected || brushRole ? 500 : 100);
-        if (draggingRef.current?.stationId !== station.id) {
-          marker.setLatLng(displayLatLng);
+        markerHtmlSigRef.current.set(station.id, htmlSig);
+      } else if (!isBusyDragging) {
+        if (markerHtmlSigRef.current.get(station.id) !== htmlSig) {
+          const icon = buildStationIcon(
+            station,
+            colors,
+            isPlannedOnly,
+            isSelected,
+            waiting,
+            brushRole,
+            cursorCss
+          );
+          marker.setIcon(icon);
+          markerHtmlSigRef.current.set(station.id, htmlSig);
         }
+        marker.setZIndexOffset(isSelected || brushRole ? 500 : 100);
+        marker.setLatLng(displayLatLng);
       }
 
-      if (canDragMarker) {
-        marker.dragging?.enable();
-      } else {
-        marker.dragging?.disable();
+      if (!isBusyDragging) {
+        const isEnabled = Boolean(marker.dragging?.enabled());
+        if (canDragMarker && !isEnabled) {
+          marker.dragging?.enable();
+        } else if (!canDragMarker && isEnabled) {
+          marker.dragging?.disable();
+        }
       }
     }
   }, [
@@ -6055,9 +6044,14 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       );
 
       let marker = stMap.get(station.id);
+      const isBusy25dDragging =
+        dragging25dStationRef.current?.stationId === station.id ||
+        pointerDown25dStationRef.current === station.id;
+
       if (!marker) {
         const el = document.createElement('div');
         el.innerHTML = html;
+        el.dataset.mfHtmlSig = html;
         if (latestRef.current.replayOverlay?.active) {
           (el.firstElementChild as HTMLElement | null)?.classList.add('mf-replay-pop');
         }
@@ -6067,8 +6061,16 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         let didDrag = false;
 
         el.addEventListener('mousedown', (ev) => {
-          if (latestRef.current.toolMode !== 'draw-line') return;
+          didDrag = false;
           if (ev.button !== 0) return;
+          const mode = latestRef.current.toolMode;
+          if (mode === 'select' || mode === 'build-station') {
+            // 仅暂停地图平移，不阻断冒泡以便 MapLibre Marker 接收 mousedown 启动拖拽
+            pointerDown25dStationRef.current = stId;
+            mlMapRef.current?.dragPan.disable();
+            return;
+          }
+          if (mode !== 'draw-line') return;
           ev.stopPropagation();
           mlMapRef.current?.dragPan.disable();
           const brush = brushRef.current;
@@ -6112,6 +6114,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
         marker.on('dragstart', () => {
           didDrag = true;
+          pointerDown25dStationRef.current = stId;
+          mlMapRef.current?.dragPan.disable();
+          el.style.zIndex = '55';
           const ll = marker!.getLngLat();
           dragging25dStationRef.current = {
             stationId: stId,
@@ -6129,6 +6134,11 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         marker.on('dragend', () => {
           const ll = marker!.getLngLat();
           dragging25dStationRef.current = null;
+          pointerDown25dStationRef.current = null;
+          if (latestRef.current.cameraDimension === '2.5d') {
+            mlMapRef.current?.dragPan.enable();
+          }
+          el.style.zIndex = '40';
           latestRef.current.onMoveStation(stId, {
             lat: ll.lat,
             lng: ll.lng,
@@ -6136,14 +6146,17 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         });
 
         stMap.set(station.id, marker);
-      } else {
+      } else if (!isBusy25dDragging) {
         const el = marker.getElement();
-        el.innerHTML = html;
-        el.style.zIndex = isSelected || brushRole ? '40' : '25';
-        marker.setDraggable(canDragStation);
-        if (dragging25dStationRef.current?.stationId !== station.id) {
-          marker.setLngLat([station.position.lng, station.position.lat]);
+        if (el.dataset.mfHtmlSig !== html) {
+          el.innerHTML = html;
+          el.dataset.mfHtmlSig = html;
         }
+        el.style.zIndex = isSelected || brushRole ? '40' : '25';
+        if (marker.isDraggable() !== canDragStation) {
+          marker.setDraggable(canDragStation);
+        }
+        marker.setLngLat([station.position.lng, station.position.lat]);
       }
     }
 
@@ -6524,11 +6537,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       : '点击站点/区间/段场/变电所编辑属性 · 拖拽移位 · 右键区间可拆线';
 
   return (
-    <div
-      className={`relative h-full w-full ${
-        basemapId === 'osm-standard' ? 'bg-[#faf9f5]' : 'bg-white'
-      }`}
-    >
+    <div className="mf-map-bg relative h-full w-full">
       <div
         ref={mlContainerRef}
         className={`metroforge-ml-host ${cameraDimension === '2.5d' ? 'is-25d' : ''}`}

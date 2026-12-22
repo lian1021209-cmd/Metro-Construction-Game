@@ -60,6 +60,26 @@ export function useSimClock(peakTideFlow = true) {
     setDisplayTotalMinute(nextTotal);
   }, []);
 
+  const advanceMinutes = useCallback((deltaMinutes: number) => {
+    if (!Number.isFinite(deltaMinutes) || deltaMinutes === 0) return;
+    const nextTotal = Math.max(0, Math.floor(totalSimMinutesRef.current + deltaMinutes));
+    totalSimMinutesRef.current = nextTotal;
+    simMinutesRef.current = nextTotal % 1440;
+    setDisplayTotalMinute(nextTotal);
+  }, []);
+
+  const jumpToMinuteOfDay = useCallback((targetMinuteOfDay: number) => {
+    const clampedTarget = ((Math.floor(targetMinuteOfDay) % 1440) + 1440) % 1440;
+    const curTotal = totalSimMinutesRef.current;
+    const curMod = ((curTotal % 1440) + 1440) % 1440;
+    let delta = clampedTarget - curMod;
+    if (delta <= 0) delta += 1440;
+    const nextTotal = Math.floor(curTotal + delta);
+    totalSimMinutesRef.current = nextTotal;
+    simMinutesRef.current = nextTotal % 1440;
+    setDisplayTotalMinute(nextTotal);
+  }, []);
+
   const displayMinute = displayTotalMinute % 1440;
   const simDay = Math.floor(displayTotalMinute / 1440) + 1;
 
@@ -78,5 +98,7 @@ export function useSimClock(peakTideFlow = true) {
     timePeriod,
     resetClock,
     skipNightMaintenance,
+    advanceMinutes,
+    jumpToMinuteOfDay,
   };
 }
