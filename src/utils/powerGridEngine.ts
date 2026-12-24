@@ -95,7 +95,27 @@ function estimateLinePowerDemandMw(
 ): { demandMw: number; activeFleetEstimate: number } {
   const opRuns = getLineOperationalRuns(line, stations);
   if (opRuns.length === 0) {
-    return { demandMw: 0, activeFleetEstimate: 0 };
+    const readyStationIds = new Set<string>();
+    for (const [k, meta] of Object.entries(line.segmentMeta)) {
+      if (meta.status === 'ready-to-open') {
+        const [a, b] = k.split('->');
+        if (a) readyStationIds.add(a);
+        if (b) readyStationIds.add(b);
+      }
+    }
+    let standbyMw = 0;
+    for (const sid of readyStationIds) {
+      const st = stations[sid];
+      if (!st) continue;
+      const customMw = st.interiorMetrics?.estimatedDailyPowerMw;
+      const base =
+        typeof customMw === 'number' && Number.isFinite(customMw) && customMw > 0
+          ? customMw
+          : (st.alignment === 'underground' ? 0.34 : st.alignment === 'elevated' ? 0.24 : 0.2) +
+            (st.hasPlatformScreenDoors ? 0.04 : 0);
+      standbyMw += base * 0.35;
+    }
+    return { demandMw: Number(standbyMw.toFixed(2)), activeFleetEstimate: 0 };
   }
 
   const { rollingStockType, defaultSpeedKmh } = resolveLineSpeedAndStock(line);
@@ -224,7 +244,26 @@ function estimateLinePowerDemandMw(
         signalingAuxMw);
   }
 
-  const stationAuxMw = getLineUniqueStationIds(line).length * 0.32;
+  const opStationIdSet = new Set<string>();
+  for (const runIds of opRuns) {
+    for (const sid of runIds) opStationIdSet.add(sid);
+  }
+  let stationAuxMw = 0;
+  for (const sid of getLineUniqueStationIds(line)) {
+    const st = stations[sid];
+    const isOpStation = opStationIdSet.has(sid);
+    const auxFactor = isOpStation ? 1.0 : 0.35;
+    const customMw = st?.interiorMetrics?.estimatedDailyPowerMw;
+    if (typeof customMw === 'number' && Number.isFinite(customMw) && customMw > 0) {
+      // 有設備室時局部穩壓降低 3% 損耗
+      const stabilizer = (st?.interiorMetrics?.equipRoomCount ?? 0) > 0 ? 0.97 : 1.0;
+      stationAuxMw += customMw * stabilizer * auxFactor;
+    } else {
+      const alignBase =
+        st?.alignment === 'underground' ? 0.34 : st?.alignment === 'elevated' ? 0.24 : 0.2;
+      stationAuxMw += (alignBase + (st?.hasPlatformScreenDoors ? 0.04 : 0)) * auxFactor;
+    }
+  }
   return {
     demandMw: Number((totalTrainMw + stationAuxMw).toFixed(2)),
     activeFleetEstimate: totalFleet,
@@ -271,12 +310,20 @@ export function computeNetworkPowerGrid(
   let totalDemandMw = 0;
 
   for (const line of lines) {
-    const est = isMaintenance
-      ? {
-          demandMw: Number((getLineUniqueStationIds(line).length * 0.12).toFixed(2)),
-          activeFleetEstimate: 0,
-        }
-      : estimateLinePowerDemandMw(line, stations, realism, depots, periodLabel);
+    let est: { demandMw: number; activeFleetEstimate: number };
+    if (isMaintenance) {
+      let standbyMw = 0;
+      for (const sid of getLineUniqueStationIds(line)) {
+        const customMw = stations[sid]?.interiorMetrics?.estimatedDailyPowerMw;
+        standbyMw += (typeof customMw === 'number' && customMw > 0 ? customMw : 0.32) * 0.38;
+      }
+      est = {
+        demandMw: Number(standbyMw.toFixed(2)),
+        activeFleetEstimate: 0,
+      };
+    } else {
+      est = estimateLinePowerDemandMw(line, stations, realism, depots, periodLabel);
+    }
     lineDemands.set(line.id, { line, ...est });
     totalDemandMw += est.demandMw;
   }

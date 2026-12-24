@@ -22,6 +22,7 @@ import {
   findParallelLineForFault,
   findShortTurnBypassForFault,
 } from '../utils/achievementsAndReports';
+import { isBudgetConstrainedMode } from '../utils/economicsEngine';
 import type { NetworkOdEvaluation } from '../utils/odFlowEngine';
 import type {
   StationWaitingMetrics,
@@ -156,7 +157,7 @@ export const CityMissionSummaryContent: React.FC<CityMissionSummaryProps> = ({
                   {!isDone &&
                     ev.mission.deadlineDay !== undefined &&
                     `余${Math.max(0, ev.mission.deadlineDay - simDay)}日 · `}
-                  {economyMode === 'business'
+                  {isBudgetConstrainedMode(economyMode)
                     ? `+¥${ev.mission.rewardYi.toFixed(1)}亿`
                     : `+${ev.mission.scoreBonus}分`}
                 </span>
@@ -255,7 +256,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
               <Wrench className="h-3 w-3" />
               <span>
                 全网保养
-                {economyMode === 'business'
+                {isBudgetConstrainedMode(economyMode)
                   ? ` ¥${nightMaintenanceCostYi.toFixed(2)}亿`
                   : ''}
               </span>
@@ -313,7 +314,7 @@ export const CityMissionBar: React.FC<CityMissionBarProps> = ({
                 }`}
               >
                 抢修
-                {economyMode === 'business'
+                {isBudgetConstrainedMode(economyMode)
                   ? ` ¥${fault.repairCostYi.toFixed(2)}亿`
                   : ''}
               </button>

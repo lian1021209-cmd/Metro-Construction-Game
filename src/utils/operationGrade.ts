@@ -136,9 +136,10 @@ export function evaluateOperationGrade({
       : '全网行车间隔紧凑，站台疏散秩序良好';
 
   // 3. 财务健康度 (0~100)
+  const effectiveRev = dailyFinance.dailyTotalRevenueWan ?? dailyFinance.dailyTicketRevenueWan;
   const costRecoveryRatio =
     dailyFinance.dailyTotalExpenseWan > 0
-      ? dailyFinance.dailyTicketRevenueWan / dailyFinance.dailyTotalExpenseWan
+      ? effectiveRev / dailyFinance.dailyTotalExpenseWan
       : 1;
   let financeScore = 50;
   if (connectedCount >= 2 && dailyFinance.dailyTotalExpenseWan > 0) {
@@ -157,8 +158,8 @@ export function evaluateOperationGrade({
   const financeDetail =
     connectedCount >= 2
       ? `日净收益 ${dailyFinance.dailyNetWan >= 0 ? '+' : ''}${
-          dailyFinance.dailyNetWan
-        } 万元 · 票款覆盖 ${(costRecoveryRatio * 100).toFixed(0)}%`
+          dailyFinance.dailyNetWan.toFixed(1)
+        } 万元 · 营收覆盖 ${(costRecoveryRatio * 100).toFixed(0)}%`
       : '尚未进入全网计费运营阶段';
   const financeTip =
     dailyFinance.dailyNetWan < 0

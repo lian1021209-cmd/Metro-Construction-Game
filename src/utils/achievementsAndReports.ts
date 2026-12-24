@@ -17,7 +17,7 @@ import {
   getLineOperationalRuns,
   getLineSections,
   isSectionLoop,
-  isSegmentOperational,
+  isSegmentEffectivelyOperational,
   resolveLineSegmentMeta,
 } from './lineSections';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
@@ -126,7 +126,7 @@ export function evaluateNewAchievements(args: {
       if (!isSectionLoop(sec) || sec.length < 4) return false;
       for (let i = 0; i < sec.length - 1; i += 1) {
         const meta = resolveLineSegmentMeta(line.segmentMeta, sec[i], sec[i + 1]);
-        if (!isSegmentOperational(meta)) return false;
+        if (!isSegmentEffectivelyOperational(line, meta, sec[i], sec[i + 1])) return false;
       }
       return true;
     })

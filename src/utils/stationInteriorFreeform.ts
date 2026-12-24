@@ -1602,7 +1602,9 @@ export function evaluateFreeformStation(
   let tvmCount = 0;
   let serviceDeskCount = 0;
   let signageCount = 0;
+  let adBoxCount = 0;
   let equipRoomCount = 0;
+  let hydrantCount = 0;
   let entranceCorridorMeters = 0;
   let overLimitCorridorPenaltyYi = 0;
 
@@ -1632,7 +1634,9 @@ export function evaluateFreeformStation(
     else if (f.kind === 'tvm') tvmCount += Math.max(1, Math.round((f.length ?? 4) / 1.4));
     else if (f.kind === 'service-desk') serviceDeskCount += 1;
     else if (f.kind === 'signage') signageCount += 1;
+    else if (f.kind === 'ad-box') adBoxCount += 1;
     else if (f.kind === 'equipment-room') equipRoomCount += 1;
+    else if (f.kind === 'hydrant') hydrantCount += 1;
   }
 
   const switchCount = layout.switches.length;
@@ -1644,19 +1648,117 @@ export function evaluateFreeformStation(
   const wallCount = Math.round(wallMeters / 4);
   const trackCellCount = Math.round((trackLengthMeters + switchLengthMeters) / 4);
 
+  // 真實人流瓶頸模型：出入口 / 閘機 / 垂向設施 / 售票機 各自形成每分鐘上限，取最窄瓶頸
+  const exitThroughput = exitCount > 0 ? exitCount * 78 : 8;
+  const gateThroughput = gateCount > 0 ? gateCount * 28 : 10;
+  const verticalThroughput =
+    escalatorCount * 55 + stairsCount * 24 + elevatorCount * 14 + (escalatorCount + stairsCount + elevatorCount === 0 ? 12 : 0);
+  const ticketingThroughput = Math.max(
+    45,
+    tvmCount * 26 + serviceDeskCount * 38 + gateCount * 10
+  );
+  const entryThroughputPerMin = Math.round(
+    Math.min(exitThroughput, gateThroughput, verticalThroughput, ticketingThroughput)
+  );
+
   const verticalScore =
     escalatorCount * 3.4 + stairsCount * 1.6 + elevatorCount * 1.5;
-  const verticalFactor = Math.min(1.55, 0.8 + verticalScore / 22);
-  const gateFactor = Math.min(1.25, 0.86 + Math.min(gateCount, 18) * 0.025);
-  const areaFactor = Math.min(1.3, 0.82 + platformSqm / 900);
-  const exitFactor = Math.min(1.15, 0.9 + Math.min(exitCount, 6) * 0.042);
+  const verticalFlowFactor = Number(Math.min(1.55, 0.55 + verticalScore / 22).toFixed(2));
+  const gateFactor = Math.min(1.25, 0.62 + Math.min(gateCount, 18) * 0.036);
+  const areaFactor = Math.min(1.3, 0.72 + platformSqm / 900);
+  const exitFactor = Math.min(1.15, 0.6 + Math.min(exitCount, 6) * 0.09);
   const capacityBonusFactor = Number(
     Math.max(
-      0.78,
+      0.55,
       Math.min(
         1.98,
-        verticalFactor * (0.42 + gateFactor * 0.25 + areaFactor * 0.22 + exitFactor * 0.11)
+        verticalFlowFactor * (0.42 + gateFactor * 0.25 + areaFactor * 0.22 + exitFactor * 0.11)
       )
+    ).toFixed(2)
+  );
+
+  const wayfindingScore = Math.round(
+    Math.min(100, 32 + signageCount * 12 + serviceDeskCount * 14 + Math.min(exitCount, 4) * 5)
+  );
+  const facilityQualityScore = Math.round(
+    Math.min(
+      100,
+      Math.max(
+        18,
+        24 +
+          (fullPsdMeters >= 45 ? 16 : Math.min(12, psdMeters * 0.25)) +
+          Math.min(14, escalatorCount * 3.5) +
+          Math.min(10, elevatorCount * 5) +
+          Math.min(10, tvmCount * 2.5) +
+          Math.min(8, serviceDeskCount * 4) +
+          Math.min(8, signageCount * 2.5) +
+          Math.min(6, equipRoomCount * 3) +
+          Math.min(6, hydrantCount * 2) -
+          (exitCount === 0 ? 18 : 0) -
+          (gateCount === 0 ? 16 : 0)
+      )
+    )
+  );
+
+  // 漏票率：缺少閘機/客服/設備室(票務監控) 會顯著增加逃票與漏票損失
+  const rawLeakage =
+    (gateCount === 0 ? 0.18 : gateCount < 4 ? (4 - gateCount) * 0.028 : 0.008) +
+    (serviceDeskCount === 0 ? 0.024 : 0) +
+    (equipRoomCount === 0 ? 0.012 : 0) +
+    (tvmCount === 0 ? 0.016 : 0) -
+    Math.min(0.012, serviceDeskCount * 0.006 + equipRoomCount * 0.004);
+  const estimatedFareLeakageRate = Number(
+    Math.max(0.005, Math.min(0.26, rawLeakage)).toFixed(3)
+  );
+
+  // 留存率：設施品質、導視、電梯/扶梯、消防安全共同決定乘客回流意願
+  const estimatedRetentionRate = Number(
+    Math.max(
+      0.72,
+      Math.min(1.06, 0.78 + facilityQualityScore * 0.0024 + (wayfindingScore - 50) * 0.0008)
+    ).toFixed(3)
+  );
+
+  // 站務輔助用電 (MW)：依實際設備與面積估算
+  const estimatedDailyPowerMw = Number(
+    Math.max(
+      0.08,
+      0.08 +
+        totalAreaSqm * 0.000085 +
+        escalatorCount * 0.028 +
+        elevatorCount * 0.032 +
+        gateCount * 0.004 +
+        psdMeters * 0.0012 +
+        tvmCount * 0.005 +
+        adBoxCount * 0.0045 +
+        serviceDeskCount * 0.008 +
+        equipRoomCount * 0.035 +
+        signageCount * 0.0015 +
+        exitCount * 0.016
+    ).toFixed(3)
+  );
+
+  // 站內基礎非票務收入潛力 (萬元/日，實際會再乘上客流與 TOD)
+  const estimatedDailyNonFareWan = Number(
+    Math.max(
+      0,
+      adBoxCount * 1.45 +
+        Math.min(18, concourseSqm * 0.0055) +
+        tvmCount * 0.28 +
+        serviceDeskCount * 0.42
+    ).toFixed(2)
+  );
+
+  // 站務與維保人力成本 (萬元/日)
+  const estimatedDailyStaffWan = Number(
+    Math.max(
+      0.4,
+      0.85 +
+        exitCount * 0.45 +
+        serviceDeskCount * 0.55 +
+        equipRoomCount * 0.35 +
+        hydrantCount * 0.04 +
+        (gateCount > 0 ? Math.min(1.2, gateCount * 0.04) : 0)
     ).toFixed(2)
   );
 
@@ -1690,7 +1792,8 @@ export function evaluateFreeformStation(
           }
         }
       }
-      const rounded = Number(bestMin.toFixed(1));
+      const wayfindingPenalty = Math.max(0, (70 - wayfindingScore) * 0.012);
+      const rounded = Number(Math.min(10.5, bestMin + wayfindingPenalty).toFixed(1));
       linePairTransferMinutes[canonicalLinePairKey(aId, bId)] = rounded;
       sumTransfer += rounded;
       pairCount += 1;
@@ -1704,8 +1807,11 @@ export function evaluateFreeformStation(
           Math.max(
             0.8,
             Math.min(
-              4.0,
-              minutesPerFloor + Math.max(0, 4 - escalatorCount) * 0.1 + Math.max(0, 4 - exitCount) * 0.08
+              4.6,
+              minutesPerFloor +
+                Math.max(0, 4 - escalatorCount) * 0.12 +
+                Math.max(0, 4 - exitCount) * 0.1 +
+                Math.max(0, (70 - wayfindingScore) * 0.012)
             )
           ).toFixed(1)
         );
@@ -1748,7 +1854,9 @@ export function evaluateFreeformStation(
       tvmCount * 0.008 +
       serviceDeskCount * 0.025 +
       signageCount * 0.004 +
+      adBoxCount * 0.008 +
       equipRoomCount * 0.045 +
+      hydrantCount * 0.004 +
       (layout.hasB3 ? 1.25 : 0)) *
       alignFactor +
     overLimitCorridorPenaltyYi +
@@ -1769,7 +1877,10 @@ export function evaluateFreeformStation(
         psdMeters * 0.025 +
         tvmCount * 0.03 +
         serviceDeskCount * 0.12 +
-        signageCount * 0.015) *
+        signageCount * 0.015 +
+        adBoxCount * 0.03 +
+        equipRoomCount * 0.18 +
+        hydrantCount * 0.015) *
         (0.75 + alignFactor * 0.25) +
       terrainReport.extraDailyMaintWan
     ).toFixed(1)
@@ -1811,6 +1922,18 @@ export function evaluateFreeformStation(
     tvmCount,
     serviceDeskCount,
     signageCount,
+    adBoxCount,
+    equipRoomCount,
+    hydrantCount,
+    entryThroughputPerMin,
+    verticalFlowFactor,
+    wayfindingScore,
+    facilityQualityScore,
+    estimatedDailyPowerMw,
+    estimatedDailyNonFareWan,
+    estimatedDailyStaffWan,
+    estimatedFareLeakageRate,
+    estimatedRetentionRate,
     cutVolumeM3: terrainReport.cutVolumeM3,
     fillVolumeM3: terrainReport.fillVolumeM3,
     retainingWallMeters: terrainReport.retainingWallMeters,
@@ -1836,7 +1959,7 @@ export function evaluateFreeformStation(
 export function buildStationCommitPayload(
   layout: FreeformStationLayout,
   metrics: StationInteriorMetrics,
-  station: MetroStation
+  _station: MetroStation
 ): StationCommitPayload {
   const b2Tracks = layout.tracks.filter((t) => t.floor === 'B2').length;
   const b2Plats = layout.slabs.filter((s) => s.floor === 'B2' && s.kind === 'platform');
@@ -1846,7 +1969,7 @@ export function buildStationCommitPayload(
   else if (b2Tracks >= 4) platformType = 'double_island';
   else if (b2Plats.length >= 2) platformType = 'side';
 
-  // 依據最長站台長度推算可容納最大列車節數（6 節或 8 節）
+  // 依據最長站台長度推算可容納最大列車節數（4 / 6 / 8 節）
   let maxPlatLen = 0;
   for (const s of b2Plats) {
     let minX = Infinity;
@@ -1861,7 +1984,7 @@ export function buildStationCommitPayload(
     }
     maxPlatLen = Math.max(maxPlatLen, maxX - minX, maxZ - minZ);
   }
-  const maxTrainCars = maxPlatLen >= 145 ? 8 : 6;
+  const maxTrainCars = maxPlatLen >= 145 ? 8 : maxPlatLen > 0 && maxPlatLen < 95 ? 4 : 6;
   const targetPsdM = Math.max(40, b2Plats.length * 40);
   const actualPsdM = layout.fixtures
     .filter((f) => f.kind === 'psd' && (f.psdMode ?? 'full') !== 'none')
@@ -1879,7 +2002,7 @@ export function buildStationCommitPayload(
     maxTrainCars,
     passengerCapacity: Math.max(400, passengerCapacity),
     avgTransferWalkTimeSec: Math.round(metrics.estimatedTransferMinutes * 60),
-    hasFullPSD: metrics.hasFullPsdCoverage || Boolean(station.hasPlatformScreenDoors && psdCoverage >= 0.8),
+    hasFullPSD: metrics.hasFullPsdCoverage || psdCoverage >= 0.85,
     psdCoverage,
     hasTurnbackTrack: layout.tracks.some((t) => Boolean(t.isTurnback || t.hasStartBuffer || t.hasEndBuffer)),
     hasScissorsCrossover: layout.switches.some((sw) => sw.kind === 'scissors'),

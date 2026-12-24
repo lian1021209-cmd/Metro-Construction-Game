@@ -70,6 +70,12 @@ export interface StationOdFlow {
   landUse: StationLandUseProfile;
   /** 高架桥经过低繁荣/居住区产生的景观与噪音微弱负面影响 */
   elevatedNoiseImpact?: boolean;
+  /** 站內瓶頸與設施品質造成的實收進站 / 排隊流失 / 漏票逃票 / 留存率 */
+  servedBoardings?: number;
+  queueLossPax?: number;
+  fareLeakagePax?: number;
+  retentionRate?: number;
+  facilityQualityScore?: number;
 }
 
 export interface SegmentOdFlow {
@@ -101,6 +107,11 @@ export interface NetworkOdEvaluation {
   avgTransfersPerTrip: number;
   throughServiceTrips: number;
   transferStationCount: number;
+  /** 全網人流品質彙總（留存率 / 排隊流失 / 漏票人次 / 平均設施品質） */
+  networkRetentionRate?: number;
+  totalQueueLossPax?: number;
+  totalFareLeakagePax?: number;
+  avgFacilityQuality?: number;
 }
 
 export const LAND_USE_LABELS: Record<LandUseCategory, string> = {
@@ -1035,6 +1046,23 @@ export function evaluateOdNetworkFlow(
         }
       }
 
+      // 套用站體設施留存率（出入口、閘機、電扶梯、導視、屏蔽門、客服、消防安全）
+      const originMetrics = originStation.interiorMetrics;
+      const destMetrics = destStation.interiorMetrics;
+      const originRet = originMetrics?.estimatedRetentionRate ?? 1.0;
+      const destRet = destMetrics?.estimatedRetentionRate ?? 1.0;
+      const pairRetentionFactor = Math.max(0.68, Math.min(1.08, (originRet + destRet) / 2));
+
+      // 進站瓶頸縮放（若 3D/2D 編輯中刪光閘機、出入口或電扶梯，會即時損失實際可進站客流）
+      const originThroughputFactor =
+        typeof originMetrics?.entryThroughputPerMin === 'number'
+          ? Math.max(0.28, Math.min(1.0, originMetrics.entryThroughputPerMin / 85))
+          : 1.0;
+      const destEgressFactor =
+        typeof destMetrics?.entryThroughputPerMin === 'number'
+          ? Math.max(0.45, Math.min(1.0, destMetrics.entryThroughputPerMin / 65))
+          : 1.0;
+
       const rawTrips =
         BASE_OD_SCALE *
         emitPower *
@@ -1043,7 +1071,10 @@ export function evaluateOdNetworkFlow(
         gravity *
         modeShare *
         networkFactor *
-        tidalDirFactor;
+        tidalDirFactor *
+        pairRetentionFactor *
+        originThroughputFactor *
+        destEgressFactor;
 
       if (rawTrips < 1) continue;
 
@@ -1083,19 +1114,70 @@ export function evaluateOdNetworkFlow(
     }
   }
 
-  // 取整并计算换乘占比
+  // 取整并计算换乘占比、排隊流失、漏票逃票與設施品質
+  let totalQueueLossPax = 0;
+  let totalFareLeakagePax = 0;
+  let qualitySum = 0;
+  let qualityCount = 0;
+  let retentionWeightedSum = 0;
+  let retentionWeightTotal = 0;
+  const connectedSet = new Set(connectedList);
+
   for (const flow of Object.values(stationFlows)) {
     flow.dailyBoardings = Math.round(flow.dailyBoardings);
     flow.dailyAlightings = Math.round(flow.dailyAlightings);
     flow.transferVolume = Math.round(flow.transferVolume);
     const denom = flow.dailyBoardings + flow.transferVolume;
     flow.transferShare = denom > 0 ? flow.transferVolume / denom : 0;
+
+    const st = stations[flow.stationId];
+    const im = st?.interiorMetrics;
+    const throughputPerMin = im?.entryThroughputPerMin;
+    const leakageRate = im?.estimatedFareLeakageRate ?? 0.018;
+    const retentionRate = im?.estimatedRetentionRate ?? 1.0;
+    const qualityScore = im?.facilityQualityScore ?? (st?.hasPlatformScreenDoors ? 78 : 66);
+
+    // 若站點高峰小時每分鐘需求超過站內瓶頸容量，產生排隊流失人次
+    let queueLoss = 0;
+    if (typeof throughputPerMin === 'number' && flow.dailyBoardings > 0) {
+      const peakArrivalPerMin = (flow.dailyBoardings * PEAK_HOUR_SHARE) / 60;
+      if (peakArrivalPerMin > throughputPerMin) {
+        const overflowRatio = Math.min(0.45, (peakArrivalPerMin - throughputPerMin) / Math.max(10, peakArrivalPerMin));
+        queueLoss = Math.round(flow.dailyBoardings * overflowRatio * 0.55);
+      }
+    }
+    const served = Math.max(0, flow.dailyBoardings - queueLoss);
+    const leakage = Math.round(served * leakageRate);
+
+    flow.servedBoardings = served;
+    flow.queueLossPax = queueLoss;
+    flow.fareLeakagePax = leakage;
+    flow.retentionRate = Number(retentionRate.toFixed(3));
+    flow.facilityQualityScore = qualityScore;
+
+    totalQueueLossPax += queueLoss;
+    totalFareLeakagePax += leakage;
+    if (connectedSet.has(flow.stationId)) {
+      qualitySum += qualityScore;
+      qualityCount += 1;
+      const w = Math.max(1, flow.dailyBoardings);
+      retentionWeightedSum += retentionRate * w;
+      retentionWeightTotal += w;
+    }
   }
+
+  // 若存在站內瓶頸流失，按比例折減全網有效完成客流（保持與各站 servedBoardings 一致）
+  const effectiveTotalRidership = Math.max(
+    0,
+    Math.round(totalDailyRidership) - totalQueueLossPax
+  );
 
   // 汇总区间日均断面与高峰小时满载率（计入大小交路、快慢车与故障限流）
   const segments: Record<string, SegmentOdFlow> = {};
+  const servedScale =
+    totalDailyRidership > 0 ? effectiveTotalRidership / totalDailyRidership : 1;
   for (const [uKey, rawFlow] of Object.entries(segmentFlowsAccum)) {
-    const dailySectionFlow = Math.round(rawFlow);
+    const dailySectionFlow = Math.round(rawFlow * servedScale);
     const headwayMinutes = segmentHeadways[uKey] ?? 6;
     const peakHourFlow = Math.round(
       dailySectionFlow * PEAK_HOUR_SHARE * PEAK_DIRECTION_SHARE
@@ -1149,11 +1231,19 @@ export function evaluateOdNetworkFlow(
     stations: stationFlows,
     segments,
     topOdPairsByStation,
-    totalDailyRidership: Math.round(totalDailyRidership),
+    totalDailyRidership: effectiveTotalRidership,
     connectedStationCount: connectedCount,
     avgCommuteMinutes,
     avgTransfersPerTrip,
     throughServiceTrips: Math.round(throughServiceTrips),
     transferStationCount,
+    networkRetentionRate:
+      retentionWeightTotal > 0
+        ? Number((retentionWeightedSum / retentionWeightTotal).toFixed(3))
+        : 1.0,
+    totalQueueLossPax,
+    totalFareLeakagePax,
+    avgFacilityQuality:
+      qualityCount > 0 ? Math.round(qualitySum / qualityCount) : 70,
   };
 }

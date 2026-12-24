@@ -342,7 +342,7 @@ export function buildTimelineEvents(
           ? revKey
           : directKey;
 
-        const isOp = meta.status !== 'under-construction';
+        const isOp = meta.status !== 'under-construction' && meta.status !== 'ready-to-open';
         const stamp =
           typeof meta.buildIndex === 'number'
             ? {
@@ -590,7 +590,7 @@ export function projectNetworkAtReplayStep(
       );
       const isOpened = hasLaterOpen
         ? openedPairSet.has(pk)
-        : meta.status !== 'under-construction';
+        : meta.status !== 'under-construction' && meta.status !== 'ready-to-open';
       const arr = builtEdgesByLine.get(line.id) ?? [];
       arr.push({
         fromId: ev.fromId,

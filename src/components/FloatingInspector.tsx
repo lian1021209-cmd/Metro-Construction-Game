@@ -72,6 +72,7 @@ import {
   estimateSegmentConstructionCost,
   estimateStationConstructionDetail,
   estimateSubstationConstructionCostYi,
+  isBudgetConstrainedMode,
 } from '../utils/economicsEngine';
 import {
   FORMATION_SPECS,
@@ -89,11 +90,14 @@ import {
   sampleSegmentCurve,
 } from '../utils/geometry';
 import {
+  canOpenSegmentIndividually,
+  evaluateOpeningPhaseStatus,
   getLineOperationalRuns,
   getLineSections,
   getLineUniqueStationIds,
   isSectionLoop,
-  isSegmentOperational,
+  isSegmentEffectivelyOperational,
+  isSegmentReadyToOpen,
   isStationOperationalOnLine,
 } from '../utils/lineSections';
 import {
@@ -242,8 +246,21 @@ interface FloatingInspectorProps {
   onSetSectionStatus: (
     lineId: string,
     sectionIndex: number,
-    status: SegmentOperationStatus
+    status: SegmentOperationStatus,
+    opts?: { onlyReady?: boolean }
   ) => void;
+  onCreateOpeningPhase?: (
+    lineId: string,
+    sectionIndex: number,
+    startStationId: string,
+    endStationId: string,
+    name?: string
+  ) => { ok: boolean; reason?: string };
+  onOpenOpeningPhase?: (
+    lineId: string,
+    phaseId: string
+  ) => { ok: boolean; reason?: string };
+  onDeleteOpeningPhase?: (lineId: string, phaseId: string) => void;
   onEraseSegment: (
     lineId: string,
     sectionIndex: number,
@@ -334,6 +351,9 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
   onDeleteLine,
   onUpdateSegmentMeta,
   onSetSectionStatus,
+  onCreateOpeningPhase,
+  onOpenOpeningPhase,
+  onDeleteOpeningPhase,
   onEraseSegment,
   onInsertStationAt,
   onUpdateDepot,
@@ -600,6 +620,9 @@ export const FloatingInspector: React.FC<FloatingInspectorProps> = ({
               onDeleteLine={onDeleteLine}
               onUpdateSegmentMeta={onUpdateSegmentMeta}
               onSetSectionStatus={onSetSectionStatus}
+              onCreateOpeningPhase={onCreateOpeningPhase}
+              onOpenOpeningPhase={onOpenOpeningPhase}
+              onDeleteOpeningPhase={onDeleteOpeningPhase}
               onEraseSegment={onEraseSegment}
               onInsertStationAt={onInsertStationAt}
               onUpdateRealism={onUpdateRealism}
@@ -2287,8 +2310,21 @@ interface SegmentInspectorBodyProps {
   onSetSectionStatus: (
     lineId: string,
     sectionIndex: number,
-    status: SegmentOperationStatus
+    status: SegmentOperationStatus,
+    opts?: { onlyReady?: boolean }
   ) => void;
+  onCreateOpeningPhase?: (
+    lineId: string,
+    sectionIndex: number,
+    startStationId: string,
+    endStationId: string,
+    name?: string
+  ) => { ok: boolean; reason?: string };
+  onOpenOpeningPhase?: (
+    lineId: string,
+    phaseId: string
+  ) => { ok: boolean; reason?: string };
+  onDeleteOpeningPhase?: (lineId: string, phaseId: string) => void;
   onEraseSegment: (
     lineId: string,
     sectionIndex: number,
@@ -2337,6 +2373,9 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   onDeleteLine,
   onUpdateSegmentMeta,
   onSetSectionStatus,
+  onCreateOpeningPhase,
+  onOpenOpeningPhase,
+  onDeleteOpeningPhase,
   onEraseSegment,
   onInsertStationAt,
   onUpdateRealism,
@@ -2349,7 +2388,40 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
   const waypoints = segMeta.waypoints ?? [];
   const sections = getLineSections(line);
   const currentSection = sections[sectionIndex] ?? [];
-  const operational = isSegmentOperational(segMeta);
+  const operational = isSegmentEffectivelyOperational(
+    line,
+    segMeta,
+    fromStation.id,
+    toStation.id
+  );
+  const segmentPhaseLock = canOpenSegmentIndividually(
+    line,
+    fromStation.id,
+    toStation.id
+  );
+  const [phaseStartId, setPhaseStartId] = React.useState<string>(
+    currentSection[0] ?? fromStation.id
+  );
+  const [phaseEndId, setPhaseEndId] = React.useState<string>(
+    currentSection[currentSection.length - 1] ?? toStation.id
+  );
+  const [phaseNameInput, setPhaseNameInput] = React.useState<string>('');
+  const [phaseFeedback, setPhaseFeedback] = React.useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  React.useEffect(() => {
+    setPhaseStartId((prev) =>
+      currentSection.includes(prev) ? prev : currentSection[0] ?? fromStation.id
+    );
+    setPhaseEndId((prev) =>
+      currentSection.includes(prev)
+        ? prev
+        : currentSection[currentSection.length - 1] ?? toStation.id
+    );
+  }, [line.id, sectionIndex, currentSection, fromStation.id, toStation.id]);
+
   const lineStandard = resolveLineSpeedAndStock(line);
   const maxTodLevel = Math.max(
     fromStation.todState?.level ?? 1,
@@ -2552,8 +2624,10 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
 
       <section className="border-t border-slate-200/80 pt-4 space-y-3.5">
         {(() => {
+          const readyToOpen = isSegmentReadyToOpen(segMeta);
           const isTimedBuild =
             !operational &&
+            !readyToOpen &&
             typeof segMeta.constructionStartTotalMinute === 'number' &&
             typeof segMeta.constructionDurationMinutes === 'number' &&
             segMeta.constructionDurationMinutes > 0;
@@ -2568,8 +2642,29 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
             ? Math.max(0, Math.min(99, Math.round((elapsedMin / totalDurMin) * 100)))
             : 0;
           const remainingMin = Math.max(1, totalDurMin - elapsedMin);
+          const lockedByUnopenedPhase = !segmentPhaseLock.allowed;
+          const lockedPhaseName = segmentPhaseLock.phase?.name ?? '分段开通区间';
           const blockInstantPromote =
-            economyMode === 'business' && isTimedBuild;
+            lockedByUnopenedPhase ||
+            (isBudgetConstrainedMode(economyMode) &&
+              !readyToOpen &&
+              !operational);
+          let readyCountInSection = 0;
+          for (let i = 0; i < currentSection.length - 1; i += 1) {
+            const sA = currentSection[i];
+            const sB = currentSection[i + 1];
+            const m = resolveOrientedSegmentMeta(line.segmentMeta, sA, sB);
+            if (
+              isSegmentReadyToOpen(m) &&
+              canOpenSegmentIndividually(line, sA, sB).allowed
+            ) {
+              readyCountInSection += 1;
+            }
+          }
+          const sectionPhases = (line.openingPhases ?? []).filter(
+            (p) => p.sectionIndex === sectionIndex
+          );
+          const uniqueSectionStations = Array.from(new Set(currentSection));
 
           return (
             <div>
@@ -2577,16 +2672,56 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                 <span className="font-medium text-slate-500">运营状态</span>
                 <span
                   className={`text-[11px] font-medium ${
-                    operational ? 'text-emerald-700' : 'text-amber-700'
+                    operational
+                      ? 'text-emerald-700'
+                      : lockedByUnopenedPhase
+                      ? 'text-indigo-700'
+                      : readyToOpen
+                      ? 'text-sky-700'
+                      : 'text-amber-700'
                   }`}
                 >
                   {operational
                     ? '正式通车运营'
+                    : lockedByUnopenedPhase
+                    ? '分段锁定（未整段开通）'
+                    : readyToOpen
+                    ? '完工待开通（未载客）'
                     : isTimedBuild
                     ? `围挡施工中 (${pct}%)`
                     : '在建 / 预留（虚线）'}
                 </span>
               </div>
+
+              {lockedByUnopenedPhase && segmentPhaseLock.phase && (
+                <div className="mb-2 rounded-md border border-indigo-200 bg-indigo-50/85 p-2.5 text-[10px] leading-relaxed text-indigo-900">
+                  此区间属于分段开通区间「
+                  <span className="font-semibold">{lockedPhaseName}</span>
+                  」。整段所有车站与中间轨道全部完工前，禁止单段提前开通、载客或计入票务收入。
+                </div>
+              )}
+
+              {readyToOpen && !lockedByUnopenedPhase && (
+                <div className="mb-2 rounded-md border border-sky-200 bg-sky-50/80 p-2.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-sky-900">
+                    工程已完工 · 等待手动验收开通
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-sky-800">
+                    未开通前不发车、不载客、不计票务与商业收入，仅产生必要待命与巡检维护费。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                        status: 'operational',
+                      })
+                    }
+                    className="inline-flex h-7 w-full items-center justify-center rounded bg-emerald-600 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500 cursor-pointer whitespace-nowrap"
+                  >
+                    开通此区间正式运营
+                  </button>
+                </div>
+              )}
 
               {isTimedBuild && (
                 <div className="mb-2 rounded-md border border-amber-200/90 bg-amber-50/75 p-2.5 space-y-1.5">
@@ -2595,7 +2730,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                       施工围挡进度 {pct}%
                     </span>
                     <span className="font-mono-tabular text-[10px] text-amber-800">
-                      距竣工验收约{' '}
+                      距完工待验约{' '}
                       {remainingMin >= 60
                         ? `${(remainingMin / 60).toFixed(1)} 模拟小时`
                         : `${remainingMin} 模拟分钟`}
@@ -2607,33 +2742,35 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                       style={{ width: `${Math.max(4, pct)}%` }}
                     />
                   </div>
-                  {economyMode !== 'business' ? (
+                  {!isBudgetConstrainedMode(economyMode) ? (
                     <button
                       type="button"
                       onClick={() =>
                         onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
-                          status: 'operational',
+                          status: 'ready-to-open',
                         })
                       }
-                      className="inline-flex h-7 w-full items-center justify-center rounded bg-emerald-600 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500 cursor-pointer whitespace-nowrap"
+                      className="inline-flex h-7 w-full items-center justify-center rounded bg-sky-600 text-[11px] font-semibold text-white transition-colors hover:bg-sky-500 cursor-pointer whitespace-nowrap"
                     >
-                      立即完工验收并通车
+                      立即完工（待手动开通）
                     </button>
                   ) : (
                     <p className="text-[10px] text-amber-700">
-                      可在顶部时钟切换 2x/4x 加速等待竣工验收。
+                      竣工后将进入「完工待开通」，由您主动决定何时通车。
                     </p>
                   )}
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-md border border-slate-200/70 bg-slate-100 p-1">
                 <button
                   type="button"
                   disabled={blockInstantPromote}
                   title={
-                    blockInstantPromote
-                      ? '商业模式下请加速模拟时钟等待工程竣工验收'
+                    lockedByUnopenedPhase
+                      ? `属于未开通分段区间「${lockedPhaseName}」，须待整段完工后在下方手动确认开通`
+                      : blockInstantPromote
+                      ? '须先完工验收进入「待开通」后再开启运营'
                       : '将区间切换为正式运营通车'
                   }
                   onClick={() =>
@@ -2641,7 +2778,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                       status: 'operational',
                     })
                   }
-                  className={`h-7 rounded text-xs font-medium transition-colors ${
+                  className={`h-7 rounded text-[11px] font-medium transition-colors ${
                     operational
                       ? 'bg-white text-emerald-700 shadow-xs cursor-pointer'
                       : blockInstantPromote
@@ -2653,45 +2790,305 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={isBudgetConstrainedMode(economyMode) && isTimedBuild}
+                  onClick={() =>
+                    onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
+                      status: 'ready-to-open',
+                    })
+                  }
+                  className={`h-7 rounded text-[11px] font-medium transition-colors ${
+                    readyToOpen
+                      ? 'bg-sky-600 text-white shadow-xs cursor-pointer'
+                      : isBudgetConstrainedMode(economyMode) && isTimedBuild
+                      ? 'text-slate-400 cursor-not-allowed'
+                      : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                  }`}
+                >
+                  待开通
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     onUpdateSegmentMeta(line.id, fromStation.id, toStation.id, {
                       status: 'under-construction',
                     })
                   }
-                  className={`h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
-                    !operational
+                  className={`h-7 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                    !operational && !readyToOpen
                       ? 'bg-amber-500 text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {isTimedBuild ? '暂停为预留' : '在建 / 预留'}
+                  {isTimedBuild ? '暂停预留' : '在建/预留'}
                 </button>
               </div>
-              {currentSection.length >= 3 && economyMode !== 'business' && (
+              {currentSection.length >= 3 && (
                 <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                  {readyCountInSection > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSetSectionStatus(line.id, sectionIndex, 'operational', {
+                          onlyReady: true,
+                        })
+                      }
+                      className="h-6 rounded border border-emerald-300 bg-emerald-50 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 cursor-pointer"
+                    >
+                      开通未锁定待验 ({readyCountInSection})
+                    </button>
+                  ) : !isBudgetConstrainedMode(economyMode) &&
+                    !lockedByUnopenedPhase ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSetSectionStatus(line.id, sectionIndex, 'operational')
+                      }
+                      className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
+                    >
+                      整段正式开通
+                    </button>
+                  ) : (
+                    <span className="flex h-6 items-center justify-center rounded border border-dashed border-slate-200 text-[10px] text-slate-400">
+                      {lockedByUnopenedPhase ? '由分段区间管控' : '无待开通区间'}
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
-                      onSetSectionStatus(line.id, sectionIndex, 'operational')
+                      onSetSectionStatus(line.id, sectionIndex, 'ready-to-open')
                     }
-                    className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 cursor-pointer"
+                    className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700 cursor-pointer"
                   >
-                    整段正式开通
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onSetSectionStatus(line.id, sectionIndex, 'under-construction')
-                    }
-                    className="h-6 rounded border border-slate-200 bg-white text-[11px] font-medium text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 cursor-pointer"
-                  >
-                    整段设为预留
+                    整段暂缓停运
                   </button>
                 </div>
               )}
-              {!operational && !isTimedBuild && (
+
+              {onCreateOpeningPhase && uniqueSectionStations.length >= 2 && (
+                <div className="mt-2.5 rounded-md border border-slate-200 bg-slate-50/80 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-slate-800">
+                      分段开通区间（整段完工解锁）
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      已划定 {sectionPhases.length} 段
+                    </span>
+                  </div>
+
+                  {sectionPhases.length > 0 && (
+                    <div className="space-y-1.5">
+                      {sectionPhases.map((phase) => {
+                        const evalRes = evaluateOpeningPhaseStatus(
+                          line,
+                          phase,
+                          stations
+                        );
+                        const ratio =
+                          evalRes.totalSegments > 0
+                            ? Math.round(
+                                (evalRes.completedSegments /
+                                  evalRes.totalSegments) *
+                                  100
+                              )
+                            : 0;
+                        const firstName =
+                          stations[phase.stationIds[0]]?.name ??
+                          phase.stationIds[0];
+                        const lastName =
+                          stations[
+                            phase.stationIds[phase.stationIds.length - 1]
+                          ]?.name ??
+                          phase.stationIds[phase.stationIds.length - 1];
+                        return (
+                          <div
+                            key={phase.id}
+                            className={`rounded border p-2 space-y-1.5 ${
+                              evalRes.isFullyOpen
+                                ? 'border-emerald-200 bg-emerald-50/60'
+                                : evalRes.isReadyToOpen
+                                ? 'border-sky-300 bg-sky-50/75'
+                                : 'border-amber-200 bg-white'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div className="truncate text-[11px] font-semibold text-slate-800">
+                                  {phase.name}
+                                </div>
+                                <div className="truncate text-[10px] text-slate-500">
+                                  {firstName} → {lastName}（
+                                  {phase.stationIds.length} 站 ·{' '}
+                                  {evalRes.totalSegments} 段）
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                                  evalRes.isFullyOpen
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : evalRes.isReadyToOpen
+                                    ? 'bg-sky-100 text-sky-700'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {evalRes.isFullyOpen
+                                  ? '已开通运营'
+                                  : evalRes.isReadyToOpen
+                                  ? '整段完工待开'
+                                  : `施工中 ${evalRes.completedSegments}/${evalRes.totalSegments}`}
+                              </span>
+                            </div>
+
+                            {!evalRes.isFullyOpen && (
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-200 ${
+                                    evalRes.isReadyToOpen
+                                      ? 'bg-sky-500'
+                                      : 'bg-amber-500'
+                                  }`}
+                                  style={{ width: `${Math.max(4, ratio)}%` }}
+                                />
+                              </div>
+                            )}
+
+                            <div className="flex items-center gap-1.5">
+                              {evalRes.isFullyOpen ? (
+                                <span className="flex-1 text-[10px] font-medium text-emerald-700">
+                                  已正式通车并计入客流与营收
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={!evalRes.isReadyToOpen}
+                                  onClick={() => {
+                                    if (!onOpenOpeningPhase) return;
+                                    const res = onOpenOpeningPhase(
+                                      line.id,
+                                      phase.id
+                                    );
+                                    setPhaseFeedback(
+                                      res.ok
+                                        ? {
+                                            ok: true,
+                                            text: `已手动确认开通「${phase.name}」`,
+                                          }
+                                        : {
+                                            ok: false,
+                                            text: res.reason ?? '尚未满足开通条件',
+                                          }
+                                    );
+                                  }}
+                                  className={`h-6 flex-1 rounded text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                                    evalRes.isReadyToOpen
+                                      ? 'bg-emerald-600 text-white hover:bg-emerald-500 cursor-pointer'
+                                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                                  }`}
+                                >
+                                  {evalRes.isReadyToOpen
+                                    ? '手动确认开通整段'
+                                    : evalRes.missingSegments > 0
+                                    ? `缺轨道 ${evalRes.missingSegments} 段（锁定）`
+                                    : `未整段完工（剩 ${evalRes.underConstructionSegments} 段）`}
+                                </button>
+                              )}
+                              {onDeleteOpeningPhase && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onDeleteOpeningPhase(line.id, phase.id)
+                                  }
+                                  className="h-6 rounded border border-slate-200 bg-white px-2 text-[10px] text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                                >
+                                  移除
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 border-t border-slate-200/80 pt-2">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={phaseStartId}
+                        onChange={(e) => setPhaseStartId(e.target.value)}
+                        className="h-6 rounded border border-slate-200 bg-white px-1.5 text-[10px] text-slate-700"
+                        aria-label="分段起点站"
+                      >
+                        {uniqueSectionStations.map((stId) => (
+                          <option key={stId} value={stId}>
+                            起：{stations[stId]?.name ?? stId}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={phaseEndId}
+                        onChange={(e) => setPhaseEndId(e.target.value)}
+                        className="h-6 rounded border border-slate-200 bg-white px-1.5 text-[10px] text-slate-700"
+                        aria-label="分段终点站"
+                      >
+                        {uniqueSectionStations.map((stId) => (
+                          <option key={stId} value={stId}>
+                            终：{stations[stId]?.name ?? stId}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={phaseNameInput}
+                        onChange={(e) => setPhaseNameInput(e.target.value)}
+                        placeholder="区间名称（如：一期首通段，可选）"
+                        className="h-6 flex-1 min-w-0 rounded border border-slate-200 bg-white px-2 text-[10px] text-slate-700 placeholder:text-slate-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const res = onCreateOpeningPhase(
+                            line.id,
+                            sectionIndex,
+                            phaseStartId,
+                            phaseEndId,
+                            phaseNameInput
+                          );
+                          if (res.ok) {
+                            setPhaseNameInput('');
+                            setPhaseFeedback({
+                              ok: true,
+                              text: '已建立分段开通区间（已锁定待整段完工后手动开通）',
+                            });
+                          } else {
+                            setPhaseFeedback({
+                              ok: false,
+                              text: res.reason ?? '无法建立分段开通区间',
+                            });
+                          }
+                        }}
+                        className="h-6 shrink-0 rounded bg-slate-800 px-2.5 text-[10px] font-semibold text-white transition-colors hover:bg-slate-700 cursor-pointer whitespace-nowrap"
+                      >
+                        划定区间
+                      </button>
+                    </div>
+                    {phaseFeedback && (
+                      <div
+                        className={`text-[10px] leading-snug ${
+                          phaseFeedback.ok
+                            ? 'text-emerald-700'
+                            : 'text-rose-600'
+                        }`}
+                      >
+                        {phaseFeedback.text}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+              {!operational && !isTimedBuild && !readyToOpen && (
                 <p className="mt-1.5 text-[11px] leading-relaxed text-amber-700">
-                  虚线预留规划 · 暂不发车、不计入 OD 客流与每日维护费。
+                  虚线预留规划 · 暂不发车、不计入 OD 客流与票务收入，仅保留极低现场待命维护费。
                 </p>
               )}
             </div>
@@ -3420,7 +3817,7 @@ const SegmentInspectorBody: React.FC<SegmentInspectorBodyProps> = ({
                       电力吃紧（≥90%）：继续增开密发列车或提速将引发供电超载。
                     </p>
                   )}
-                  {economyMode !== 'business' && onUpdateRealism && (
+                  {!isBudgetConstrainedMode(economyMode) && onUpdateRealism && (
                     <label className="mt-1 flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 text-[10px] text-slate-600 cursor-pointer select-none">
                       <span>启用供电超载降功率限速</span>
                       <input

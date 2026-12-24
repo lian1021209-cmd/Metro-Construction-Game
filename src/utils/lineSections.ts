@@ -1,4 +1,9 @@
-import type { MetroLine, MetroStation, SegmentMeta } from '../types/metro';
+import type {
+  MetroLine,
+  MetroStation,
+  OpeningPhase,
+  SegmentMeta,
+} from '../types/metro';
 
 export function makeDirectedSegmentKey(fromId: string, toId: string): string {
   return `${fromId}->${toId}`;
@@ -22,7 +27,188 @@ export function resolveLineSegmentMeta(
 }
 
 export function isSegmentOperational(meta?: SegmentMeta): boolean {
-  return meta?.status !== 'under-construction';
+  return meta?.status !== 'under-construction' && meta?.status !== 'ready-to-open';
+}
+
+export function isSegmentReadyToOpen(meta?: SegmentMeta): boolean {
+  return meta?.status === 'ready-to-open';
+}
+
+export function getPhaseSegmentPairs(
+  phase: OpeningPhase
+): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < phase.stationIds.length - 1; i += 1) {
+    const a = phase.stationIds[i];
+    const b = phase.stationIds[i + 1];
+    if (a && b && a !== b) {
+      pairs.push([a, b]);
+    }
+  }
+  return pairs;
+}
+
+function sameUndirectedPair(
+  a1: string,
+  a2: string,
+  b1: string,
+  b2: string
+): boolean {
+  return (a1 === b1 && a2 === b2) || (a1 === b2 && a2 === b1);
+}
+
+/**
+ * 查找覆盖指定区间的「分段开通区间」（优先返回尚未开通的区间）。
+ */
+export function findOpeningPhaseForSegment(
+  line: MetroLine | undefined,
+  fromId: string,
+  toId: string
+): OpeningPhase | null {
+  const phases = line?.openingPhases;
+  if (!phases || phases.length === 0) return null;
+  let openedMatch: OpeningPhase | null = null;
+  for (const phase of phases) {
+    const hit = getPhaseSegmentPairs(phase).some(([pa, pb]) =>
+      sameUndirectedPair(pa, pb, fromId, toId)
+    );
+    if (!hit) continue;
+    if (!phase.opened) return phase;
+    if (!openedMatch) openedMatch = phase;
+  }
+  return openedMatch;
+}
+
+/**
+ * 若该区间属于某个尚未手动开通的分段开通区间，则无论单段状态为何均强制视为不可运营。
+ */
+export function isSegmentBlockedByUnopenedPhase(
+  line: MetroLine | undefined,
+  fromId: string,
+  toId: string
+): boolean {
+  const phases = line?.openingPhases;
+  if (!phases || phases.length === 0) return false;
+  for (const phase of phases) {
+    if (phase.opened) continue;
+    const hit = getPhaseSegmentPairs(phase).some(([pa, pb]) =>
+      sameUndirectedPair(pa, pb, fromId, toId)
+    );
+    if (hit) return true;
+  }
+  return false;
+}
+
+export function isSegmentEffectivelyOperational(
+  line: MetroLine | undefined,
+  meta: SegmentMeta | undefined,
+  fromId: string,
+  toId: string
+): boolean {
+  return (
+    isSegmentOperational(meta) &&
+    !isSegmentBlockedByUnopenedPhase(line, fromId, toId)
+  );
+}
+
+export function canOpenSegmentIndividually(
+  line: MetroLine | undefined,
+  fromId: string,
+  toId: string
+): { allowed: boolean; phase: OpeningPhase | null } {
+  const phases = line?.openingPhases;
+  if (!phases || phases.length === 0) return { allowed: true, phase: null };
+  for (const phase of phases) {
+    if (phase.opened) continue;
+    const hit = getPhaseSegmentPairs(phase).some(([pa, pb]) =>
+      sameUndirectedPair(pa, pb, fromId, toId)
+    );
+    if (hit) {
+      return { allowed: false, phase };
+    }
+  }
+  return { allowed: true, phase: null };
+}
+
+export interface OpeningPhaseEvaluation {
+  phase: OpeningPhase;
+  totalSegments: number;
+  completedSegments: number;
+  readySegments: number;
+  operationalSegments: number;
+  underConstructionSegments: number;
+  missingStations: string[];
+  missingSegments: number;
+  /** 整段所有车站与中间轨道均已完工，且尚未手动开通（此时才解锁「开通运营」按钮） */
+  isReadyToOpen: boolean;
+  /** 已经由玩家手动确认整段开通，且所有车站与轨道均有效且非在建 */
+  isFullyOpen: boolean;
+}
+
+export function evaluateOpeningPhaseStatus(
+  line: MetroLine,
+  phase: OpeningPhase,
+  stations: Record<string, MetroStation>
+): OpeningPhaseEvaluation {
+  const sections = getLineSections(line);
+  const existingPairKeys = new Set<string>();
+  for (const sec of sections) {
+    for (let i = 0; i < sec.length - 1; i += 1) {
+      existingPairKeys.add(makeDirectedSegmentKey(sec[i], sec[i + 1]));
+      existingPairKeys.add(makeDirectedSegmentKey(sec[i + 1], sec[i]));
+    }
+  }
+
+  const missingStations: string[] = [];
+  for (const stId of phase.stationIds) {
+    if (!stations[stId]) {
+      missingStations.push(stId);
+    }
+  }
+
+  const pairs = getPhaseSegmentPairs(phase);
+  let completedSegments = 0;
+  let readySegments = 0;
+  let operationalSegments = 0;
+  let underConstructionSegments = 0;
+  let missingSegments = 0;
+
+  for (const [fromId, toId] of pairs) {
+    const key = makeDirectedSegmentKey(fromId, toId);
+    if (!existingPairKeys.has(key) || !stations[fromId] || !stations[toId]) {
+      missingSegments += 1;
+      continue;
+    }
+    const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+    if (meta.status === 'under-construction') {
+      underConstructionSegments += 1;
+    } else if (meta.status === 'ready-to-open') {
+      completedSegments += 1;
+      readySegments += 1;
+    } else {
+      completedSegments += 1;
+      operationalSegments += 1;
+    }
+  }
+
+  const allComplete =
+    pairs.length > 0 &&
+    missingStations.length === 0 &&
+    missingSegments === 0 &&
+    underConstructionSegments === 0;
+
+  return {
+    phase,
+    totalSegments: pairs.length,
+    completedSegments,
+    readySegments,
+    operationalSegments,
+    underConstructionSegments,
+    missingStations,
+    missingSegments,
+    isReadyToOpen: !phase.opened && allComplete,
+    isFullyOpen: Boolean(phase.opened) && allComplete,
+  };
 }
 
 export function normalizeSingleSection(rawIds: string[]): string[] {
@@ -97,6 +283,61 @@ export function syncLineWithSections(
     }
   }
 
+  // 同步并修剪分段开通区间：删除无效站，且若在区间内部插入了中间加站则自动纳入该区间
+  let nextOpeningPhases: OpeningPhase[] | undefined;
+  if (Array.isArray(line.openingPhases) && line.openingPhases.length > 0) {
+    const validStationSet = new Set(cleanedSections.flat());
+    const synced: OpeningPhase[] = [];
+    for (const phase of line.openingPhases) {
+      let ids = phase.stationIds.filter((id) => validStationSet.has(id));
+      // 定位所在区段索引
+      let targetSecIdx =
+        phase.sectionIndex >= 0 && phase.sectionIndex < cleanedSections.length
+          ? phase.sectionIndex
+          : -1;
+      if (targetSecIdx >= 0) {
+        const secSet = new Set(cleanedSections[targetSecIdx]);
+        if (!ids.every((id) => secSet.has(id))) {
+          targetSecIdx = -1;
+        }
+      }
+      if (targetSecIdx < 0 && ids.length >= 2) {
+        targetSecIdx = cleanedSections.findIndex((sec) => {
+          const secSet = new Set(sec);
+          return ids.every((id) => secSet.has(id));
+        });
+      }
+      if (targetSecIdx >= 0 && ids.length >= 2) {
+        const sec = cleanedSections[targetSecIdx];
+        // 若在原相邻两站间插入了加站，自动将加站纳入同一分段开通区间
+        const expanded: string[] = [ids[0]];
+        for (let i = 0; i < ids.length - 1; i += 1) {
+          const a = ids[i];
+          const b = ids[i + 1];
+          const idxA = sec.indexOf(a);
+          const idxB = sec.indexOf(b);
+          if (idxA >= 0 && idxB >= 0 && idxB === idxA + 2) {
+            expanded.push(sec[idxA + 1]);
+          } else if (idxA >= 0 && idxB >= 0 && idxA === idxB + 2) {
+            expanded.push(sec[idxB + 1]);
+          }
+          expanded.push(b);
+        }
+        ids = expanded;
+      }
+      if (ids.length >= 2) {
+        synced.push({
+          ...phase,
+          sectionIndex: targetSecIdx >= 0 ? targetSecIdx : phase.sectionIndex,
+          stationIds: ids,
+        });
+      }
+    }
+    if (synced.length > 0) {
+      nextOpeningPhases = synced;
+    }
+  }
+
   return {
     ...line,
     sections: cleanedSections,
@@ -105,6 +346,7 @@ export function syncLineWithSections(
         ? [...cleanedSections[0]]
         : Array.from(new Set(cleanedSections.flat())),
     segmentMeta: nextMeta,
+    openingPhases: nextOpeningPhases,
     ...(nextOperationPlan ? { operationPlan: nextOperationPlan } : {}),
   };
 }
@@ -137,9 +379,9 @@ export function getLineSectionSegments(line: MetroLine): LineSectionSegment[] {
 }
 
 /**
- * 提取线路中所有「正式运营中」且站点有效的连续运行子区段。
+ * 提取线路中所有「正式运营中」且站点有效、且未被未开通分段区间阻断的连续运行子区段。
  * - 若同一条线路有多段独立区段（如北段、南段），各自返回为独立运行区段；
- * - 若区段中间存在「在建/预留」区间，则自动在此断开，列车仅在已开通区间折返运行；
+ * - 若区段中间存在「在建/预留/完工待开通」或属于「未开通分段区间」，则自动在此断开；
  * - 若环线局部在建，自动缝合跨越首尾接缝的连续已开通区段。
  */
 export function getLineOperationalRuns(
@@ -160,7 +402,10 @@ export function getLineOperationalRuns(
       const validStations = Boolean(stations[fromId] && stations[toId]);
       const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
 
-      if (validStations && isSegmentOperational(meta)) {
+      if (
+        validStations &&
+        isSegmentEffectivelyOperational(line, meta, fromId, toId)
+      ) {
         if (current.length === 0) {
           current = [fromId, toId];
         } else {

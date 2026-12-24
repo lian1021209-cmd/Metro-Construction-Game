@@ -581,6 +581,40 @@ export function evaluateStationInterior(
     }
   }
 
+  const entryThroughputPerMin = Math.round(
+    Math.min(
+      exitCount > 0 ? exitCount * 78 : 8,
+      gateCount > 0 ? gateCount * 28 : 10,
+      escalatorCount * 55 + stairsCount * 24 + elevatorCount * 14 + (escalatorCount + stairsCount + elevatorCount === 0 ? 12 : 0)
+    )
+  );
+  const verticalFlowFactor = Number(
+    Math.min(1.55, 0.55 + (escalatorCount * 3.4 + stairsCount * 1.6 + elevatorCount * 1.5) / 22).toFixed(2)
+  );
+  const facilityQualityScore = Math.round(
+    Math.min(
+      100,
+      Math.max(
+        20,
+        28 + (psdCount >= 16 ? 16 : Math.min(12, psdCount)) + Math.min(14, escalatorCount * 3) + Math.min(10, elevatorCount * 4)
+      )
+    )
+  );
+  const estimatedDailyPowerMw = Number(
+    Math.max(
+      0.08,
+      0.1 + totalAreaCells * 0.0014 + escalatorCount * 0.028 + elevatorCount * 0.032 + gateCount * 0.004 + psdCount * 0.003 + exitCount * 0.016
+    ).toFixed(3)
+  );
+  const estimatedDailyNonFareWan = Number(Math.min(16, concourseAreaCells * 0.09).toFixed(2));
+  const estimatedDailyStaffWan = Number(Math.max(0.4, 0.85 + exitCount * 0.45 + gateCount * 0.04).toFixed(2));
+  const estimatedFareLeakageRate = Number(
+    Math.max(0.01, Math.min(0.24, gateCount === 0 ? 0.18 : gateCount < 4 ? (4 - gateCount) * 0.03 : 0.018)).toFixed(3)
+  );
+  const estimatedRetentionRate = Number(
+    Math.max(0.75, Math.min(1.04, 0.8 + facilityQualityScore * 0.0022)).toFixed(3)
+  );
+
   return {
     totalAreaCells,
     concourseAreaCells,
@@ -593,6 +627,15 @@ export function evaluateStationInterior(
     exitCount,
     psdCount,
     wallCount,
+    entryThroughputPerMin,
+    verticalFlowFactor,
+    wayfindingScore: 60,
+    facilityQualityScore,
+    estimatedDailyPowerMw,
+    estimatedDailyNonFareWan,
+    estimatedDailyStaffWan,
+    estimatedFareLeakageRate,
+    estimatedRetentionRate,
     capacityBonusFactor,
     estimatedTransferMinutes,
     linePairTransferMinutes,

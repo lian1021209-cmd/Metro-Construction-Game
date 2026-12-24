@@ -45,7 +45,10 @@ import {
   buildTimelineEvents,
   projectNetworkAtReplayStep,
 } from './utils/buildTimeline';
-import { computeInstantNetRateWanPerDay } from './utils/economicsEngine';
+import {
+  computeInstantNetRateWanPerDay,
+  isBudgetConstrainedMode,
+} from './utils/economicsEngine';
 import { exportCleanBlueprintPng } from './utils/exportBlueprintPng';
 import { getLineSections, getLineUniqueStationIds } from './utils/lineSections';
 import { evaluateOperationGrade } from './utils/operationGrade';
@@ -137,6 +140,9 @@ export default function App() {
     connectStationsOnLine,
     eraseSegment,
     setSectionOperationStatus,
+    createOpeningPhase,
+    deleteOpeningPhase,
+    openOpeningPhase,
     moveStation,
     updateStation,
     upgradeLineStationsPlatformLength,
@@ -151,6 +157,7 @@ export default function App() {
     spendOperationFundsYi,
     runtimeFaults,
     syncRuntimeFaults,
+    syncRuntimeFinanceSignals,
     networkEpoch,
     resetToStarter,
     clearNetwork,
@@ -274,20 +281,20 @@ export default function App() {
         completed.length <= 2
           ? completed.join('、')
           : `${completed.slice(0, 2).join('、')} 等 ${completed.length} 个区间`;
-      setStatusToast(`${summary} 工程竣工验收并正式通车`);
+      setStatusToast(`${summary} 已竣工，请选中区间或区段手动开通运营`);
     }
   }, [advanceSegmentConstruction, displayTotalMinute]);
 
   const handleToggleInstantBuild = () => {
-    if (economyMode === 'business') return;
+    if (isBudgetConstrainedMode(economyMode)) return;
     const next = !instantBuild;
     setInstantBuild(next);
     if (next) {
       const promoted = completeAllActiveConstruction();
       setStatusToast(
         promoted > 0
-          ? `已开启「瞬间完工」，并同步验收开通 ${promoted} 个在建区间`
-          : '已开启「瞬间完工」模式：新绘区间将即刻通车'
+          ? `已开启「瞬间完工」，${promoted} 个区间已转入「完工待开通」（须手动开通）`
+          : '已开启「瞬间完工」：新绘区间将跳过工期，仍须手动开通'
       );
     } else {
       setStatusToast('已切换为「真实工期」施工进度模式');
@@ -444,6 +451,14 @@ export default function App() {
   useEffect(() => {
     syncRuntimeFaults(activeFaults);
   }, [activeFaults, syncRuntimeFaults]);
+
+  useEffect(() => {
+    const punctDim = baseGradeReport.dimensions.find((d) => d.id === 'punctuality');
+    syncRuntimeFinanceSignals({
+      avgSegmentWear,
+      punctualityScore: punctDim?.score ?? 82,
+    });
+  }, [avgSegmentWear, baseGradeReport.dimensions, syncRuntimeFinanceSignals]);
 
   const operationGradeReport = useMemo(
     () =>
@@ -845,6 +860,34 @@ export default function App() {
     }
   };
 
+  const handleChangeEconomyMode = useCallback(
+    (target: EconomyMode) => {
+      if (target === economyMode) return;
+      const changed = setEconomyMode(target);
+      if (changed) {
+        setStatusToast('已永久切换至沙盒模式（无法改回其他模式）');
+      } else {
+        setStatusToast(
+          economyMode === 'sandbox'
+            ? '沙盒模式已永久锁定，无法改回其他模式'
+            : '当前模式已锁定，仅可单向切换为沙盒模式'
+        );
+      }
+    },
+    [economyMode, setEconomyMode]
+  );
+
+  const liveCashflow = useMemo(
+    () =>
+      computeInstantNetRateWanPerDay(
+        dailyFinance,
+        displayMinute,
+        realism.peakTideFlow,
+        simDay
+      ),
+    [dailyFinance, displayMinute, realism.peakTideFlow, simDay]
+  );
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-white text-slate-900">
       {!screenshotMode && (
@@ -879,21 +922,13 @@ export default function App() {
           timePeriod={timePeriod}
           onSkipNightMaintenance={skipNightMaintenance}
           economyMode={economyMode}
-          onChangeEconomyMode={setEconomyMode}
+          onChangeEconomyMode={handleChangeEconomyMode}
           fundsYi={fundsYi}
           dailyNetWan={dailyFinance.dailyNetWan}
-          {...(() => {
-            const live = computeInstantNetRateWanPerDay(
-              dailyFinance,
-              displayMinute,
-              realism.peakTideFlow,
-              simDay
-            );
-            return {
-              liveNetWanPerDay: live.netWanPerDay,
-              liveWaveTag: live.wave.tag,
-            };
-          })()}
+          liveNetWanPerDay={liveCashflow.netWanPerDay}
+          liveWaveTag={liveCashflow.wave.tag}
+          insolvencyRisk={dailyFinance.insolvencyRisk}
+          runwayDays={dailyFinance.runwayDays}
           totalDailyRidership={odEvaluation.totalDailyRidership}
           operationGrade={operationGradeReport.grade}
           operationGradeScore={operationGradeReport.overallScore}
@@ -1105,7 +1140,7 @@ export default function App() {
           substationBuildTier={substationBuildTier}
           brushBuildStatus={brushBuildStatus}
           brushAlignment={brushAlignment}
-          instantBuild={economyMode !== 'business' && instantBuild}
+          instantBuild={!isBudgetConstrainedMode(economyMode) && instantBuild}
           displayTotalMinute={displayTotalMinute}
           selection={replayMode ? null : selection}
           onSelect={replayMode ? () => {} : selectTarget}
@@ -1192,7 +1227,7 @@ export default function App() {
           brushAlignment={brushAlignment}
           onChangeBrushAlignment={setBrushAlignment}
           economyMode={economyMode}
-          instantBuild={economyMode !== 'business' && instantBuild}
+          instantBuild={!isBudgetConstrainedMode(economyMode) && instantBuild}
           onToggleInstantBuild={handleToggleInstantBuild}
           cameraDimension={cameraDimension}
           onChangeCameraDimension={setCameraDimension}
@@ -1258,6 +1293,36 @@ export default function App() {
           onDeleteLine={deleteLine}
           onUpdateSegmentMeta={updateSegmentMeta}
           onSetSectionStatus={setSectionOperationStatus}
+          onCreateOpeningPhase={(lineId, sectionIndex, startId, endId, name) => {
+            const res = createOpeningPhase(
+              lineId,
+              sectionIndex,
+              startId,
+              endId,
+              name
+            );
+            if (res.ok) {
+              setStatusToast(
+                '已划定分段开通区间：整段全部完工后方可手动确认开通'
+              );
+            } else if (res.reason) {
+              setStatusToast(res.reason);
+            }
+            return res;
+          }}
+          onOpenOpeningPhase={(lineId, phaseId) => {
+            const res = openOpeningPhase(lineId, phaseId);
+            if (res.ok) {
+              setStatusToast('已手动确认开通整段区间，列车与客流已正式接入');
+            } else if (res.reason) {
+              setStatusToast(res.reason);
+            }
+            return res;
+          }}
+          onDeleteOpeningPhase={(lineId, phaseId) => {
+            deleteOpeningPhase(lineId, phaseId);
+            setStatusToast('已移除分段开通区间定义（未开通轨道仍保持待开通状态）');
+          }}
           onEraseSegment={handleEraseSegment}
           onInsertStationAt={addOrInsertStation}
           onUpdateDepot={updateDepot}
@@ -1278,7 +1343,7 @@ export default function App() {
           open={financeModalOpen}
           onClose={() => setFinanceModalOpen(false)}
           economyMode={economyMode}
-          onChangeEconomyMode={setEconomyMode}
+          onChangeEconomyMode={handleChangeEconomyMode}
           fundsYi={fundsYi}
           dailyFinance={dailyFinance}
           constructionLedger={constructionLedger}
@@ -1432,18 +1497,20 @@ export default function App() {
             economyMode={economyMode}
             onClose={() => setEditingInteriorStationId(null)}
             onApply={(stationId, patch, metrics, netCostDeltaYi) => {
-              if (economyMode === 'business' && netCostDeltaYi > 0.005) {
+              if (isBudgetConstrainedMode(economyMode) && netCostDeltaYi > 0.005) {
                 const paid = spendOperationFundsYi(
                   netCostDeltaYi,
                   `站內 3D 改擴建（${stations[stationId]?.name ?? ''}）`
                 );
                 if (!paid) return false;
               }
-              updateStation(stationId, patch);
+              updateStation(stationId, patch, { skipConstructionCharge: true });
               setStatusToast(
                 `已套用「${stations[stationId]?.name ?? ''}」3D 設計（${metrics.detectedLayoutLabel} · 容量 ${metrics.capacityBonusFactor.toFixed(2)}×${
-                  economyMode === 'business' && netCostDeltaYi > 0.005
-                    ? ` · 扣款 ¥${netCostDeltaYi.toFixed(2)} 億`
+                  isBudgetConstrainedMode(economyMode) && netCostDeltaYi > 0.005
+                    ? ` · 扣款 ¥${(
+                        economyMode === 'extreme' ? netCostDeltaYi * 1.35 : netCostDeltaYi
+                      ).toFixed(2)} 億`
                     : ''
                 }）`
               );

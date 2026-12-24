@@ -502,16 +502,24 @@ function computeLayerPaintOverrides(
       return { 'fill-color': palette.water };
     }
     if (lowerId.includes('building-top')) {
-      return {
-        'fill-color': palette.buildingTop,
-        'fill-outline-color': palette.buildingOutline,
-      };
+      const paint = (layer.paint ?? {}) as Record<string, unknown>;
+      const canOutline = !('fill-pattern' in paint) && paint['fill-antialias'] !== false;
+      return canOutline
+        ? {
+            'fill-color': palette.buildingTop,
+            'fill-outline-color': palette.buildingOutline,
+          }
+        : { 'fill-color': palette.buildingTop };
     }
     if (lowerId.includes('building') || sourceLayer === 'building' || sourceLayer === 'buildings') {
-      return {
-        'fill-color': palette.building,
-        'fill-outline-color': palette.buildingOutline,
-      };
+      const paint = (layer.paint ?? {}) as Record<string, unknown>;
+      const canOutline = !('fill-pattern' in paint) && paint['fill-antialias'] !== false;
+      return canOutline
+        ? {
+            'fill-color': palette.building,
+            'fill-outline-color': palette.buildingOutline,
+          }
+        : { 'fill-color': palette.building };
     }
     if (
       lowerId.includes('wood') ||
@@ -677,6 +685,9 @@ function cloneStyleWithTheme(
 // 記錄每個 MapLibre 實例最初的「極簡白晝」基準 paint 屬性，以便切換回 paper 時無損還原
 type OriginalPaintSnapshot = Map<string, Record<string, unknown>>;
 const originalPaintCache = new WeakMap<MapLibreMap, OriginalPaintSnapshot>();
+const lastAppliedThemeCache = new WeakMap<MapLibreMap, AppThemeId>();
+const addedOutlineLayersCache = new WeakMap<MapLibreMap, Set<string>>();
+const mutatedNonPaperMaps = new WeakSet<MapLibreMap>();
 
 const TRACKED_PAINT_PROPS = [
   'background-color',
@@ -742,6 +753,43 @@ function setDynamicPaintProperty(
 }
 
 /**
+ * 記錄剛載入的 MapLibre 樣式已套用之初始風格，避免重複觸發整張底圖的 paint 寫入。
+ */
+export function markOsmThemeApplied(
+  mlMap: MapLibreMap,
+  themeId: AppThemeId
+): void {
+  if (!mlMap.isStyleLoaded()) return;
+  let style: StyleSpecification | undefined;
+  try {
+    style = mlMap.getStyle();
+  } catch {
+    return;
+  }
+  const layers = (style?.layers ?? []) as LayerSpecification[];
+  const originalSnap = captureOriginalPaintsIfNeeded(mlMap, layers);
+  lastAppliedThemeCache.set(mlMap, themeId);
+
+  const palette = OSM_MAP_THEME_PALETTES[themeId];
+  if (palette) {
+    mutatedNonPaperMaps.add(mlMap);
+    const addedOutlines = new Set<string>();
+    for (const layer of layers) {
+      if (layer.type !== 'fill') continue;
+      if (layer.id.startsWith('metroforge-') && layer.id !== BUILDING_EXTRUSION_LAYER_ID) {
+        continue;
+      }
+      const overrides = computeLayerPaintOverrides(layer, palette);
+      const orig = originalSnap.get(layer.id);
+      if (overrides && 'fill-outline-color' in overrides && !(orig && 'fill-outline-color' in orig)) {
+        addedOutlines.add(layer.id);
+      }
+    }
+    addedOutlineLayersCache.set(mlMap, addedOutlines);
+  }
+}
+
+/**
  * 即時重繪已載入的 MapLibre 開源底圖圖層配色，不重建地圖、不重抓圖磚、不改變玩家地鐵路網。
  */
 export function applyOsmThemeToMapLibre(
@@ -749,10 +797,30 @@ export function applyOsmThemeToMapLibre(
   themeId: AppThemeId
 ): void {
   if (!mlMap.isStyleLoaded()) return;
-  const style = mlMap.getStyle();
+  if (lastAppliedThemeCache.get(mlMap) === themeId) return;
+
+  let style: StyleSpecification | undefined;
+  try {
+    style = mlMap.getStyle();
+  } catch {
+    return;
+  }
   const layers = (style?.layers ?? []) as LayerSpecification[];
+  if (layers.length === 0) return;
+
   const originalSnap = captureOriginalPaintsIfNeeded(mlMap, layers);
   const palette = OSM_MAP_THEME_PALETTES[themeId];
+
+  if (!palette && !mutatedNonPaperMaps.has(mlMap)) {
+    lastAppliedThemeCache.set(mlMap, themeId);
+    return;
+  }
+
+  let addedOutlines = addedOutlineLayersCache.get(mlMap);
+  if (!addedOutlines) {
+    addedOutlines = new Set<string>();
+    addedOutlineLayersCache.set(mlMap, addedOutlines);
+  }
 
   for (const layer of layers) {
     if (layer.id.startsWith('metroforge-') && layer.id !== BUILDING_EXTRUSION_LAYER_ID) {
@@ -760,13 +828,14 @@ export function applyOsmThemeToMapLibre(
     }
 
     if (!palette) {
-      // 還原回 paper 原始配色
+      // 還原回 paper 原始配色，且僅清除曾被此函式新增的 fill-outline-color
       const orig = originalSnap.get(layer.id);
-      if (!orig) continue;
-      for (const [prop, val] of Object.entries(orig)) {
-        setDynamicPaintProperty(mlMap, layer.id, prop, val);
+      if (orig) {
+        for (const [prop, val] of Object.entries(orig)) {
+          setDynamicPaintProperty(mlMap, layer.id, prop, val);
+        }
       }
-      if (layer.type === 'fill' && !('fill-outline-color' in orig)) {
+      if (addedOutlines.has(layer.id)) {
         setDynamicPaintProperty(mlMap, layer.id, 'fill-outline-color', undefined);
       }
       continue;
@@ -774,10 +843,21 @@ export function applyOsmThemeToMapLibre(
 
     const overrides = computeLayerPaintOverrides(layer, palette);
     if (!overrides) continue;
+    const orig = originalSnap.get(layer.id);
+    if ('fill-outline-color' in overrides && !(orig && 'fill-outline-color' in orig)) {
+      addedOutlines.add(layer.id);
+    }
     for (const [prop, val] of Object.entries(overrides)) {
       setDynamicPaintProperty(mlMap, layer.id, prop, val);
     }
   }
+
+  if (palette) {
+    mutatedNonPaperMaps.add(mlMap);
+  } else {
+    addedOutlines.clear();
+  }
+  lastAppliedThemeCache.set(mlMap, themeId);
 
   try {
     mlMap.setLight({

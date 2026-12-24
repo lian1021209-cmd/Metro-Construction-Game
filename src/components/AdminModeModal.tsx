@@ -26,6 +26,7 @@ import type {
   SegmentFault,
   SimSpeed,
 } from '../types/metro';
+import { isBudgetConstrainedMode } from '../utils/economicsEngine';
 import {
   deleteFirestoreFeedbackMessage,
   FEEDBACK_CATEGORY_LABELS,
@@ -347,10 +348,9 @@ export const AdminModeModal: React.FC<AdminModeModalProps> = ({
     onGrantFundsYi(amount, '管理員神級撥款');
     setPanelNotice({
       kind: 'ok',
-      text:
-        economyMode === 'business'
-          ? `已注入 +¥${amount.toLocaleString('zh-TW')} 億`
-          : '目前為無限資金模式（切換經營模式後即可檢視注入餘額）',
+      text: isBudgetConstrainedMode(economyMode)
+        ? `已注入 +¥${amount.toLocaleString('zh-TW')} 億`
+        : '目前為無限資金模式（極限／經營模式才啟用資金餘額）',
     });
   };
 
@@ -831,7 +831,7 @@ export const AdminModeModal: React.FC<AdminModeModalProps> = ({
                         <span>經營模式神級金庫</span>
                       </div>
                       <span className="font-mono-tabular text-xs font-semibold text-sky-700">
-                        {economyMode === 'business'
+                        {isBudgetConstrainedMode(economyMode)
                           ? `¥${fundsYi.toLocaleString('zh-TW', { maximumFractionDigits: 1 })} 億`
                           : '無限資金模式'}
                       </span>

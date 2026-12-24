@@ -27,7 +27,7 @@ import {
 import {
   getLineSections,
   getLineUniqueStationIds,
-  isSegmentOperational,
+  isSegmentEffectivelyOperational,
 } from './lineSections';
 import { SUBSTATION_SPECS } from './lineStandards';
 import {
@@ -935,7 +935,12 @@ export function sync25dLinesLayer(params: {
           fromId,
           toId
         );
-        const underConstruction = !isSegmentOperational(segMeta);
+        const underConstruction = !isSegmentEffectivelyOperational(
+          line,
+          segMeta,
+          fromId,
+          toId
+        );
         const isSelected =
           selection?.kind === 'segment' &&
           selection.lineId === line.id &&
@@ -1161,7 +1166,12 @@ export function sync25dLinesLayer(params: {
             fromId,
             toId
           );
-          const underConstruction = !isSegmentOperational(segMeta);
+          const underConstruction = !isSegmentEffectivelyOperational(
+            line,
+            segMeta,
+            fromId,
+            toId
+          );
           const activeWaypoints =
             dragWaypointOverride &&
             dragWaypointOverride.lineId === line.id &&

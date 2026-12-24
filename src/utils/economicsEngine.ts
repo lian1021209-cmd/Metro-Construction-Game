@@ -2,6 +2,7 @@ import type {
   CityPresetId,
   DepotTier,
   DesignSpeedKmh,
+  EconomyMode,
   GeoPoint,
   LineRollingStockType,
   MetroDepot,
@@ -33,7 +34,7 @@ import {
 import {
   getLineOperationalRuns,
   getLineSections,
-  isSegmentOperational,
+  isSegmentEffectivelyOperational,
   resolveLineSegmentMeta,
 } from './lineSections';
 import {
@@ -42,7 +43,6 @@ import {
   getSpeedCostMultiplier,
   normalizeDesignSpeed,
   PSD_DAILY_OP_WAN,
-  PSD_UPGRADE_COST_YI,
   resolveLineSignaling,
   resolveLineSpeedAndStock,
   SIGNALING_SPECS,
@@ -50,12 +50,41 @@ import {
   TRANSFER_TYPE_SPECS,
 } from './lineStandards';
 import { type NetworkOdEvaluation, undirectedSegmentKey } from './odFlowEngine';
+import type { NetworkPowerGridReport } from './powerGridEngine';
 import {
   computeLineSectionTimings,
   getTimePeriodInfo,
 } from './trainSimulation';
 
 export const INITIAL_BUSINESS_FUNDS_YI = 40.0;
+export const INITIAL_EXTREME_FUNDS_YI = 24.0;
+export const EXTREME_BUILD_COST_MULT = 1.35;
+export const EXTREME_UPKEEP_MULT = 1.4;
+export const EXTREME_REVENUE_MULT = 0.85;
+
+export function isExtremeMode(mode: EconomyMode): boolean {
+  return mode === 'extreme';
+}
+
+export function isBudgetConstrainedMode(mode: EconomyMode): boolean {
+  return mode === 'business' || mode === 'extreme';
+}
+
+export function getInitialFundsForMode(mode: EconomyMode): number {
+  return mode === 'extreme' ? INITIAL_EXTREME_FUNDS_YI : INITIAL_BUSINESS_FUNDS_YI;
+}
+
+/**
+ * 單向模式鎖定規則：
+ * - 所有模式開局後均鎖定，不可切換至極限／經營／規劃師；
+ * - 非沙盒模式僅允許單向轉為沙盒模式；
+ * - 沙盒模式永久鎖定，無法改回任何其他模式。
+ */
+export function canSwitchEconomyMode(from: EconomyMode, to: EconomyMode): boolean {
+  if (from === to) return false;
+  if (from === 'sandbox') return false;
+  return to === 'sandbox';
+}
 
 /**
  * 營運現金流遊戲化結算倍率：
@@ -770,26 +799,77 @@ export function tieredFareYuan(tripKm: number): number {
   return 7;
 }
 
+export interface DailyFinanceExtraContext {
+  powerReport?: NetworkPowerGridReport;
+  avgSegmentWear?: number;
+  punctualityScore?: number;
+  currentFundsYi?: number;
+}
+
 export interface DailyFinanceReport {
   dailyRidership: number;
   avgTripKm: number;
   avgFareYuan: number;
-  /** 每日票务总收入 (万元/日) */
+  /** 每日票务实收收入 (万元/日，已扣漏票并反映准点率与留存) */
   dailyTicketRevenueWan: number;
-  /** 每日轨道维护支出 (万元/日) */
+  /** 每日站厅商业/零售收入 (万元/日) */
+  dailyCommercialRevenueWan: number;
+  /** 每日广告灯箱收入 (万元/日) */
+  dailyAdRevenueWan: number;
+  /** 每日售票机/客服增值服务收入 (万元/日) */
+  dailyTvmServiceRevenueWan: number;
+  /** 每日漏票/逃票损失估算 (万元/日，仅供报表展示，已从票务实收扣除) */
+  dailyLeakageLossWan: number;
+  /** 每日排队流失人次估算 */
+  dailyQueueLossPax: number;
+  /** 每日总收入 (万元/日 = 票务实收 + 商业 + 广告 + TVM/服务) */
+  dailyTotalRevenueWan: number;
+  /** 准点率收入修正系数 */
+  punctualityFactor: number;
+  /** 乘客留存率均值 */
+  retentionFactor: number;
+  /** 每日轨道与道岔维护支出 (万元/日) */
   dailyTrackMaintWan: number;
-  /** 每日车站运营支出 (万元/日) */
+  /** 每日信号系统维护支出 (万元/日) */
+  dailySignalingMaintWan: number;
+  /** 每日牵引与站务电费支出 (万元/日，含市政保底电费溢价) */
+  dailyPowerCostWan: number;
+  /** 每日车站设备与站体运维支出 (万元/日，不含人力) */
   dailyStationOpWan: number;
+  /** 每日站务与维保人力支出 (万元/日) */
+  dailyStaffingWan: number;
   /** 每日列车出车支出 (万元/日) */
   dailyTrainOpWan: number;
   /** 每日车辆段/停车场夜间收车整备维护费 (万元/日) */
   dailyDepotOpWan: number;
   /** 每日主变电所供电运维费 (万元/日) */
   dailySubstationOpWan: number;
+  /** 每日设备磨耗与资产折旧 (万元/日) */
+  dailyWearDepreciationWan: number;
   /** 每日运营总支出 (万元/日) */
   dailyTotalExpenseWan: number;
   /** 每日运营净收支 (万元/日) */
   dailyNetWan: number;
+  /** 成本回收率 (总收入 / 总支出) */
+  costRecoveryRatio: number;
+  /** 总资产建造成本估算 (亿元) */
+  totalAssetCapexYi: number;
+  /** 预计回本天数 (净盈余时有效) */
+  paybackDays: number | null;
+  /** 预计资金续航天数 (净亏损时有效) */
+  runwayDays: number | null;
+  /** 资金链风险等级 */
+  insolvencyRisk: 'safe' | 'watch' | 'critical';
+  /** 实际电力总负荷 (MW) / 市政保底负荷 (MW) */
+  powerDemandMw: number;
+  municipalPowerMw: number;
+  /** 3D 站内设施汇总 */
+  totalSwitchCount: number;
+  totalAdBoxCount: number;
+  totalTvmCount: number;
+  totalServiceDeskCount: number;
+  totalEquipRoomCount: number;
+  avgSegmentWearPct: number;
   totalTrackKm: number;
   undergroundKm: number;
   elevatedKm: number;
@@ -831,26 +911,33 @@ export function computeDailyFinanceReport(
   realism?: Partial<RealismConfig>,
   depots?: Record<string, MetroDepot>,
   activeFaults?: SegmentFault[],
-  substations?: Record<string, MetroSubstation>
+  substations?: Record<string, MetroSubstation>,
+  economyMode?: EconomyMode,
+  extraCtx?: DailyFinanceExtraContext
 ): DailyFinanceReport {
   let totalTrackKm = 0;
   let undergroundKm = 0;
   let elevatedKm = 0;
   let atGradeKm = 0;
   let dailyTrackMaintWan = 0;
+  let dailySignalingMaintWan = 0;
   let totalPassengerKm = 0;
   let totalActiveTrains = 0;
   let totalWeightedTrains = 0;
 
+  const avgSegmentWearPct = Math.max(0, Math.min(100, extraCtx?.avgSegmentWear ?? 12));
+  const wearMaintMultiplier = 1 + (avgSegmentWearPct / 100) * 0.48;
   const formationLimitEnabled = realism?.formationPlatformLimit !== false;
   const operationalStationIds = new Set<string>();
+  const readyToOpenStationIds = new Set<string>();
 
   for (const line of lines) {
     const opRuns = getLineOperationalRuns(line, stations);
     const { rollingStockType } = resolveLineSpeedAndStock(line);
     const stockOpFactor = getRollingStockSpec(rollingStockType).dailyOpMultiplier;
     const signalingSystem = resolveLineSignaling(line);
-    const driverCostFactor = SIGNALING_SPECS[signalingSystem].driverCostMultiplier;
+    const signalingSpec = SIGNALING_SPECS[signalingSystem];
+    const driverCostFactor = signalingSpec.driverCostMultiplier;
     const peakTimings = computeLineSectionTimings(
       line,
       stations,
@@ -858,7 +945,8 @@ export function computeDailyFinanceReport(
       realism,
       depots,
       '早高峰',
-      activeFaults
+      activeFaults,
+      extraCtx?.powerReport
     );
     const offPeakTimings = computeLineSectionTimings(
       line,
@@ -867,7 +955,8 @@ export function computeDailyFinanceReport(
       realism,
       depots,
       '平峰',
-      activeFaults
+      activeFaults,
+      extraCtx?.powerReport
     );
 
     let peakLineWeighted = 0;
@@ -913,6 +1002,17 @@ export function computeDailyFinanceReport(
       }
     }
 
+    // 信号系统维护费：高自动化等级（CBTC / FAO）需更高软件/轨旁设备运维投入
+    const sigRatePerKm =
+      signalingSystem === 'fao'
+        ? 0.42
+        : signalingSystem === 'cbtc'
+        ? 0.3
+        : signalingSystem === 'quasi-moving'
+        ? 0.2
+        : 0.14;
+
+    let lineOpKm = 0;
     for (const sec of getLineSections(line)) {
       for (let i = 0; i < sec.length - 1; i += 1) {
         const fromId = sec[i];
@@ -922,16 +1022,26 @@ export function computeDailyFinanceReport(
         if (!stA || !stB) continue;
 
         const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
-        // 在建/预留区间不产生日常维护支出
-        if (!isSegmentOperational(meta)) continue;
-
         const km =
           polylineLengthMeters(
             sampleSegmentCurve(stA.position, stB.position, meta.waypoints)
           ) / 1000;
         const align = meta.alignment ?? 'underground';
 
+        // 未开通区间或未整段确认开通的分段区间不计入运营里程、客流、信号运行与票务收入，但保留必要待命/巡检维护费
+        if (!isSegmentEffectivelyOperational(line, meta, fromId, toId)) {
+          const standbyRate =
+            meta.status === 'under-construction' ? 0.1 : 0.22;
+          dailyTrackMaintWan += km * TRACK_MAINT_WAN_PER_KM_DAY[align] * standbyRate;
+          if (meta.status !== 'under-construction') {
+            readyToOpenStationIds.add(fromId);
+            readyToOpenStationIds.add(toId);
+          }
+          continue;
+        }
+
         totalTrackKm += km;
+        lineOpKm += km;
         if (align === 'underground') undergroundKm += km;
         else if (align === 'elevated') elevatedKm += km;
         else atGradeKm += km;
@@ -965,91 +1075,290 @@ export function computeDailyFinanceReport(
         totalPassengerKm += segFlow * km;
       }
     }
+
+    if (lineOpKm > 0) {
+      dailySignalingMaintWan += lineOpKm * sigRatePerKm;
+    }
   }
 
-  let dailyStationOpWan = 0;
+  let dailyStationFacilityWan = 0;
+  let dailyStaffingRawWan = 0;
+  let totalSwitchCount = 0;
+  let totalAdBoxCount = 0;
+  let totalTvmCount = 0;
+  let totalServiceDeskCount = 0;
+  let totalEquipRoomCount = 0;
+  let totalStationCapexYi = 0;
+  let rawAdRevenueWan = 0;
+  let rawCommercialRevenueWan = 0;
+  let rawTvmServiceRevenueWan = 0;
+
   for (const st of Object.values(stations)) {
-    if (!operationalStationIds.has(st.id)) continue;
-    if (
-      typeof st.interiorMetrics?.estimatedDailyMaintWan === 'number' &&
-      st.interiorMetrics.estimatedDailyMaintWan > 0
-    ) {
-      dailyStationOpWan += st.interiorMetrics.estimatedDailyMaintWan;
+    if (!operationalStationIds.has(st.id)) {
+      if (readyToOpenStationIds.has(st.id)) {
+        const base = STATION_OP_WAN_PER_DAY[st.alignment];
+        dailyStationFacilityWan += base * 0.18;
+      }
       continue;
     }
-    const base = STATION_OP_WAN_PER_DAY[st.alignment];
-    const mult = STATION_OP_PLATFORM_FACTOR[st.platformType];
-    const carFactor = getStationPlatformCostFactor(
-      getStationPlatformLengthCars(st),
-      formationLimitEnabled
-    );
-    const psdOp = st.hasPlatformScreenDoors ? PSD_DAILY_OP_WAN : 0;
-    dailyStationOpWan += base * mult * carFactor + psdOp;
+    const im = st.interiorMetrics;
+    const stOd = odEvaluation.stations[st.id];
+    const stFootfall = (stOd?.dailyBoardings ?? 0) + (stOd?.dailyAlightings ?? 0) * 0.6;
+    const todLevel = st.todState?.level ?? 1;
+    const todRevMult = 0.85 + (todLevel - 1) * 0.22;
+    const footfallMult = Math.max(0.35, Math.min(2.6, stFootfall / 18000));
+
+    totalSwitchCount += im?.switchCount ?? 0;
+    totalAdBoxCount += im?.adBoxCount ?? 0;
+    totalTvmCount += im?.tvmCount ?? 0;
+    totalServiceDeskCount += im?.serviceDeskCount ?? 0;
+    totalEquipRoomCount += im?.equipRoomCount ?? 0;
+
+    if (im?.estimatedBuildCostYi && im.estimatedBuildCostYi > 0) {
+      totalStationCapexYi += im.estimatedBuildCostYi;
+    } else {
+      totalStationCapexYi += estimateStationConstructionCostYi(
+        st.alignment,
+        st.platformType,
+        getStationPlatformLengthCars(st),
+        formationLimitEnabled,
+        st.transferType ?? 'passage'
+      );
+    }
+
+    // 站务人力与设施运维拆开计费（不重复计算）
+    const stStaff =
+      typeof im?.estimatedDailyStaffWan === 'number'
+        ? im.estimatedDailyStaffWan
+        : 1.45 + (st.alignment === 'underground' ? 0.45 : 0.2);
+    dailyStaffingRawWan += stStaff;
+
+    if (
+      typeof im?.estimatedDailyMaintWan === 'number' &&
+      im.estimatedDailyMaintWan > 0
+    ) {
+      dailyStationFacilityWan += Math.max(0.4, im.estimatedDailyMaintWan);
+    } else {
+      const base = STATION_OP_WAN_PER_DAY[st.alignment];
+      const mult = STATION_OP_PLATFORM_FACTOR[st.platformType];
+      const carFactor = getStationPlatformCostFactor(
+        getStationPlatformLengthCars(st),
+        formationLimitEnabled
+      );
+      const psdOp = st.hasPlatformScreenDoors ? PSD_DAILY_OP_WAN : 0;
+      dailyStationFacilityWan += base * mult * carFactor + psdOp;
+    }
+
+    // 道岔维护计入轨道与道岔维保
+    if (im?.switchCount && im.switchCount > 0) {
+      dailyTrackMaintWan += im.switchCount * 0.28;
+    }
+
+    // 非票务收入下游：广告灯箱 + 商业零售 + 售票机/客服增值
+    const adBoxes = im?.adBoxCount ?? 0;
+    const concourseSqm = im?.totalAreaSqm
+      ? im.totalAreaSqm * 0.45
+      : (im?.concourseAreaCells ?? 24) * 16;
+    const tvms = im?.tvmCount ?? 0;
+    const desks = im?.serviceDeskCount ?? 0;
+
+    rawAdRevenueWan += (adBoxes * 1.65 + (stOd ? 0.35 : 0)) * footfallMult * todRevMult;
+    rawCommercialRevenueWan +=
+      Math.min(24, concourseSqm * 0.0068) * footfallMult * todRevMult;
+    rawTvmServiceRevenueWan += (tvms * 0.34 + desks * 0.48) * footfallMult;
   }
 
   let dailyDepotOpWan = 0;
+  let totalDepotCapexYi = 0;
   const depotList = depots ? Object.values(depots) : [];
   for (const depot of depotList) {
     dailyDepotOpWan += DEPOT_SPECS[depot.tier].dailyOpWan;
+    totalDepotCapexYi += DEPOT_SPECS[depot.tier].baseCostYi;
   }
 
   let dailySubstationOpWan = 0;
+  let totalSubCapexYi = 0;
   const substationList = substations ? Object.values(substations) : [];
   for (const sub of substationList) {
     dailySubstationOpWan += SUBSTATION_SPECS[sub.tier].dailyOpWan;
+    totalSubCapexYi += SUBSTATION_SPECS[sub.tier].baseCostYi;
   }
+
+  // 实际电力账单：来自 powerGridEngine 实时 MW 需求（含站内 3D 设备耗电与市政保底溢价）
+  const estFallbackMw =
+    totalActiveTrains * 1.7 + operationalStationIds.size * 0.34;
+  const powerDemandMw = Number(
+    (extraCtx?.powerReport?.totalDemandMw ?? estFallbackMw).toFixed(2)
+  );
+  const municipalPowerMw = Number(
+    (extraCtx?.powerReport?.municipalLoadMw ?? 0).toFixed(2)
+  );
+  const rawPowerCostWan =
+    powerDemandMw * 0.32 + municipalPowerMw * 0.48;
+
+  // 设备磨耗与资产折旧
+  const totalAssetCapexYi = Number(
+    (
+      totalStationCapexYi +
+      undergroundKm * 5.2 +
+      elevatedKm * 2.4 +
+      atGradeKm * 1.3 +
+      totalDepotCapexYi +
+      totalSubCapexYi +
+      totalActiveTrains * 0.45
+    ).toFixed(2)
+  );
+  const rawWearDepreciationWan =
+    (totalTrackKm * 0.14 +
+      totalActiveTrains * 0.22 +
+      totalAssetCapexYi * 0.015) *
+    (0.85 + (avgSegmentWearPct / 100) * 0.9);
 
   const opStationCount = operationalStationIds.size;
   const isProfitableNetwork = opStationCount > NETWORK_PROFIT_STATION_THRESHOLD;
 
-  const upkeepFactor = OPERATING_CASHFLOW_SCALE * OPERATING_UPKEEP_BALANCE;
+  const extreme = economyMode === 'extreme';
+  const upkeepFactor =
+    OPERATING_CASHFLOW_SCALE *
+    OPERATING_UPKEEP_BALANCE *
+    (extreme ? EXTREME_UPKEEP_MULT : 1);
+
   const dailyTrainOpWan =
     totalWeightedTrains * TRAIN_DISPATCH_WAN_PER_DAY * upkeepFactor;
-  const scaledTrackMaintWan = dailyTrackMaintWan * upkeepFactor;
-  const scaledStationOpWan = dailyStationOpWan * upkeepFactor;
+  const scaledTrackMaintWan =
+    dailyTrackMaintWan * wearMaintMultiplier * upkeepFactor;
+  const scaledSignalingMaintWan =
+    dailySignalingMaintWan * (1 + (avgSegmentWearPct / 100) * 0.25) * upkeepFactor;
+  const scaledPowerCostWan = rawPowerCostWan * upkeepFactor;
+  const scaledStationOpWan = dailyStationFacilityWan * upkeepFactor;
+  const scaledStaffingWan = dailyStaffingRawWan * upkeepFactor;
   const scaledDepotOpWan = dailyDepotOpWan * upkeepFactor;
   const scaledSubstationOpWan = dailySubstationOpWan * upkeepFactor;
+  const scaledWearDepWan = rawWearDepreciationWan * upkeepFactor;
 
   const dailyTotalExpenseWan =
     scaledTrackMaintWan +
+    scaledSignalingMaintWan +
+    scaledPowerCostWan +
     scaledStationOpWan +
+    scaledStaffingWan +
     dailyTrainOpWan +
     scaledDepotOpWan +
-    scaledSubstationOpWan;
+    scaledSubstationOpWan +
+    scaledWearDepWan;
 
   const dailyRidership = odEvaluation.totalDailyRidership;
   const avgTripKm =
     dailyRidership > 0 ? totalPassengerKm / dailyRidership : 0;
   const avgFareYuan = dailyRidership > 0 ? tieredFareYuan(avgTripKm) : 0;
 
-  // 超過 5 座營運車站後啟用「成網商業／廣告與 TOD 效益」，並保證至少達到 1.18x 營運損益平衡
+  // 准点率与留存率对票务收益的真实修正
+  const punctualityScore = extraCtx?.punctualityScore ?? 82;
+  const punctualityFactor = Number(
+    Math.max(0.76, Math.min(1.08, 0.8 + (punctualityScore / 100) * 0.26)).toFixed(3)
+  );
+  const retentionFactor = Number(
+    Math.max(0.72, Math.min(1.08, odEvaluation.networkRetentionRate ?? 1.0)).toFixed(3)
+  );
+
+  // 超過 5 座營運車站後啟用「成網商業／廣告與 TOD 效益」，極限模式不提供保底補貼且收益折減
   const revenueBalanceMult = isProfitableNetwork
     ? 2.85 + Math.min(0.85, (opStationCount - 6) * 0.1)
     : 1.6;
-  const rawRevenueWan =
+  const modeRevMult = extreme ? EXTREME_REVENUE_MULT : 1;
+
+  const grossTicketWan =
     ((dailyRidership * avgFareYuan) / 10000) *
     OPERATING_CASHFLOW_SCALE *
-    revenueBalanceMult;
+    revenueBalanceMult *
+    punctualityFactor *
+    modeRevMult;
+
+  // 漏票/逃票损失（由缺少闸机/客服/设备室等决定）
+  const totalLeakagePax = odEvaluation.totalFareLeakagePax ?? 0;
+  const rawLeakageLossWan =
+    dailyRidership > 0
+      ? grossTicketWan * Math.min(0.28, totalLeakagePax / Math.max(1, dailyRidership))
+      : 0;
+  const ticketAfterLeakageWan = Math.max(0, grossTicketWan - rawLeakageLossWan);
+
+  const nonFareScale =
+    OPERATING_CASHFLOW_SCALE *
+    (isProfitableNetwork ? 0.55 : 0.35) *
+    modeRevMult;
+  const dailyCommercialRevenueWan = rawCommercialRevenueWan * nonFareScale;
+  const dailyAdRevenueWan = rawAdRevenueWan * nonFareScale;
+  const dailyTvmServiceRevenueWan = rawTvmServiceRevenueWan * nonFareScale;
+
+  const nonFareTotalWan =
+    dailyCommercialRevenueWan + dailyAdRevenueWan + dailyTvmServiceRevenueWan;
+
   const networkSubsidyFloorWan =
-    isProfitableNetwork && dailyTotalExpenseWan > 0
+    !extreme && isProfitableNetwork && dailyTotalExpenseWan > 0
       ? dailyTotalExpenseWan * 1.18
       : 0;
-  const dailyTicketRevenueWan = Math.max(rawRevenueWan, networkSubsidyFloorWan);
 
-  const dailyNetWan = dailyTicketRevenueWan - dailyTotalExpenseWan;
+  const dailyTicketRevenueWan = Math.max(
+    ticketAfterLeakageWan,
+    Math.max(0, networkSubsidyFloorWan - nonFareTotalWan)
+  );
+  const dailyTotalRevenueWan = dailyTicketRevenueWan + nonFareTotalWan;
+  const dailyNetWan = dailyTotalRevenueWan - dailyTotalExpenseWan;
+  const costRecoveryRatio =
+    dailyTotalExpenseWan > 0 ? dailyTotalRevenueWan / dailyTotalExpenseWan : 1;
+
+  const paybackDays =
+    dailyNetWan > 0.5 && totalAssetCapexYi > 0
+      ? Math.round((totalAssetCapexYi * 10000) / dailyNetWan)
+      : null;
+  const runwayDays =
+    dailyNetWan < -0.5 && typeof extraCtx?.currentFundsYi === 'number'
+      ? Math.max(0, Math.round((Math.max(0, extraCtx.currentFundsYi) * 10000) / Math.abs(dailyNetWan)))
+      : null;
+  const insolvencyRisk: DailyFinanceReport['insolvencyRisk'] =
+    runwayDays !== null && runwayDays <= 25
+      ? 'critical'
+      : (runwayDays !== null && runwayDays <= 75) || costRecoveryRatio < 0.92
+      ? 'watch'
+      : 'safe';
 
   return {
     dailyRidership,
     avgTripKm,
     avgFareYuan,
     dailyTicketRevenueWan,
+    dailyCommercialRevenueWan,
+    dailyAdRevenueWan,
+    dailyTvmServiceRevenueWan,
+    dailyLeakageLossWan: rawLeakageLossWan,
+    dailyQueueLossPax: odEvaluation.totalQueueLossPax ?? 0,
+    dailyTotalRevenueWan,
+    punctualityFactor,
+    retentionFactor,
     dailyTrackMaintWan: scaledTrackMaintWan,
+    dailySignalingMaintWan: scaledSignalingMaintWan,
+    dailyPowerCostWan: scaledPowerCostWan,
     dailyStationOpWan: scaledStationOpWan,
+    dailyStaffingWan: scaledStaffingWan,
     dailyTrainOpWan,
     dailyDepotOpWan: scaledDepotOpWan,
     dailySubstationOpWan: scaledSubstationOpWan,
+    dailyWearDepreciationWan: scaledWearDepWan,
     dailyTotalExpenseWan,
     dailyNetWan,
+    costRecoveryRatio,
+    totalAssetCapexYi,
+    paybackDays,
+    runwayDays,
+    insolvencyRisk,
+    powerDemandMw,
+    municipalPowerMw,
+    totalSwitchCount,
+    totalAdBoxCount,
+    totalTvmCount,
+    totalServiceDeskCount,
+    totalEquipRoomCount,
+    avgSegmentWearPct,
     totalTrackKm,
     undergroundKm,
     elevatedKm,
@@ -1164,11 +1473,16 @@ export function computeInstantNetRateWanPerDay(
   if (wave.revenueMultiplier === 0) {
     const nightExpPerDay =
       report.dailyTrackMaintWan +
+      report.dailySignalingMaintWan * 0.6 +
+      report.dailyPowerCostWan * 0.25 +
       report.dailyDepotOpWan +
-      report.dailyStationOpWan * 0.35;
+      report.dailySubstationOpWan * 0.7 +
+      report.dailyStationOpWan * 0.35 +
+      report.dailyStaffingWan * 0.4 +
+      report.dailyWearDepreciationWan * 0.5;
     return { netWanPerDay: -nightExpPerDay, wave };
   }
-  const revPerDay = report.dailyTicketRevenueWan * wave.revenueMultiplier;
+  const revPerDay = report.dailyTotalRevenueWan * wave.revenueMultiplier;
   const expPerDay = report.dailyTotalExpenseWan * wave.expenseMultiplier;
   return { netWanPerDay: revPerDay - expPerDay, wave };
 }

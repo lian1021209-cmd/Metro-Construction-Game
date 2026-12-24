@@ -17,6 +17,7 @@ import type {
   MetroSaveSlot,
   MetroStation,
   MetroSubstation,
+  OpeningPhase,
   PlatformLayoutType,
   RealismConfig,
   SegmentMeta,
@@ -130,6 +131,8 @@ export function serializeBlueprintToJson(
         : {}),
       ...(typeof st.buildIndex === 'number' ? { buildIndex: st.buildIndex } : {}),
       ...(typeof st.builtAt === 'number' ? { builtAt: st.builtAt } : {}),
+      ...(st.interiorLayout ? { interiorLayout: st.interiorLayout } : {}),
+      ...(st.interiorMetrics ? { interiorMetrics: st.interiorMetrics } : {}),
     };
   }
 
@@ -181,6 +184,18 @@ export function serializeBlueprintToJson(
       ? { sections: line.sections.map((sec) => [...sec]) }
       : {}),
     segmentMeta: { ...line.segmentMeta },
+    ...(Array.isArray(line.openingPhases) && line.openingPhases.length > 0
+      ? {
+          openingPhases: line.openingPhases.map((p) => ({
+            id: p.id,
+            name: p.name,
+            sectionIndex: p.sectionIndex,
+            stationIds: [...p.stationIds],
+            ...(p.opened ? { opened: true } : {}),
+            ...(typeof p.openedAt === 'number' ? { openedAt: p.openedAt } : {}),
+          })),
+        }
+      : {}),
     ...(line.operationPlan
       ? {
           operationPlan: {
@@ -445,6 +460,12 @@ export function parseAndValidateBlueprintJson(
       ...(typeof rec.builtAt === 'number' && Number.isFinite(rec.builtAt)
         ? { builtAt: rec.builtAt }
         : {}),
+      ...(rec.interiorLayout && typeof rec.interiorLayout === 'object'
+        ? { interiorLayout: rec.interiorLayout as MetroStation['interiorLayout'] }
+        : {}),
+      ...(rec.interiorMetrics && typeof rec.interiorMetrics === 'object'
+        ? { interiorMetrics: rec.interiorMetrics as MetroStation['interiorMetrics'] }
+        : {}),
     };
   }
 
@@ -646,6 +667,8 @@ export function parseAndValidateBlueprintJson(
         const status =
           mv.status === 'under-construction'
             ? ('under-construction' as const)
+            : mv.status === 'ready-to-open'
+            ? ('ready-to-open' as const)
             : undefined;
         cleanMeta[mKey] = {
           alignment: align,
@@ -761,6 +784,55 @@ export function parseAndValidateBlueprintJson(
       };
     }
 
+    let openingPhases: OpeningPhase[] | undefined;
+    if (Array.isArray(rec.openingPhases)) {
+      const validLineStations = new Set(
+        sections ? sections.flat() : stationIds
+      );
+      const cleanPhases: OpeningPhase[] = [];
+      const seenPhaseIds = new Set<string>();
+      for (const rawItem of rec.openingPhases) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const rawP = rawItem as Record<string, unknown>;
+        const pid =
+          typeof rawP.id === 'string' && rawP.id.trim()
+            ? rawP.id.trim().slice(0, 64)
+            : '';
+        if (!pid || seenPhaseIds.has(pid)) continue;
+        const rawPIds = Array.isArray(rawP.stationIds)
+          ? rawP.stationIds.filter(
+              (id: unknown): id is string =>
+                typeof id === 'string' &&
+                Boolean(sanitizedStations[id]) &&
+                validLineStations.has(id)
+            )
+          : [];
+        if (rawPIds.length < 2) continue;
+        seenPhaseIds.add(pid);
+        cleanPhases.push({
+          id: pid,
+          name:
+            typeof rawP.name === 'string' && rawP.name.trim()
+              ? rawP.name.trim().slice(0, 40)
+              : `分段區間 ${cleanPhases.length + 1}`,
+          sectionIndex:
+            typeof rawP.sectionIndex === 'number' &&
+            Number.isFinite(rawP.sectionIndex) &&
+            rawP.sectionIndex >= 0
+              ? Math.floor(rawP.sectionIndex)
+              : 0,
+          stationIds: rawPIds,
+          ...(rawP.opened === true ? { opened: true } : {}),
+          ...(typeof rawP.openedAt === 'number' && Number.isFinite(rawP.openedAt)
+            ? { openedAt: rawP.openedAt }
+            : {}),
+        });
+      }
+      if (cleanPhases.length > 0) {
+        openingPhases = cleanPhases;
+      }
+    }
+
     sanitizedLines.push({
       id: lineId,
       name: lineName,
@@ -773,6 +845,7 @@ export function parseAndValidateBlueprintJson(
           : stationIds,
       ...(sections ? { sections } : {}),
       segmentMeta: cleanMeta,
+      ...(openingPhases ? { openingPhases } : {}),
       ...(operationPlan ? { operationPlan } : {}),
     });
   });
@@ -834,7 +907,9 @@ export function parseAndValidateBlueprintJson(
       ? (obj.economy as Record<string, unknown>)
       : undefined;
   const economyMode: EconomyMode =
-    econObj?.economyMode === 'sandbox'
+    econObj?.economyMode === 'extreme'
+      ? 'extreme'
+      : econObj?.economyMode === 'sandbox'
       ? 'sandbox'
       : econObj?.economyMode === 'planner'
       ? 'planner'

@@ -206,31 +206,6 @@ function createTactileTexture(maxAniso: number): THREE.CanvasTexture {
   return tex;
 }
 
-function createExitSignTexture(label: string, maxAniso: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 192;
-  canvas.height = 192;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#0f766e';
-  ctx.fillRect(0, 0, 192, 192);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 10;
-  ctx.strokeRect(14, 14, 164, 164);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 112px "Inter", "SF Pro Display", sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label.slice(0, 2), 96, 102);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = maxAniso;
-  tex.needsUpdate = true;
-  return tex;
-}
-
 function createTactileGrayTexture(maxAniso: number): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 128;

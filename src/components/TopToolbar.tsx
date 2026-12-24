@@ -10,6 +10,7 @@ import {
   History,
   Home,
   Layers,
+  Lock,
   MessageSquare,
   Minus,
   Pause,
@@ -32,6 +33,10 @@ import type {
   SimSpeed,
   TileBasemapId,
 } from '../types/metro';
+import {
+  canSwitchEconomyMode,
+  isBudgetConstrainedMode,
+} from '../utils/economicsEngine';
 import { getLineSections, getLineUniqueStationIds } from '../utils/lineSections';
 import type { TimePeriodInfo } from '../utils/trainSimulation';
 
@@ -67,6 +72,8 @@ interface TopToolbarProps {
   dailyNetWan: number;
   liveNetWanPerDay?: number;
   liveWaveTag?: string;
+  insolvencyRisk?: 'safe' | 'watch' | 'critical';
+  runwayDays?: number | null;
   totalDailyRidership: number;
   operationGrade: OperationGradeTier;
   operationGradeScore: number;
@@ -141,6 +148,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   dailyNetWan,
   liveNetWanPerDay,
   liveWaveTag,
+  insolvencyRisk,
+  runwayDays,
   totalDailyRidership,
   operationGrade,
   operationGradeScore,
@@ -163,10 +172,14 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   children,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [confirmSandbox, setConfirmSandbox] = useState(false);
   const drawerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (!drawerOpen) {
+      setConfirmSandbox(false);
+      return;
+    }
     const handleOutside = (e: MouseEvent) => {
       if (drawerRef.current && !drawerRef.current.contains(e.target as Node)) {
         setDrawerOpen(false);
@@ -252,31 +265,46 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             title={`收支详情（${liveWaveTag ? `${liveWaveTag} · ` : ''}日均净 ${dailyNetWan >= 0 ? '+' : ''}${dailyNetWan.toFixed(1)} 万）`}
             className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 transition-colors hover:bg-slate-900/[0.04] whitespace-nowrap shrink-0 cursor-pointer dark:hover:bg-white/10"
           >
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">资金</span>
-            <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
-              {economyMode === 'business'
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {economyMode === 'extreme' ? '极限' : '资金'}
+            </span>
+            <span
+              className={`font-mono-tabular font-semibold ${
+                economyMode === 'extreme'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-900 dark:text-slate-100'
+              }`}
+            >
+              {isBudgetConstrainedMode(economyMode)
                 ? `¥${Math.abs(fundsYi) >= 1000 ? fundsYi.toFixed(2) : fundsYi.toFixed(4)}亿`
                 : '无限'}
             </span>
-            {economyMode === 'business' && (() => {
+            {isBudgetConstrainedMode(economyMode) && (() => {
               const rate = typeof liveNetWanPerDay === 'number' ? liveNetWanPerDay : dailyNetWan;
               const isPos = rate >= 0;
               return (
-                <span
-                  className={`font-mono-tabular text-[10px] font-medium transition-colors duration-300 ${
-                    isPos
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
-                  }`}
-                >
-                  {isPos ? '+' : '-'}
-                  {Math.abs(rate) >= 10000
-                    ? `${(Math.abs(rate) / 10000).toFixed(2)}亿`
-                    : Math.abs(rate) >= 100
-                    ? `${Math.round(Math.abs(rate))}万`
-                    : `${Math.abs(rate).toFixed(1)}万`}
-                  /日
-                </span>
+                <>
+                  <span
+                    className={`font-mono-tabular text-[10px] font-medium transition-colors duration-300 ${
+                      isPos
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {isPos ? '+' : '-'}
+                    {Math.abs(rate) >= 10000
+                      ? `${(Math.abs(rate) / 10000).toFixed(2)}亿`
+                      : Math.abs(rate) >= 100
+                      ? `${Math.round(Math.abs(rate))}万`
+                      : `${Math.abs(rate).toFixed(1)}万`}
+                    /日
+                  </span>
+                  {insolvencyRisk === 'critical' && (
+                    <span className="rounded bg-rose-600 px-1 py-px text-[9px] font-bold text-white">
+                      {runwayDays !== null && runwayDays !== undefined ? `${runwayDays}d` : '告急'}
+                    </span>
+                  )}
+                </>
               );
             })()}
           </button>
@@ -468,31 +496,86 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               </div>
 
               <div className="space-y-1">
-                <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  运营模式
-                </span>
-                <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-white/12 dark:bg-white/[0.06]">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    <Lock className="h-3 w-3 shrink-0 opacity-75" />
+                    <span>运营模式</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                    {economyMode === 'sandbox' ? '已永久锁定' : '仅可转沙盒'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-white/12 dark:bg-white/[0.06]">
                   {(
                     [
+                      { id: 'extreme', label: '极限' },
                       { id: 'business', label: '经营' },
-                      { id: 'planner', label: '规划师' },
+                      { id: 'planner', label: '规划' },
                       { id: 'sandbox', label: '沙盒' },
                     ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => onChangeEconomyMode(m.id)}
-                      className={`h-7 flex-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                        economyMode === m.id
-                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-100 dark:text-slate-900'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-                      }`}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+                  ).map((m) => {
+                    const isCurrent = economyMode === m.id;
+                    const allowed = canSwitchEconomyMode(economyMode, m.id);
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={!allowed}
+                        aria-current={isCurrent ? 'true' : undefined}
+                        title={
+                          isCurrent
+                            ? `当前模式：${m.label}`
+                            : allowed
+                            ? '单向切换为沙盒模式（切换后无法改回其他模式）'
+                            : '模式已锁定，不可切换'
+                        }
+                        onClick={() => {
+                          if (!allowed) return;
+                          if (m.id === 'sandbox') {
+                            setConfirmSandbox(true);
+                          }
+                        }}
+                        className={`h-7 flex-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          isCurrent
+                            ? m.id === 'extreme'
+                              ? 'bg-rose-600 text-white shadow-xs'
+                              : m.id === 'sandbox'
+                              ? 'bg-amber-500 text-white shadow-xs'
+                              : 'bg-white text-slate-900 shadow-xs dark:bg-slate-100 dark:text-slate-900'
+                            : allowed
+                            ? 'text-amber-700 hover:bg-amber-50 hover:text-amber-800 cursor-pointer dark:text-amber-300 dark:hover:bg-amber-500/20'
+                            : 'text-slate-400 opacity-50 cursor-not-allowed dark:text-slate-500'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
                 </div>
+                {confirmSandbox && economyMode !== 'sandbox' && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200">
+                    <span className="truncate">永久转沙盒？无法改回</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeEconomyMode('sandbox');
+                          setConfirmSandbox(false);
+                        }}
+                        className="h-5 rounded bg-amber-600 px-2 text-[10px] font-semibold text-white hover:bg-amber-500 cursor-pointer"
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmSandbox(false)}
+                        className="h-5 rounded px-1.5 text-[10px] text-amber-800 hover:bg-amber-100 cursor-pointer dark:text-amber-200 dark:hover:bg-amber-500/20"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

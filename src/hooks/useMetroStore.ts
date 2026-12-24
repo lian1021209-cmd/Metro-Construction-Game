@@ -23,6 +23,7 @@ import type {
   MetroSaveSlot,
   MetroStation,
   MetroSubstation,
+  OpeningPhase,
   RealismConfig,
   SegmentFault,
   SegmentMeta,
@@ -44,6 +45,8 @@ import {
 import { computeOperationalLineIdsByStation } from '../utils/dispatchSchedules';
 import { stepStationTodGrowth } from '../utils/todProsperity';
 import {
+  canOpenSegmentIndividually,
+  evaluateOpeningPhaseStatus,
   getLineOperationalRuns,
   getLineSections,
   getLineUniqueStationIds,
@@ -74,6 +77,7 @@ import {
   persistSaveSlots,
 } from '../utils/blueprintShare';
 import {
+  canSwitchEconomyMode,
   computeDailyFinanceReport,
   computeMinuteNetDeltaYi,
   estimateDepotConstructionCostYi,
@@ -81,7 +85,10 @@ import {
   estimateSegmentConstructionCost,
   estimateStationConstructionCostYi,
   estimateSubstationConstructionCostYi,
+  EXTREME_BUILD_COST_MULT,
+  getInitialFundsForMode,
   INITIAL_BUSINESS_FUNDS_YI,
+  isBudgetConstrainedMode,
   validateSegmentAlignmentAtArea,
 } from '../utils/economicsEngine';
 import { getStationPlatformLengthCars } from '../utils/formationSpecs';
@@ -264,7 +271,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     return null;
   });
 
-  const [economyMode, setEconomyMode] = useState<EconomyMode>(() => {
+  const [economyMode, setEconomyModeRaw] = useState<EconomyMode>(() => {
     return loadDraft()?.economyMode ?? 'business';
   });
 
@@ -323,6 +330,10 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   const [runtimePeriodLabel, setRuntimePeriodLabel] =
     useState<SimPeriodLabel>('早高峰');
   const [runtimeFaults, setRuntimeFaults] = useState<SegmentFault[]>([]);
+  const [runtimeFinanceSignals, setRuntimeFinanceSignals] = useState<{
+    avgSegmentWear: number;
+    punctualityScore: number;
+  }>({ avgSegmentWear: 12, punctualityScore: 82 });
 
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
@@ -342,8 +353,17 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   activeLineIdRef.current = activeLineId;
   const economyModeRef = useRef(economyMode);
   economyModeRef.current = economyMode;
+  const setEconomyMode = useCallback((target: EconomyMode): boolean => {
+    const current = economyModeRef.current;
+    if (!canSwitchEconomyMode(current, target)) {
+      return false;
+    }
+    economyModeRef.current = target;
+    setEconomyModeRaw(target);
+    return true;
+  }, []);
   const instantBuildRef = useRef(instantBuild);
-  instantBuildRef.current = economyMode === 'business' ? false : instantBuild;
+  instantBuildRef.current = isBudgetConstrainedMode(economyMode) ? false : instantBuild;
   const realismRef = useRef(realism);
   realismRef.current = realism;
   const fundsYiRef = useRef(fundsYi);
@@ -374,7 +394,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   }, []);
 
   const setInstantBuild = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
-    if (economyModeRef.current === 'business') {
+    if (isBudgetConstrainedMode(economyModeRef.current)) {
       setInstantBuildState(false);
       instantBuildRef.current = false;
       return;
@@ -387,7 +407,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   }, []);
 
   useEffect(() => {
-    if (economyMode === 'business' && instantBuild) {
+    if (isBudgetConstrainedMode(economyMode) && instantBuild) {
       setInstantBuildState(false);
       instantBuildRef.current = false;
     }
@@ -447,17 +467,27 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       label: string,
       category: ConstructionExpenseEntry['category']
     ): boolean => {
-      const spend = Math.max(0, Number(amountYi.toFixed(3)));
-      if (spend <= 0.001) return true;
+      const rawSpend = Math.max(0, amountYi);
+      if (rawSpend <= 0.001) return true;
 
-      if (economyModeRef.current === 'business') {
+      const modeNow = economyModeRef.current;
+      const spend = Math.max(
+        0,
+        Number(
+          (modeNow === 'extreme' ? rawSpend * EXTREME_BUILD_COST_MULT : rawSpend).toFixed(3)
+        )
+      );
+
+      if (isBudgetConstrainedMode(modeNow)) {
         const available = fundsYiRef.current;
         if (available < spend) {
           setBudgetAlert(
-            `资金不足：${label}需 ¥${spend.toFixed(2)} 亿元，当前可用 ¥${Math.max(
+            `资金不足：${label}需 ¥${spend.toFixed(2)} 亿元${
+              modeNow === 'extreme' ? '（含极限模式 +35% 造价）' : ''
+            }，当前可用 ¥${Math.max(
               0,
               available
-            ).toFixed(2)} 亿元（可切换至规划师或沙盒模式继续施工）`
+            ).toFixed(2)} 亿元（可单向转为沙盒模式继续施工）`
           );
           return false;
         }
@@ -1142,8 +1172,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                 nextMeta[segmentKey(prevId, stationId)] = {
                   alignment: inherited.alignment,
                   designSpeedKmh: inherited.designSpeedKmh,
-                  ...(inherited.status === 'under-construction'
-                    ? { status: 'under-construction' }
+                  ...(inherited.status === 'under-construction' ||
+                  inherited.status === 'ready-to-open'
+                    ? { status: inherited.status }
                     : {}),
                   ...(firstWps.length > 0 ? { waypoints: firstWps } : {}),
                   ...(segStamp
@@ -1153,8 +1184,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                 nextMeta[segmentKey(stationId, nextId)] = {
                   alignment: inherited.alignment,
                   designSpeedKmh: inherited.designSpeedKmh,
-                  ...(inherited.status === 'under-construction'
-                    ? { status: 'under-construction' }
+                  ...(inherited.status === 'under-construction' ||
+                  inherited.status === 'ready-to-open'
+                    ? { status: inherited.status }
                     : {}),
                   ...(secondWps.length > 0 ? { waypoints: secondWps } : {}),
                   ...(segStamp2
@@ -1176,6 +1208,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
               nextMeta[segmentKey(baseSingle[0], baseSingle[1])] = {
                 alignment: 'underground',
                 designSpeedKmh: 80,
+                status: 'ready-to-open',
                 buildIndex: firstSegStamp.buildIndex,
                 builtAt: firstSegStamp.builtAt,
               };
@@ -1196,6 +1229,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             nextMeta[segmentKey(prevLast, stationId)] = {
               alignment: 'underground',
               designSpeedKmh: 80,
+              status: 'ready-to-open',
               ...(segStamp
                 ? { buildIndex: segStamp.buildIndex, builtAt: segStamp.builtAt }
                 : {}),
@@ -1600,7 +1634,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       }
 
       const effectiveInstantBuild =
-        economyModeRef.current !== 'business' &&
+        !isBudgetConstrainedMode(economyModeRef.current) &&
         Boolean(routeOpts?.instantBuild ?? instantBuildRef.current);
       const isManualReserved = defaultStatus === 'under-construction';
       const startsTimedConstruction =
@@ -1656,7 +1690,10 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
                   constructionStartTotalMinute: startTotalMinute,
                   constructionDurationMinutes: segDetail.constructionDurationMinutes,
                 }
-              : {}),
+              : {
+                  // 嚴禁建好一段就自動開通：即使瞬間完工，也預設進入「完工待開通」等待玩家手動開通
+                  status: 'ready-to-open',
+                }),
           };
           return syncLineWithSections(line, nextSections, nextMeta);
         });
@@ -2347,14 +2384,17 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   );
 
   /**
-   * 一键切换整段区段的运营状态（正式运营 <-> 在建/预留）
+   * 一键切换整段区段的运营状态（正式运营 <-> 待开通/在建）
+   * 若某个区间属于「尚未手动开通的分段开通区间」，严禁在此绕过整段验收直接开通。
    */
   const setSectionOperationStatus = useCallback(
     (
       lineId: string,
       sectionIndex: number,
-      status: SegmentOperationStatus
+      status: SegmentOperationStatus,
+      opts?: { onlyReady?: boolean }
     ) => {
+      let skippedLocked = 0;
       setLines((prev) =>
         prev.map((line) => {
           if (line.id !== lineId) return line;
@@ -2366,13 +2406,30 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             const fromId = targetSec[i];
             const toId = targetSec[i + 1];
             const existing = resolveOrientedSegmentMeta(nextMeta, fromId, toId);
+            if (status === 'operational') {
+              const lockCheck = canOpenSegmentIndividually(line, fromId, toId);
+              if (!lockCheck.allowed) {
+                skippedLocked += 1;
+                continue;
+              }
+            }
+            if (
+              opts?.onlyReady &&
+              status === 'operational' &&
+              existing.status !== 'ready-to-open'
+            ) {
+              continue;
+            }
             delete nextMeta[segmentKey(toId, fromId)];
             const updated: SegmentMeta = {
               ...existing,
               status,
             };
             if (updated.status === 'operational') {
-              if (existing.status === 'under-construction') {
+              if (
+                existing.status === 'under-construction' ||
+                existing.status === 'ready-to-open'
+              ) {
                 const openStamp = nextBuildStamp();
                 updated.openedBuildIndex = openStamp.buildIndex;
                 updated.openedAt = openStamp.builtAt;
@@ -2392,6 +2449,192 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           };
         })
       );
+      if (status === 'operational' && skippedLocked > 0) {
+        setBudgetAlert(
+          `有 ${skippedLocked} 个区间属于尚未开通的「分段开通区间」，须待该整段全部完工后手动确认开通`
+        );
+      }
+    },
+    [nextBuildStamp]
+  );
+
+  /**
+   * 玩家主动划定「分段开通区间」（包含多个连续车站与中间所有轨道）。
+   * 若范围内已有站点或轨道，会自动将未开通区间维持在「待开通/在建」，绝不自动开通。
+   */
+  const createOpeningPhase = useCallback(
+    (
+      lineId: string,
+      sectionIndex: number,
+      startStationId: string,
+      endStationId: string,
+      customName?: string
+    ): { ok: boolean; reason?: string; phaseId?: string } => {
+      const targetLine = linesRef.current.find((l) => l.id === lineId);
+      if (!targetLine) return { ok: false, reason: '找不到指定线路' };
+      const sections = getLineSections(targetLine);
+      const sec = sections[sectionIndex];
+      if (!sec || sec.length < 2) {
+        return { ok: false, reason: '指定区段无效或不足 2 座车站' };
+      }
+      const idxA = sec.indexOf(startStationId);
+      const idxB = sec.indexOf(endStationId);
+      if (idxA < 0 || idxB < 0 || idxA === idxB) {
+        return { ok: false, reason: '请选择两座不同的连续车站作为起终点' };
+      }
+      const lo = Math.min(idxA, idxB);
+      const hi = Math.max(idxA, idxB);
+      const slice = sec.slice(lo, hi + 1);
+      if (slice.length < 2) {
+        return { ok: false, reason: '分段开通区间至少须包含 2 座车站' };
+      }
+
+      // 防止与已存在的未开通分段区间重叠，避免歧义锁定
+      const slicePairs = new Set<string>();
+      for (let i = 0; i < slice.length - 1; i += 1) {
+        slicePairs.add(`${slice[i]}|${slice[i + 1]}`);
+        slicePairs.add(`${slice[i + 1]}|${slice[i]}`);
+      }
+      const existingPhases = targetLine.openingPhases ?? [];
+      for (const ep of existingPhases) {
+        if (ep.opened) continue;
+        for (let i = 0; i < ep.stationIds.length - 1; i += 1) {
+          if (slicePairs.has(`${ep.stationIds[i]}|${ep.stationIds[i + 1]}`)) {
+            return {
+              ok: false,
+              reason: `所选范围与未开通区间「${ep.name}」重叠，请先调整范围或移除旧区间`,
+            };
+          }
+        }
+      }
+
+      const stStartName = stationsRef.current[slice[0]]?.name ?? slice[0];
+      const stEndName =
+        stationsRef.current[slice[slice.length - 1]]?.name ??
+        slice[slice.length - 1];
+      const phaseId = `phase-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      const name =
+        customName?.trim() || `${stStartName}—${stEndName}（${slice.length}站）`;
+      const newPhase: OpeningPhase = {
+        id: phaseId,
+        name: name.slice(0, 40),
+        sectionIndex,
+        stationIds: slice,
+        opened: false,
+      };
+
+      setLines((prev) =>
+        prev.map((line) => {
+          if (line.id !== lineId) return line;
+          const nextMeta = { ...line.segmentMeta };
+          // 将该新建未开通分段区间内尚未正式运营或全部区间明确锁定为未开通（在建保持在建，已完工/未指定转为待开通）
+          for (let i = 0; i < slice.length - 1; i += 1) {
+            const fromId = slice[i];
+            const toId = slice[i + 1];
+            const existing = resolveOrientedSegmentMeta(nextMeta, fromId, toId);
+            if (existing.status === 'under-construction') continue;
+            delete nextMeta[segmentKey(toId, fromId)];
+            nextMeta[segmentKey(fromId, toId)] = {
+              ...existing,
+              status: 'ready-to-open',
+            };
+          }
+          return {
+            ...line,
+            segmentMeta: nextMeta,
+            openingPhases: [...(line.openingPhases ?? []), newPhase],
+          };
+        })
+      );
+
+      return { ok: true, phaseId };
+    },
+    []
+  );
+
+  /**
+   * 删除分段开通区间定义（不会自动开通任何未开通轨道）
+   */
+  const deleteOpeningPhase = useCallback((lineId: string, phaseId: string) => {
+    setLines((prev) =>
+      prev.map((line) => {
+        if (line.id !== lineId) return line;
+        const nextPhases = (line.openingPhases ?? []).filter(
+          (p) => p.id !== phaseId
+        );
+        return {
+          ...line,
+          openingPhases: nextPhases.length > 0 ? nextPhases : undefined,
+        };
+      })
+    );
+  }, []);
+
+  /**
+   * 手动确认整段开通：只有当该分段区间内 100% 车站与全部中间轨道均已完工时才允许开通。
+   */
+  const openOpeningPhase = useCallback(
+    (lineId: string, phaseId: string): { ok: boolean; reason?: string } => {
+      const targetLine = linesRef.current.find((l) => l.id === lineId);
+      if (!targetLine) return { ok: false, reason: '找不到指定线路' };
+      const phase = (targetLine.openingPhases ?? []).find(
+        (p) => p.id === phaseId
+      );
+      if (!phase) return { ok: false, reason: '找不到指定分段开通区间' };
+      if (phase.opened) {
+        return { ok: false, reason: `「${phase.name}」已经正式开通运营` };
+      }
+
+      const evalResult = evaluateOpeningPhaseStatus(
+        targetLine,
+        phase,
+        stationsRef.current
+      );
+      if (!evalResult.isReadyToOpen) {
+        const msg =
+          evalResult.missingStations.length > 0 || evalResult.missingSegments > 0
+            ? `「${phase.name}」尚有缺失车站或轨道（缺 ${evalResult.missingSegments} 段），无法提前开通`
+            : `「${phase.name}」尚未整段完工（已完成 ${evalResult.completedSegments}/${evalResult.totalSegments} 段，仍有 ${evalResult.underConstructionSegments} 段施工中），严禁提前开通载客`;
+        setBudgetAlert(msg);
+        return { ok: false, reason: msg };
+      }
+
+      const openStamp = nextBuildStamp();
+      setLines((prev) =>
+        prev.map((line) => {
+          if (line.id !== lineId) return line;
+          const nextMeta = { ...line.segmentMeta };
+          for (let i = 0; i < phase.stationIds.length - 1; i += 1) {
+            const fromId = phase.stationIds[i];
+            const toId = phase.stationIds[i + 1];
+            const existing = resolveOrientedSegmentMeta(nextMeta, fromId, toId);
+            delete nextMeta[segmentKey(toId, fromId)];
+            const updated: SegmentMeta = {
+              ...existing,
+              openedBuildIndex: existing.openedBuildIndex ?? openStamp.buildIndex,
+              openedAt: existing.openedAt ?? openStamp.builtAt,
+            };
+            delete updated.status;
+            delete updated.constructionStartTotalMinute;
+            delete updated.constructionDurationMinutes;
+            nextMeta[segmentKey(fromId, toId)] = updated;
+          }
+          const nextPhases = (line.openingPhases ?? []).map((p) =>
+            p.id === phaseId
+              ? { ...p, opened: true, openedAt: openStamp.builtAt }
+              : p
+          );
+          return {
+            ...line,
+            segmentMeta: nextMeta,
+            openingPhases: nextPhases,
+          };
+        })
+      );
+
+      return { ok: true };
     },
     [nextBuildStamp]
   );
@@ -2548,15 +2791,20 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
   );
 
   const updateStation = useCallback(
-    (stationId: string, patch: Partial<MetroStation>) => {
+    (
+      stationId: string,
+      patch: Partial<MetroStation>,
+      opts?: { skipConstructionCharge?: boolean }
+    ) => {
       const currentSnap = stationsRef.current[stationId];
       if (!currentSnap) return;
 
       if (
-        patch.alignment !== undefined ||
-        patch.platformType !== undefined ||
-        patch.platformLengthCars !== undefined ||
-        patch.transferType !== undefined
+        !opts?.skipConstructionCharge &&
+        (patch.alignment !== undefined ||
+          patch.platformType !== undefined ||
+          patch.platformLengthCars !== undefined ||
+          patch.transferType !== undefined)
       ) {
         const formationLimit = realismRef.current.formationPlatformLimit;
         const areaContext = {
@@ -2788,6 +3036,20 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     ) => {
       const key = segmentKey(fromId, toId);
       const revKey = segmentKey(toId, fromId);
+      if (patch.status === 'operational') {
+        const targetLineForPhase = linesRef.current.find((l) => l.id === lineId);
+        const lockCheck = canOpenSegmentIndividually(
+          targetLineForPhase,
+          fromId,
+          toId
+        );
+        if (!lockCheck.allowed && lockCheck.phase) {
+          setBudgetAlert(
+            `此区间属于分段开通区间「${lockCheck.phase.name}」，整段未全部完工前禁止单段开通，请于整段完工后手动确认开通`
+          );
+          return;
+        }
+      }
       if (
         patch.alignment !== undefined ||
         patch.waypoints !== undefined ||
@@ -2893,12 +3155,21 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             delete merged.waypoints;
           }
           if (merged.status === 'operational') {
+            if (
+              prevMeta.status === 'under-construction' ||
+              prevMeta.status === 'ready-to-open'
+            ) {
+              const openStamp = nextBuildStamp();
+              merged.openedBuildIndex = openStamp.buildIndex;
+              merged.openedAt = openStamp.builtAt;
+            }
             delete merged.status;
             delete merged.constructionStartTotalMinute;
             delete merged.constructionDurationMinutes;
           } else if (
-            patch.status === 'under-construction' &&
-            patch.constructionDurationMinutes === undefined
+            merged.status === 'ready-to-open' ||
+            (patch.status === 'under-construction' &&
+              patch.constructionDurationMinutes === undefined)
           ) {
             delete merged.constructionStartTotalMinute;
             delete merged.constructionDurationMinutes;
@@ -2923,7 +3194,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
 
   const grantFundsYi = useCallback((amountYi: number) => {
     if (!Number.isFinite(amountYi) || amountYi <= 0) return;
-    if (economyModeRef.current !== 'business') return;
+    if (!isBudgetConstrainedMode(economyModeRef.current)) return;
     const nextFunds = fundsYiRef.current + amountYi;
     fundsYiRef.current = nextFunds;
     setFundsYi(nextFunds);
@@ -3009,10 +3280,25 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     });
   }, []);
 
-  const resetEconomyLedger = useCallback(() => {
+  const syncRuntimeFinanceSignals = useCallback(
+    (signals: { avgSegmentWear: number; punctualityScore: number }) => {
+      const nextWear = Math.round(signals.avgSegmentWear * 10) / 10;
+      const nextPunct = Math.round(signals.punctualityScore);
+      setRuntimeFinanceSignals((prev) =>
+        Math.abs(prev.avgSegmentWear - nextWear) < 0.2 &&
+        prev.punctualityScore === nextPunct
+          ? prev
+          : { avgSegmentWear: nextWear, punctualityScore: nextPunct }
+      );
+    },
+    []
+  );
+
+  const resetEconomyLedger = useCallback((modeOverride?: EconomyMode) => {
+    const startFunds = getInitialFundsForMode(modeOverride ?? economyModeRef.current);
     todAccumMinsRef.current = 0;
-    fundsYiRef.current = INITIAL_BUSINESS_FUNDS_YI;
-    setFundsYi(INITIAL_BUSINESS_FUNDS_YI);
+    fundsYiRef.current = startFunds;
+    setFundsYi(startFunds);
     setConstructionLedger([]);
     setBudgetAlert(null);
   }, []);
@@ -3047,12 +3333,23 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       const preset = CITY_PRESETS[opts.cityPreset];
       const useBlank = Boolean(opts.blankCanvas || nextCustom);
 
+      const nextRealism: RealismConfig =
+        opts.economyMode === 'extreme'
+          ? {
+              waterCrossingPenalty: true,
+              peakTideFlow: true,
+              formationPlatformLimit: true,
+              todGrowthEnabled: true,
+              powerGridPenalty: true,
+            }
+          : opts.realism;
+
       setCityPreset(opts.cityPreset);
       setCustomCity(nextCustom);
-      setEconomyMode(opts.economyMode);
+      setEconomyModeRaw(opts.economyMode);
       economyModeRef.current = opts.economyMode;
-      setRealism(opts.realism);
-      realismRef.current = opts.realism;
+      setRealism(nextRealism);
+      realismRef.current = nextRealism;
 
       if (useBlank) {
         setStations({});
@@ -3069,7 +3366,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       }
       setSelection(null);
       setTodSimDay(1);
-      resetEconomyLedger();
+      resetEconomyLedger(opts.economyMode);
       setNetworkEpoch((n) => n + 1);
     },
     [resetEconomyLedger]
@@ -3152,14 +3449,26 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         realism,
         depots,
         runtimeFaults,
-        substations
+        substations,
+        economyMode,
+        {
+          powerReport: powerGridReport,
+          avgSegmentWear: runtimeFinanceSignals.avgSegmentWear,
+          punctualityScore: runtimeFinanceSignals.punctualityScore,
+          currentFundsYi: fundsYi,
+        }
       ),
     [
       depots,
+      economyMode,
+      fundsYi,
       lines,
       odEvaluation,
+      powerGridReport,
       realism,
       runtimeFaults,
+      runtimeFinanceSignals.avgSegmentWear,
+      runtimeFinanceSignals.punctualityScore,
       stations,
       substations,
     ]
@@ -3199,7 +3508,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
         );
       }
 
-      if (economyModeRef.current === 'business' && totalDeltaYi !== 0) {
+      if (isBudgetConstrainedMode(economyModeRef.current) && totalDeltaYi !== 0) {
         const nextFunds = fundsYiRef.current + totalDeltaYi;
         fundsYiRef.current = nextFunds;
         setFundsYi(nextFunds);
@@ -3292,10 +3601,8 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
             lineChanged = true;
             anyPromoted = true;
             const cleaned: SegmentMeta = { ...meta };
-            const openStamp = nextBuildStamp(simTotalMinute);
-            cleaned.openedBuildIndex = openStamp.buildIndex;
-            cleaned.openedAt = openStamp.builtAt;
-            delete cleaned.status;
+            // 竣工後進入「完工待開通」，嚴禁自動通車載客與提前計收票款
+            cleaned.status = 'ready-to-open';
             delete cleaned.constructionStartTotalMinute;
             delete cleaned.constructionDurationMinutes;
             nextMeta[k] = cleaned;
@@ -3316,7 +3623,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       }
       return completedLabels;
     },
-    [nextBuildStamp]
+    []
   );
 
   const completeAllActiveConstruction = useCallback((): number => {
@@ -3332,11 +3639,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
           ) {
             changed = true;
             count += 1;
-            const cleaned = { ...meta };
-            const openStamp = nextBuildStamp();
-            cleaned.openedBuildIndex = openStamp.buildIndex;
-            cleaned.openedAt = openStamp.builtAt;
-            delete cleaned.status;
+            const cleaned: SegmentMeta = { ...meta };
+            // 瞬間完工亦僅推進至「完工待開通」，由玩家主動決定何時開通
+            cleaned.status = 'ready-to-open';
             delete cleaned.constructionStartTotalMinute;
             delete cleaned.constructionDurationMinutes;
             nextMeta[k] = cleaned;
@@ -3346,7 +3651,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
       })
     );
     return count;
-  }, [nextBuildStamp]);
+  }, []);
 
   const exportBlueprintSnapshot = useCallback((): MetroBlueprintSnapshot => {
     return {
@@ -3394,7 +3699,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     economyModeRef.current = nextMode;
     realismRef.current = nextRealism;
     fundsYiRef.current = nextFunds;
-    setEconomyMode(nextMode);
+    setEconomyModeRaw(nextMode);
     setRealism(nextRealism);
     setFundsYi(nextFunds);
     setConstructionLedger(nextLedger);
@@ -3572,6 +3877,9 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     connectStationsOnLine,
     eraseSegment,
     setSectionOperationStatus,
+    createOpeningPhase,
+    deleteOpeningPhase,
+    openOpeningPhase,
     moveStation,
     updateStation,
     upgradeLineStationsPlatformLength,
@@ -3586,6 +3894,7 @@ export function useMetroStore(extensionHooks?: MetroExtensionHooks) {
     spendOperationFundsYi,
     runtimeFaults,
     syncRuntimeFaults,
+    syncRuntimeFinanceSignals,
     networkEpoch,
     resetToStarter,
     clearNetwork,

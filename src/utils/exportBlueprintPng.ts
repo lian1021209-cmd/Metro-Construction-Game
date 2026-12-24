@@ -17,7 +17,7 @@ import { sampleSegmentCurve } from './geometry';
 import {
   getLineSections,
   getLineUniqueStationIds,
-  isSegmentOperational,
+  isSegmentEffectivelyOperational,
   resolveLineSegmentMeta,
 } from './lineSections';
 
@@ -168,7 +168,12 @@ export async function exportCleanBlueprintPng(params: {
         if (!stA || !stB) continue;
 
         const segMeta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
-        const underConstruction = !isSegmentOperational(segMeta);
+        const underConstruction = !isSegmentEffectivelyOperational(
+          line,
+          segMeta,
+          fromId,
+          toId
+        );
         const align = segMeta.alignment;
         const curveCanvasPts = sampleSegmentCurve(
           stA.position,

@@ -59,6 +59,11 @@ const MODE_OPTIONS: ReadonlyArray<{
   subtitle: string;
 }> = [
   {
+    id: 'extreme',
+    title: '极限模式',
+    subtitle: '资金 ¥24亿、造价 +35%、运维 +40%、无保底补贴，强制全现实度。',
+  },
+  {
     id: 'business',
     title: '硬核经营模式',
     subtitle: '受可用资金与工程造价约束，核算票务收入与运维支出。',
@@ -74,6 +79,14 @@ const MODE_OPTIONS: ReadonlyArray<{
     subtitle: '无限资金纯粹造线，关闭过载扣分与评分压力限制。',
   },
 ];
+
+const FULL_REALISM: RealismConfig = {
+  waterCrossingPenalty: true,
+  peakTideFlow: true,
+  formationPlatformLimit: true,
+  todGrowthEnabled: true,
+  powerGridPenalty: true,
+};
 
 const REALISM_TOGGLES: ReadonlyArray<{
   key: keyof RealismConfig;
@@ -441,17 +454,24 @@ export const StartScreen: React.FC<StartScreenProps> = ({
               游玩模式
             </h3>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {MODE_OPTIONS.map((opt) => {
                 const active = selectedMode === opt.id;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setSelectedMode(opt.id)}
+                    onClick={() => {
+                      setSelectedMode(opt.id);
+                      if (opt.id === 'extreme') {
+                        setRealism({ ...FULL_REALISM });
+                      }
+                    }}
                     className={`flex flex-col rounded-xl border p-3 text-left transition-all cursor-pointer ${
                       active
-                        ? opt.id === 'sandbox'
+                        ? opt.id === 'extreme'
+                          ? 'border-rose-500/85 bg-rose-50/90 dark:border-rose-400/75 dark:bg-rose-500/20'
+                          : opt.id === 'sandbox'
                           ? 'border-amber-500/80 bg-amber-50/85 dark:border-amber-400/70 dark:bg-amber-500/20'
                           : opt.id === 'planner'
                           ? 'border-emerald-500/80 bg-emerald-50/85 dark:border-emerald-400/70 dark:bg-emerald-500/20'
@@ -459,7 +479,13 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                         : 'border-slate-900/[0.07] bg-white/75 hover:border-slate-300 hover:bg-white dark:border-white/10 dark:bg-white/[0.05] dark:hover:border-white/25 dark:hover:bg-white/10'
                     }`}
                   >
-                    <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                    <span
+                      className={`text-xs font-semibold ${
+                        opt.id === 'extreme'
+                          ? 'text-rose-700 dark:text-rose-300'
+                          : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
                       {opt.title}
                     </span>
                     <span className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-300">
@@ -470,39 +496,44 @@ export const StartScreen: React.FC<StartScreenProps> = ({
               })}
             </div>
 
+            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              开局后所有模式均已锁定：仅可单向转为沙盒模式，沙盒模式无法改回其他模式。
+            </p>
+
             <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold tracking-wide text-slate-700 dark:text-slate-300">
                   现实度开关
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setRealism({
-                      waterCrossingPenalty: true,
-                      peakTideFlow: true,
-                      formationPlatformLimit: true,
-                      todGrowthEnabled: true,
-                      powerGridPenalty: true,
-                    })
-                  }
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-sky-700 cursor-pointer dark:text-slate-400 dark:hover:text-sky-300"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>恢复拟真默认</span>
-                </button>
+                {selectedMode === 'extreme' ? (
+                  <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    极限模式强制全开
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setRealism({ ...FULL_REALISM })}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-sky-700 cursor-pointer dark:text-slate-400 dark:hover:text-sky-300"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>恢复拟真默认</span>
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {REALISM_TOGGLES.map((item) => {
-                  const enabled = realism[item.key];
+                  const isExtremeLocked = selectedMode === 'extreme';
+                  const enabled = isExtremeLocked ? true : realism[item.key];
                   return (
                     <label
                       key={item.key}
-                      className={`flex items-start justify-between gap-2.5 rounded-xl border p-2.5 transition-colors cursor-pointer select-none ${
-                        enabled
-                          ? 'border-sky-200/80 bg-white/90 dark:border-sky-400/40 dark:bg-white/[0.07]'
-                          : 'border-slate-900/[0.06] bg-slate-50/70 opacity-75 dark:border-white/10 dark:bg-white/[0.03]'
+                      className={`flex items-start justify-between gap-2.5 rounded-xl border p-2.5 transition-colors select-none ${
+                        isExtremeLocked
+                          ? 'border-rose-200/80 bg-rose-50/40 opacity-85 cursor-not-allowed dark:border-rose-400/30 dark:bg-rose-500/10'
+                          : enabled
+                          ? 'border-sky-200/80 bg-white/90 cursor-pointer dark:border-sky-400/40 dark:bg-white/[0.07]'
+                          : 'border-slate-900/[0.06] bg-slate-50/70 opacity-75 cursor-pointer dark:border-white/10 dark:bg-white/[0.03]'
                       }`}
                     >
                       <div className="min-w-0">
@@ -516,8 +547,15 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                       <input
                         type="checkbox"
                         checked={enabled}
-                        onChange={() => toggleRealism(item.key)}
-                        className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0 cursor-pointer"
+                        disabled={isExtremeLocked}
+                        onChange={() => {
+                          if (!isExtremeLocked) toggleRealism(item.key);
+                        }}
+                        className={`mt-0.5 h-4 w-4 shrink-0 ${
+                          isExtremeLocked
+                            ? 'accent-rose-600 cursor-not-allowed'
+                            : 'accent-sky-600 cursor-pointer'
+                        }`}
                       />
                     </label>
                   );
@@ -545,7 +583,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                   cityPreset: selectedPreset,
                   customCity: selectedCustomCity,
                   economyMode: selectedMode,
-                  realism,
+                  realism: selectedMode === 'extreme' ? { ...FULL_REALISM } : realism,
                   blankCanvas: true,
                 })
               }
@@ -561,7 +599,7 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                   cityPreset: selectedPreset,
                   customCity: selectedCustomCity,
                   economyMode: selectedMode,
-                  realism,
+                  realism: selectedMode === 'extreme' ? { ...FULL_REALISM } : realism,
                   blankCanvas: Boolean(selectedCustomCity),
                 })
               }

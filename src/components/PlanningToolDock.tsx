@@ -26,6 +26,7 @@ import type {
   TrackAlignmentType,
   TrackRenderMode,
 } from '../types/metro';
+import { isBudgetConstrainedMode } from '../utils/economicsEngine';
 import {
   getLineSections,
   getLineUniqueStationIds,
@@ -337,7 +338,7 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              {economyMode !== 'business' && instantBuild ? '即刻开通' : '按期施工'}
+              {!isBudgetConstrainedMode(economyMode) && instantBuild ? '完工待开' : '按期施工'}
             </button>
             <button
               type="button"
@@ -352,15 +353,15 @@ export const PlanningToolDock: React.FC<PlanningToolDockProps> = ({
             </button>
           </div>
 
-          {economyMode !== 'business' && onToggleInstantBuild && (
+          {!isBudgetConstrainedMode(economyMode) && onToggleInstantBuild && (
             <button
               type="button"
               onClick={onToggleInstantBuild}
               aria-pressed={instantBuild}
-              title="切换无需等待施工工期，画笔连线即刻通车"
+              title="跳过施工工期（完工后仍须手动选择区间开通运营）"
               className={`h-6 rounded-full px-2.5 text-[10px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 instantBuild
-                  ? 'bg-emerald-600 text-white shadow-xs hover:bg-emerald-500'
+                  ? 'bg-sky-600 text-white shadow-xs hover:bg-sky-500'
                   : 'border border-slate-900/[0.1] bg-white/80 text-slate-700 hover:bg-white'
               }`}
             >

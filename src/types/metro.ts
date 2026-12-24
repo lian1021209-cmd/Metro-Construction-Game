@@ -340,6 +340,19 @@ export interface StationInteriorMetrics {
   tvmCount?: number;
   serviceDeskCount?: number;
   signageCount?: number;
+  adBoxCount?: number;
+  equipRoomCount?: number;
+  hydrantCount?: number;
+  /** 人流瓶頸與品質下游指標 */
+  entryThroughputPerMin?: number;
+  verticalFlowFactor?: number;
+  wayfindingScore?: number;
+  facilityQualityScore?: number;
+  estimatedDailyPowerMw?: number;
+  estimatedDailyNonFareWan?: number;
+  estimatedDailyStaffWan?: number;
+  estimatedFareLeakageRate?: number;
+  estimatedRetentionRate?: number;
   /** 山地工程量測算（挖方／填方／擋土牆／橋墩／最大坡度／深埋出口） */
   cutVolumeM3?: number;
   fillVolumeM3?: number;
@@ -367,7 +380,10 @@ export interface StationInteriorMetrics {
   commitPayload?: StationCommitPayload;
 }
 
-export type SegmentOperationStatus = 'operational' | 'under-construction';
+export type SegmentOperationStatus =
+  | 'operational'
+  | 'under-construction'
+  | 'ready-to-open';
 
 export interface SegmentMeta {
   /** 区间敷设方式 */
@@ -461,6 +477,19 @@ export interface MetroSubstation {
   builtAt?: number;
 }
 
+/** 玩家劃定的「分段開通區間」：涵蓋多個連續車站與中間軌道，整段完工並手動確認後才正式營運 */
+export interface OpeningPhase {
+  id: string;
+  name: string;
+  sectionIndex: number;
+  /** 連續車站 ID 序列（至少 2 站，按區段順序排列） */
+  stationIds: string[];
+  /** 是否已由玩家手動確認整段開通營運 */
+  opened?: boolean;
+  /** 手動確認開通時的遊戲總分鐘數 */
+  openedAt?: number;
+}
+
 export interface MetroLine {
   id: string;
   name: string;
@@ -471,13 +500,15 @@ export interface MetroLine {
   sections?: string[][];
   /** 每个区间的附加属性，键格式为 `${fromStationId}->${toStationId}` */
   segmentMeta: Record<string, SegmentMeta>;
+  /** 玩家劃定的分段開通區間清單（未開通前禁止單站/單段提前載客與計收） */
+  openingPhases?: OpeningPhase[];
   /** 运营参数：行车间隔、配车数、编组及大小交路/大站快车调度 */
   operationPlan?: MetroLineOperationPlan;
 }
 
 export type SimSpeed = 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64;
 
-export type EconomyMode = 'business' | 'planner' | 'sandbox';
+export type EconomyMode = 'extreme' | 'business' | 'planner' | 'sandbox';
 
 export type TrainFormationCode = '4B' | '6B' | '8A';
 

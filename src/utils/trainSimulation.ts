@@ -1000,13 +1000,23 @@ export function computeStationWaitingMetrics(
     const combinedHeadwayMin = 60 / Math.max(1, trainsPerHourSum);
 
     const faultMult = faultedStationPenalty.get(st.id) ?? 1;
+    const throughputCap = st.interiorMetrics?.entryThroughputPerMin;
+    const bottleneckBacklog =
+      typeof throughputCap === 'number' && currentArrivalPerMin > throughputCap
+        ? (currentArrivalPerMin - throughputCap) * Math.max(2, combinedHeadwayMin * 0.9)
+        : 0;
+    const bottleneckPenaltyMult =
+      typeof throughputCap === 'number' && throughputCap < 40
+        ? Math.min(2.1, 40 / Math.max(8, throughputCap))
+        : 1;
     const rawWaiting =
-      currentArrivalPerMin * combinedHeadwayMin * 0.85 * faultMult;
+      (currentArrivalPerMin * combinedHeadwayMin * 0.85 * faultMult + bottleneckBacklog) *
+      bottleneckPenaltyMult;
     const waitingPax = Math.round(rawWaiting);
 
     // 站台舒适候车阈值按独立服务线路数与换乘型态计算
     const distinctLineCount = new Set(timings.map((t) => t.lineId)).size;
-    const comfortCapacity = getStationComfortCapacity(st, distinctLineCount);
+    const comfortCapacity = Math.max(40, getStationComfortCapacity(st, distinctLineCount));
     const crowdingRatio = waitingPax / comfortCapacity;
 
     const status: StationCrowdingStatus =

@@ -50,6 +50,10 @@ import type {
   TerrainPreset,
   TerrainStyle,
 } from '../types/metro';
+import {
+  EXTREME_BUILD_COST_MULT,
+  isBudgetConstrainedMode,
+} from '../utils/economicsEngine';
 import type { TrackTopologyMode, TrainFormationPreset } from '../utils/stationConstants';
 import {
   applyTrackTopologyMode,
@@ -252,8 +256,16 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
     () => Number(Math.max(0, metrics.estimatedBuildCostYi - baselineCostYi).toFixed(2)),
     [metrics.estimatedBuildCostYi, baselineCostYi]
   );
-  const enforceBudget = economyMode === 'business' && !sandboxOverride;
-  const overBudget = enforceBudget && netCostDeltaYi > fundsYi + 0.005;
+  const effectiveCostDeltaYi = useMemo(
+    () =>
+      economyMode === 'extreme'
+        ? Number((netCostDeltaYi * EXTREME_BUILD_COST_MULT).toFixed(2))
+        : netCostDeltaYi,
+    [economyMode, netCostDeltaYi]
+  );
+  const enforceBudget =
+    isBudgetConstrainedMode(economyMode) && (economyMode === 'extreme' || !sandboxOverride);
+  const overBudget = enforceBudget && effectiveCostDeltaYi > fundsYi + 0.005;
 
   const commitLayout = useCallback(
     (updater: (prev: FreeformStationLayout) => FreeformStationLayout) => {
@@ -438,12 +450,20 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
 
   const handleSave = () => {
     if (overBudget) {
-      showToast(`經費不足：擴建需額外 ¥${netCostDeltaYi.toFixed(2)} 億，目前可用 ¥${fundsYi.toFixed(2)} 億`);
+      showToast(`經費不足：擴建需額外 ¥${effectiveCostDeltaYi.toFixed(2)} 億，目前可用 ¥${fundsYi.toFixed(2)} 億`);
       return;
     }
     const normalized = normalizeFreeformExitLabels(layout);
     const finalMetrics = evaluateFreeformStation(normalized, station);
     const inferredPlatform = inferPlatformTypeFromFreeform(finalMetrics);
+    const cp = finalMetrics.commitPayload;
+    const nextPlatformLengthCars: 4 | 6 | 8 =
+      cp?.maxTrainCars === 8 ? 8 : cp?.maxTrainCars === 4 ? 4 : 6;
+    const nextTurnbackType = cp?.hasTurnbackTrack
+      ? 'double-reversing'
+      : cp?.hasScissorsCrossover
+      ? 'single-crossover'
+      : undefined;
     const patch: Partial<MetroStation> = {
       interiorLayout: {
         floors: station.interiorLayout?.floors ?? {},
@@ -452,7 +472,9 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
       },
       interiorMetrics: finalMetrics,
       ...(inferredPlatform ? { platformType: inferredPlatform } : {}),
-      ...(finalMetrics.hasFullPsdCoverage ? { hasPlatformScreenDoors: true } : {}),
+      platformLengthCars: nextPlatformLengthCars,
+      hasPlatformScreenDoors: Boolean(cp?.hasFullPSD ?? finalMetrics.hasFullPsdCoverage),
+      turnbackType: nextTurnbackType,
     };
     const ok = onApply(station.id, patch, finalMetrics, sandboxOverride ? 0 : netCostDeltaYi);
     if (ok) onClose();
@@ -580,6 +602,17 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
                 ? '沙盒無限資金（開）'
                 : `資金 ¥${Math.max(0, fundsYi).toFixed(1)}億`}
             </button>
+          )}
+          {economyMode === 'extreme' && (
+            <span
+              className={`inline-flex h-7 items-center rounded-full border px-2.5 text-[10px] font-semibold whitespace-nowrap ${
+                overBudget
+                  ? 'border-rose-300 bg-rose-50 text-rose-700'
+                  : 'border-rose-200 bg-rose-50/70 text-rose-700'
+              }`}
+            >
+              極限資金 ¥{Math.max(0, fundsYi).toFixed(1)}億
+            </span>
           )}
           <button
             type="button"
@@ -1505,6 +1538,13 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
               { label: '閘機陣列', val: `${metrics.gateCount} 組` },
               { label: '地面出入口', val: `${metrics.exitCount} 口` },
               { label: '屏蔽門覆蓋', val: metrics.hasFullPsdCoverage ? '完整覆蓋' : `${metrics.psdCount} 格` },
+              { label: '廣告燈箱 / TVM / 客服', val: `${metrics.adBoxCount ?? 0} / ${metrics.tvmCount ?? 0} / ${metrics.serviceDeskCount ?? 0}` },
+              { label: '設備室 / 消防栓', val: `${metrics.equipRoomCount ?? 0} / ${metrics.hydrantCount ?? 0}` },
+              { label: '進站瓶頸吞吐', val: `${metrics.entryThroughputPerMin ?? 0} 人/分` },
+              { label: '站務輔助電力', val: `${(metrics.estimatedDailyPowerMw ?? 0).toFixed(2)} MW` },
+              { label: '非票務潛力', val: `¥${(metrics.estimatedDailyNonFareWan ?? 0).toFixed(1)} 萬/日` },
+              { label: '站務人力', val: `¥${(metrics.estimatedDailyStaffWan ?? 0).toFixed(1)} 萬/日` },
+              { label: '漏票 / 留存率', val: `${((metrics.estimatedFareLeakageRate ?? 0) * 100).toFixed(1)}% / ${((metrics.estimatedRetentionRate ?? 1) * 100).toFixed(0)}%` },
             ].map((row) => (
               <div key={row.label} className="flex items-center justify-between text-slate-600">
                 <span>{row.label}</span>

@@ -61,7 +61,8 @@ import {
   getLineSections,
   getLineUniqueStationIds,
   isSectionLoop,
-  isSegmentOperational,
+  isSegmentBlockedByUnopenedPhase,
+  isSegmentEffectivelyOperational,
   isStationOperationalOnLine,
 } from '../utils/lineSections';
 import {
@@ -78,6 +79,7 @@ import {
   applyOsmThemeToMapLibre,
   getOsmBackgroundColor,
   loadTerrainFirstOsmStyle,
+  markOsmThemeApplied,
 } from '../utils/osmVectorStyle';
 import type { AppThemeId } from '../utils/themeRegistry';
 import {
@@ -2239,7 +2241,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             fromId,
             toId
           );
-          const underConstruction = !isSegmentOperational(segMeta);
+          const underConstruction = !isSegmentEffectivelyOperational(
+            line,
+            segMeta,
+            fromId,
+            toId
+          );
           const dragWp = draggingWaypointRef.current;
           const activeWaypoints =
             dragWp &&
@@ -2379,20 +2386,22 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             toId
           );
 
+          const isReadyToOpen = segMeta.status === 'ready-to-open';
           const isTimedConstruction =
             underConstruction &&
+            !isReadyToOpen &&
             typeof segMeta.constructionStartTotalMinute === 'number' &&
             typeof segMeta.constructionDurationMinutes === 'number' &&
             segMeta.constructionDurationMinutes > 0;
 
-          // 施工围挡外框视觉回馈
+          // 施工围挡 / 待开通外框视觉回馈
           if (underConstruction) {
             L.polyline(pts, {
               pane: 'metro-lines-pane',
-              color: isTimedConstruction ? '#f59e0b' : '#94a3b8',
+              color: isReadyToOpen ? '#0ea5e9' : isTimedConstruction ? '#f59e0b' : '#94a3b8',
               weight: baseWeight + 4,
-              opacity: 0.42,
-              dashArray: '6 5',
+              opacity: isReadyToOpen ? 0.5 : 0.42,
+              dashArray: isReadyToOpen ? '5 4' : '6 5',
               lineCap: 'round',
               lineJoin: 'round',
               interactive: false,
@@ -2491,11 +2500,16 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
                   )
                 )
               : null;
-            const badgeText = pct !== null ? `围挡施工 ${pct}%` : '预留规划';
-            const badgeStyle =
-              pct !== null
-                ? 'background:rgba(255,251,235,0.95);border:1px solid rgba(245,158,11,0.65);color:#92400e;'
-                : 'background:rgba(248,250,252,0.92);border:1px dashed rgba(148,163,184,0.8);color:#475569;';
+            const badgeText = isReadyToOpen
+              ? '完工待开通'
+              : pct !== null
+              ? `围挡施工 ${pct}%`
+              : '预留规划';
+            const badgeStyle = isReadyToOpen
+              ? 'background:rgba(240,249,255,0.96);border:1px solid rgba(14,165,233,0.75);color:#0369a1;'
+              : pct !== null
+              ? 'background:rgba(255,251,235,0.95);border:1px solid rgba(245,158,11,0.65);color:#92400e;'
+              : 'background:rgba(248,250,252,0.92);border:1px dashed rgba(148,163,184,0.8);color:#475569;';
             const progressBadge = L.marker(convertDisplay(midGeo), {
               pane: 'metro-handles-pane',
               icon: L.divIcon({
@@ -3360,7 +3374,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             fromId,
             toId
           );
-          const underConstruction = !isSegmentOperational(segMeta);
+          const underConstruction = !isSegmentEffectivelyOperational(
+            line,
+            segMeta,
+            fromId,
+            toId
+          );
           const segFault = findActiveFaultOnSpan(
             curFaults,
             line.id,
@@ -3403,7 +3422,14 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
                 : 'rgba(217,119,6,0.94)'
             };color:#ffffff;border:1.5px solid #ffffff;box-shadow:0 2px 5px rgba(15,23,42,0.28);font-size:10px;font-weight:700;white-space:nowrap;cursor:pointer;">${faultLabel}</div>`;
           } else {
+            const isReadyToOpen = segMeta.status === 'ready-to-open';
+            const isPhaseLocked = isSegmentBlockedByUnopenedPhase(
+              line,
+              fromId,
+              toId
+            );
             const isTimedConstruction =
+              !isReadyToOpen &&
               typeof segMeta.constructionStartTotalMinute === 'number' &&
               typeof segMeta.constructionDurationMinutes === 'number' &&
               segMeta.constructionDurationMinutes > 0;
@@ -3421,11 +3447,24 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
                   )
                 )
               : null;
-            const badgeText = pct !== null ? `围挡施工 ${pct}%` : '预留规划';
-            const badgeStyle =
-              pct !== null
-                ? 'background:rgba(255,251,235,0.95);border:1px solid rgba(245,158,11,0.65);color:#92400e;'
-                : 'background:rgba(248,250,252,0.92);border:1px dashed rgba(148,163,184,0.8);color:#475569;';
+            const badgeText = isPhaseLocked && isReadyToOpen
+              ? '分段锁定待开'
+              : isPhaseLocked && pct !== null
+              ? `分段施工 ${pct}%`
+              : isPhaseLocked
+              ? '分段未开通'
+              : isReadyToOpen
+              ? '完工待开通'
+              : pct !== null
+              ? `围挡施工 ${pct}%`
+              : '预留规划';
+            const badgeStyle = isPhaseLocked
+              ? 'background:rgba(238,242,255,0.96);border:1px solid rgba(99,102,241,0.72);color:#3730a3;'
+              : isReadyToOpen
+              ? 'background:rgba(240,249,255,0.96);border:1px solid rgba(14,165,233,0.75);color:#0369a1;'
+              : pct !== null
+              ? 'background:rgba(255,251,235,0.95);border:1px solid rgba(245,158,11,0.65);color:#92400e;'
+              : 'background:rgba(248,250,252,0.92);border:1px dashed rgba(148,163,184,0.8);color:#475569;';
             el.innerHTML = `<div style="display:inline-flex;align-items:center;justify-content:center;padding:1px 6px;border-radius:9999px;${badgeStyle}box-shadow:0 1px 3px rgba(15,23,42,0.12);font-size:9.5px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;">${badgeText}</div>`;
           }
 
@@ -3896,9 +3935,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     void (async () => {
       try {
+        const initialTheme = latestRef.current.themeId;
         const style = tileUrl
-          ? await loadTerrainFirstOsmStyle(latestRef.current.themeId)
-          : createOfflineWhiteStyle(getOsmBackgroundColor(latestRef.current.themeId));
+          ? await loadTerrainFirstOsmStyle(initialTheme)
+          : createOfflineWhiteStyle(getOsmBackgroundColor(initialTheme));
         if (cancelled || !mlContainerRef.current || !mapRef.current) return;
 
         const is25dNow = latestRef.current.cameraDimension === '2.5d';
@@ -3944,7 +3984,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           setTileSlowFallback(false);
           buildingSourceRef.current = detectBuildingSourceInfo(mlMap.getStyle());
           ensure25dMetroSourcesAndLayers(mlMap);
-          applyOsmThemeToMapLibre(mlMap, latestRef.current.themeId);
+          markOsmThemeApplied(mlMap, initialTheme);
+          if (latestRef.current.themeId !== initialTheme) {
+            applyOsmThemeToMapLibre(mlMap, latestRef.current.themeId);
+          }
           const active25d = latestRef.current.cameraDimension === '2.5d';
           set25dLayersVisibility(mlMap, active25d);
           mlMap.resize();

@@ -34,6 +34,8 @@ import {
 import {
   type DailyFinanceReport,
   estimateNetworkNightMaintenanceCostYi,
+  isBudgetConstrainedMode,
+  isExtremeMode,
 } from '../utils/economicsEngine';
 import {
   type NetworkOdEvaluation,
@@ -490,10 +492,9 @@ export function useCityMissions({
       }));
 
       const firstTitle = newlyCompleted[0].mission.title;
-      const rewardText =
-        economyModeRef.current === 'business'
-          ? `专款奖励 +¥${addFunds.toFixed(2)} 亿元 · 城市声望 +${addRep}`
-          : `运营评分 +${addScore} · 城市声望 +${addRep}`;
+      const rewardText = isBudgetConstrainedMode(economyModeRef.current)
+        ? `专款奖励 +¥${addFunds.toFixed(2)} 亿元 · 城市声望 +${addRep}`
+        : `运营评分 +${addScore} · 城市声望 +${addRep}`;
       pushNotice(
         'success',
         newlyCompleted.length > 1
@@ -657,7 +658,7 @@ export function useCityMissions({
           const nextRidership =
             prevTrack.accumulatedRidership + df.dailyRidership;
           const nextRevenue =
-            prevTrack.accumulatedRevenueWan + df.dailyTicketRevenueWan;
+            prevTrack.accumulatedRevenueWan + (df.dailyTotalRevenueWan ?? df.dailyTicketRevenueWan);
           const nextExpense =
             prevTrack.accumulatedExpenseWan + df.dailyTotalExpenseWan;
           const bestStationName =
@@ -791,26 +792,30 @@ export function useCityMissions({
               evt.overloadedMinutes += activeMinuteStep;
             }
 
+            const extremeNow = isExtremeMode(economyModeRef.current);
+            const overloadLimitMin = extremeNow ? 30 : 45;
+            const scoreDrop = extremeNow ? 10 : 6;
+            const repDrop = extremeNow ? 8 : 5;
             if (
               economyModeRef.current !== 'sandbox' &&
-              evt.overloadedMinutes >= 45 &&
+              evt.overloadedMinutes >= overloadLimitMin &&
               !evt.severePenaltyApplied
             ) {
               evt.severePenaltyApplied = true;
-              next.operationScore = Math.max(0, next.operationScore - 6);
+              next.operationScore = Math.max(0, next.operationScore - scoreDrop);
               next.cityReputation = Math.max(
                 0,
-                (next.cityReputation ?? 78) - 5
+                (next.cityReputation ?? 78) - repDrop
               );
               pendingNotice = {
                 tone: 'danger',
-                text: `「${evt.stationName}」站台长期严重超载！运营评分 -6 · 城市声望 -5，请加密发车、加开小交路或启用快车`,
+                text: `「${evt.stationName}」站台长期严重超载！运营评分 -${scoreDrop} · 城市声望 -${repDrop}，请加密发车、加开小交路或启用快车`,
               };
             }
 
             const elapsed = displayTotalMinute - evt.startedTotalMinute;
             if (elapsed >= evt.durationMinutes) {
-              if (evt.overloadedMinutes < 45) {
+              if (evt.overloadedMinutes < overloadLimitMin) {
                 pendingBonusYi = evt.bonusYi;
                 next.operationScore = Math.min(
                   100,
@@ -874,12 +879,13 @@ export function useCityMissions({
 
     // 3. 区间轨道磨耗推进 + 随机设备故障触发与超时自动恢复
     if (activeMinuteStep > 0 && !periodInfo.isMaintenanceWindow) {
+      const extremeNow = isExtremeMode(economyModeRef.current);
       const nextWearMap = stepSegmentWearMap(
         segmentWearRef.current,
         linesRef.current,
         stationsRef.current,
         odEvalRef.current,
-        activeMinuteStep / 1440
+        (activeMinuteStep / 1440) * (extremeNow ? 1.45 : 1)
       );
       segmentWearRef.current = nextWearMap;
       setSegmentWear(nextWearMap);
@@ -901,7 +907,7 @@ export function useCityMissions({
 
       if (
         economyModeRef.current !== 'sandbox' &&
-        remainingFaults.length < 2 &&
+        remainingFaults.length < (extremeNow ? 3 : 2) &&
         displayTotalMinute >= nextFaultTriggerRef.current
       ) {
         const newFault = pickRandomSegmentFault(
@@ -914,7 +920,8 @@ export function useCityMissions({
         );
         if (newFault) {
           remainingFaults = [...remainingFaults, newFault];
-          const cooldown = 780 + Math.floor(Math.random() * 540);
+          const baseCooldown = 780 + Math.floor(Math.random() * 540);
+          const cooldown = extremeNow ? Math.round(baseCooldown * 0.6) : baseCooldown;
           nextFaultTriggerRef.current = displayTotalMinute + cooldown;
           setNextFaultTriggerTotalMinute(displayTotalMinute + cooldown);
           pendingNotice = {
@@ -1116,7 +1123,8 @@ export function useCityMissions({
     const annualRidership =
       annualTracker.accumulatedRidership + dailyFinance.dailyRidership;
     const annualRevenueWan =
-      annualTracker.accumulatedRevenueWan + dailyFinance.dailyTicketRevenueWan;
+      annualTracker.accumulatedRevenueWan +
+      (dailyFinance.dailyTotalRevenueWan ?? dailyFinance.dailyTicketRevenueWan);
     const annualExpenseWan =
       annualTracker.accumulatedExpenseWan + dailyFinance.dailyTotalExpenseWan;
     const busiestStationDailyPax = Math.max(
