@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 84" width="100%" height="84" role="img" aria-label="MetroForge stylized transit network footer">
+  <rect width="1200" height="84" rx="10" fill="#0f172a"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.88">
+    <path d="M-10 62 L180 62 C230 62 250 28 310 28 L520 28 C575 28 595 52 650 52 L920 52 C970 52 995 26 1055 26 L1210 26" stroke="#3b82f6" stroke-width="4"/>
+    <path d="M-10 34 L220 34 C275 34 295 58 355 58 L690 58 C745 58 770 30 830 30 L1210 30" stroke="#f43f5e" stroke-width="4"/>
+    <path d="M260 88 L380 42 L600 42 L740 88" stroke="#10b981" stroke-width="2.5" stroke-opacity="0.65"/>
+  </g>
+  <g fill="#0f172a" stroke-width="2.5">
+    <circle cx="180" cy="62" r="5" stroke="#3b82f6"/>
+    <circle cx="310" cy="28" r="5" stroke="#3b82f6"/>
+    <circle cx="520" cy="28" r="5" stroke="#3b82f6"/>
+    <circle cx="650" cy="52" r="5" stroke="#3b82f6"/>
+    <circle cx="920" cy="52" r="5" stroke="#3b82f6"/>
+    <circle cx="1055" cy="26" r="5" stroke="#3b82f6"/>
+    <circle cx="220" cy="34" r="5" stroke="#f43f5e"/>
+    <circle cx="355" cy="58" r="5" stroke="#f43f5e"/>
+    <circle cx="690" cy="58" r="5" stroke="#f43f5e"/>
+    <circle cx="830" cy="30" r="5" stroke="#f43f5e"/>
+    <circle cx="600" cy="42" r="6" fill="#f8fafc" stroke="#0f172a"/>
+  </g>
+  <text x="600" y="74" text-anchor="middle" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" letter-spacing="3.5">METROFORGE · PRECISION TRANSIT ARCHITECTURE</text>
+</svg>

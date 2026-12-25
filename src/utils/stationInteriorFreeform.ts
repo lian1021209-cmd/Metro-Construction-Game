@@ -473,8 +473,8 @@ export function buildSwitchCurves(
     // 依據切線方向投影安全夾限手柄長度，保證曲線單調平滑、絕不打結回折
     const proj0 = Math.abs(chord.dot(tan0));
     const proj3 = Math.abs(chord.dot(tan3));
-    const handle0 = Math.max(1.8, Math.min(dist * 0.45, Math.max(proj0 * 0.52, 2.0)));
-    const handle3 = Math.max(1.8, Math.min(dist * 0.45, Math.max(proj3 * 0.52, 2.0)));
+    const handle0 = Math.max(dist * 0.34, Math.min(dist * 0.56, Math.max(proj0 * 0.54, dist * 0.38)));
+    const handle3 = Math.max(dist * 0.34, Math.min(dist * 0.56, Math.max(proj3 * 0.54, dist * 0.38)));
 
     const p1 = p0.clone().addScaledVector(tan0, s0 * handle0);
     const p2 = p3.clone().addScaledVector(tan3, -s3 * handle3);
@@ -511,11 +511,17 @@ export function findNearestTrackSnapNode(
   z: number,
   radius: number = STATION_CONSTANTS.SNAP_RADIUS_M,
   enableNodeSnap = true,
-  enableTangentSnap = true
+  enableTangentSnap = true,
+  opts?: {
+    ignoreTrackId?: string;
+    ignorePoint?: StationVec2;
+    ignoreTangentRadius?: number;
+  }
 ): TrackSnapNodeResult | null {
   if (!enableNodeSnap && !enableTangentSnap) return null;
   const floorTracks = layout.tracks.filter((t) => t.floor === floor && t.points.length >= 2);
   let best: TrackSnapNodeResult | null = null;
+  const ignoreTanR = opts?.ignoreTangentRadius ?? 4.0;
 
   for (const tr of floorTracks) {
     const curve = buildTrackCurve(tr.points);
@@ -523,7 +529,9 @@ export function findNearestTrackSnapNode(
       const startPt = curve.getPointAt(0);
       const startTan = curve.getTangentAt(0).normalize();
       const d0 = Math.hypot(startPt.x - x, startPt.z - z);
-      if (d0 <= radius && (!best || d0 < best.dist)) {
+      const skipStart =
+        opts?.ignorePoint && Math.hypot(startPt.x - opts.ignorePoint.x, startPt.z - opts.ignorePoint.z) < 0.6;
+      if (!skipStart && d0 <= radius && (!best || d0 < best.dist)) {
         best = {
           point: { x: Number(startPt.x.toFixed(2)), z: Number(startPt.z.toFixed(2)) },
           tangent: { x: startTan.x, z: startTan.z },
@@ -535,7 +543,9 @@ export function findNearestTrackSnapNode(
       const endPt = curve.getPointAt(1);
       const endTan = curve.getTangentAt(1).normalize();
       const d1 = Math.hypot(endPt.x - x, endPt.z - z);
-      if (d1 <= radius && (!best || d1 < best.dist)) {
+      const skipEnd =
+        opts?.ignorePoint && Math.hypot(endPt.x - opts.ignorePoint.x, endPt.z - opts.ignorePoint.z) < 0.6;
+      if (!skipEnd && d1 <= radius && (!best || d1 < best.dist)) {
         best = {
           point: { x: Number(endPt.x.toFixed(2)), z: Number(endPt.z.toFixed(2)) },
           tangent: { x: endTan.x, z: endTan.z },
@@ -546,10 +556,18 @@ export function findNearestTrackSnapNode(
       }
     }
     if (enableTangentSnap) {
-      const hit = findClosestPointOnTrack(tr, x, z, 36);
-      // 略微讓位給端點吸附，避免干擾正常接軌
-      const effectiveDist = hit.dist * 1.15;
-      if (hit.dist <= radius * 0.85 && (!best || effectiveDist < best.dist)) {
+      // 剛從某條軌道起筆往外拉時，避免在起點附近反覆黏回同一條軌道的切線
+      if (
+        opts?.ignoreTrackId === tr.id &&
+        opts?.ignorePoint &&
+        Math.hypot(x - opts.ignorePoint.x, z - opts.ignorePoint.z) < ignoreTanR
+      ) {
+        continue;
+      }
+      const hit = findClosestPointOnTrack(tr, x, z, 48);
+      // 略微讓位給端點吸附，避免干擾正常端頭接軌
+      const effectiveDist = hit.dist * 1.18;
+      if (hit.dist <= radius * 0.9 && (!best || effectiveDist < best.dist)) {
         best = {
           point: { x: Number(hit.point.x.toFixed(2)), z: Number(hit.point.z.toFixed(2)) },
           tangent: { x: hit.tangent.x, z: hit.tangent.z },
@@ -563,6 +581,469 @@ export function findNearestTrackSnapNode(
   return best;
 }
 
+export type TrackConnectMode = 'auto' | 'left90' | 'right90' | 's-curve';
+
+function normalizeVec2(v: StationVec2, fallback: StationVec2 = { x: 1, z: 0 }): StationVec2 {
+  const len = Math.hypot(v.x, v.z);
+  if (len < 1e-6) return fallback;
+  return { x: v.x / len, z: v.z / len };
+}
+
+function roundVec2(x: number, z: number): StationVec2 {
+  return { x: Number(x.toFixed(2)), z: Number(z.toFixed(2)) };
+}
+
+function dedupeClosePoints(pts: StationVec2[], minDist = 0.2): StationVec2[] {
+  const out: StationVec2[] = [];
+  for (const p of pts) {
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.z - prev.z) >= minDist) {
+      out.push(p);
+    }
+  }
+  if (pts.length >= 2) {
+    const last = pts[pts.length - 1];
+    const tail = out[out.length - 1];
+    if (!tail || Math.hypot(last.x - tail.x, last.z - tail.z) >= 0.01) {
+      if (tail && out.length >= 2 && Math.hypot(last.x - tail.x, last.z - tail.z) < minDist * 0.65) {
+        out[out.length - 1] = last;
+      } else {
+        out.push(last);
+      }
+    }
+  }
+  return out;
+}
+
+/** 依弧長高密度等距重取樣曲線，並維持端點與內點間距比例接近 1:1，徹底消除接點微捏合與折角 */
+function resampleCurveUniform(
+  curve: THREE.Curve<THREE.Vector3>,
+  targetStep = 0.65,
+  minPts = 24,
+  maxPts = 72
+): StationVec2[] {
+  const totalLen = curve.getLength();
+  if (!Number.isFinite(totalLen) || totalLen < 0.2) {
+    const a = curve.getPointAt(0);
+    const b = curve.getPointAt(1);
+    return [roundVec2(a.x, a.z), roundVec2(b.x, b.z)];
+  }
+  const segs = Math.max(minPts, Math.min(maxPts, Math.round(totalLen / targetStep)));
+  const avgStep = totalLen / segs;
+  const out: StationVec2[] = [];
+  const startP = curve.getPointAt(0);
+  const startT = curve.getTangentAt(0);
+  const sLen = Math.hypot(startT.x, startT.z);
+  out.push(roundVec2(startP.x, startP.z));
+  // 端點切線引導錨點：距離與內點一致，鎖定 G1 出發切線同時避免 CatmullRom 張力過衝
+  const lead = Math.min(avgStep * 0.85, totalLen * 0.08);
+  const hasStartLead = sLen > 1e-4 && totalLen > 2.2;
+  if (hasStartLead) {
+    out.push(roundVec2(startP.x + (startT.x / sLen) * lead, startP.z + (startT.z / sLen) * lead));
+  }
+  const endP = curve.getPointAt(1);
+  const endT = curve.getTangentAt(1);
+  const eLen = Math.hypot(endT.x, endT.z);
+  const hasEndLead = eLen > 1e-4 && totalLen > 2.2;
+  const minDistFromEnds = hasStartLead || hasEndLead ? avgStep * 0.55 : 0;
+  for (let i = 1; i < segs; i += 1) {
+    const u = i / segs;
+    if (minDistFromEnds > 0 && (u * totalLen < lead + minDistFromEnds * 0.5 || (1 - u) * totalLen < lead + minDistFromEnds * 0.5)) {
+      continue;
+    }
+    const p = curve.getPointAt(u);
+    out.push(roundVec2(p.x, p.z));
+  }
+  if (hasEndLead) {
+    out.push(roundVec2(endP.x - (endT.x / eLen) * lead, endP.z - (endT.z / eLen) * lead));
+  }
+  out.push(roundVec2(endP.x, endP.z));
+  return dedupeClosePoints(out, 0.12);
+}
+
+/** 建構 G2 連續五次 Hermite S 型緩和曲線（兩端曲率精準歸零，鐵路級順滑過渡） */
+function buildG2SmoothSCurvePoints(
+  p0: StationVec2,
+  p1: StationVec2,
+  axis: StationVec2,
+  samples = 36
+): StationVec2[] {
+  const dx = p1.x - p0.x;
+  const dz = p1.z - p0.z;
+  const along = dx * axis.x + dz * axis.z;
+  const right = { x: -axis.z, z: axis.x };
+  const lat = dx * right.x + dz * right.z;
+  const absAlong = Math.abs(along);
+  const absLat = Math.abs(lat);
+
+  // 若縱向間距充足（≥ 0.85 * 橫向偏移），採用零端點曲率的五次多項式平滑過渡曲線
+  if (absAlong >= Math.max(4.0, absLat * 0.85)) {
+    const approxLen = Math.hypot(along, lat * 1.15);
+    const steps = Math.max(24, Math.min(72, Math.max(samples, Math.round(approxLen / 0.68))));
+    const out: StationVec2[] = [];
+    for (let i = 0; i <= steps; i += 1) {
+      const u = i / steps;
+      const s = u * u * u * (u * (u * 6 - 15) + 10);
+      const px = p0.x + axis.x * (along * u) + right.x * (lat * s);
+      const pz = p0.z + axis.z * (along * u) + right.z * (lat * s);
+      out.push(roundVec2(px, pz));
+    }
+    return dedupeClosePoints(out, 0.12);
+  }
+
+  // 縱向距離偏緊時，改用寬肩三次貝茲曲線，確保最大最小曲線半徑、絕不急折
+  const dist = Math.hypot(dx, dz);
+  const dir = along >= 0 ? axis : { x: -axis.x, z: -axis.z };
+  const h = Math.min(dist * 0.62, Math.max(absAlong * 0.62, absLat * 0.56));
+  const bez = new THREE.CubicBezierCurve3(
+    new THREE.Vector3(p0.x, 0, p0.z),
+    new THREE.Vector3(p0.x + dir.x * h, 0, p0.z + dir.z * h),
+    new THREE.Vector3(p1.x - dir.x * h, 0, p1.z - dir.z * h),
+    new THREE.Vector3(p1.x, 0, p1.z)
+  );
+  return resampleCurveUniform(bez, Math.max(0.6, bez.getLength() / Math.max(24, samples)), 24, 72);
+}
+
+/**
+ * 將軌道吸附點切線轉換為「從該端點向外延伸」的單位切線向量。
+ * - 'end'：沿原切線正向延伸
+ * - 'start'：沿原切線反向延伸
+ * - 'tangent'：依目標方向自動取較順向的一側
+ */
+export function getSnapOutwardTangent(
+  snap: TrackSnapNodeResult | null | undefined,
+  toward?: StationVec2
+): StationVec2 | null {
+  if (!snap) return null;
+  const base = normalizeVec2(snap.tangent);
+  if (snap.nodeKind === 'end') return base;
+  if (snap.nodeKind === 'start') return { x: -base.x, z: -base.z };
+  if (toward) {
+    const dx = toward.x - snap.point.x;
+    const dz = toward.z - snap.point.z;
+    return dx * base.x + dz * base.z >= 0 ? base : { x: -base.x, z: -base.z };
+  }
+  return base;
+}
+
+/**
+ * 依據起始點、終點、上下游切線與連接模式生成平滑無折角的軌道控制點序列。
+ * 右手 Y 向上平面（俯視 +X 右、+Z 下）：
+ * - left90（往左 90°）：(tx, tz) → (tz, -tx)
+ * - right90（往右 90°）：(tx, tz) → (-tz, tx)
+ * - s-curve（S 型曲線）：G2 五次平滑曲線／寬肩三次貝茲，嚴格對齊上下游切線
+ */
+function buildSingleSmoothSpan(
+  p0: StationVec2,
+  p1: StationVec2,
+  mode: TrackConnectMode,
+  startTangent?: StationVec2 | null,
+  endTangent?: StationVec2 | null,
+  samples = 28,
+  startStrict = false,
+  endStrict = false
+): StationVec2[] {
+  const dx = p1.x - p0.x;
+  const dz = p1.z - p0.z;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.4) return [p0, p1];
+  const chordDir = { x: dx / dist, z: dz / dist };
+
+  const hasStart = Boolean(startTangent && Math.hypot(startTangent.x, startTangent.z) > 1e-4);
+  const hasEnd = Boolean(endTangent && Math.hypot(endTangent.x, endTangent.z) > 1e-4);
+
+  // 決定起點出發單位切線 t0
+  let t0: StationVec2;
+  if (hasStart) {
+    t0 = normalizeVec2(startTangent!);
+  } else if (mode === 'left90' || mode === 'right90') {
+    const cardinals: StationVec2[] = [
+      { x: 1, z: 0 },
+      { x: 0, z: 1 },
+      { x: -1, z: 0 },
+      { x: 0, z: -1 },
+    ];
+    const sideOf = (t: StationVec2): StationVec2 =>
+      mode === 'left90' ? { x: t.z, z: -t.x } : { x: -t.z, z: t.x };
+    const matched = cardinals.find((c) => {
+      const s = sideOf(c);
+      return dx * c.x + dz * c.z > 0.01 && dx * s.x + dz * s.z > 0.01;
+    });
+    if (matched) {
+      t0 = matched;
+    } else {
+      t0 = Math.abs(dx) >= Math.abs(dz)
+        ? { x: dx >= 0 ? 1 : -1, z: 0 }
+        : { x: 0, z: dz >= 0 ? 1 : -1 };
+    }
+  } else if (mode === 's-curve') {
+    if (hasEnd) {
+      const en = normalizeVec2(endTangent!);
+      t0 = endStrict ? en : en.x * dx + en.z * dz >= 0 ? en : { x: -en.x, z: -en.z };
+    } else {
+      t0 = Math.abs(dx) >= Math.abs(dz)
+        ? { x: dx >= 0 ? 1 : -1, z: 0 }
+        : { x: 0, z: dz >= 0 ? 1 : -1 };
+    }
+  } else {
+    t0 = chordDir;
+  }
+
+  // 安全計算「抵達終點」的方向切線 tEnd
+  const resolveEndTangent = (fallback: StationVec2): StationVec2 => {
+    if (!hasEnd) return fallback;
+    const en = normalizeVec2(endTangent!);
+    if (endStrict) return en;
+    return en.x * dx + en.z * dz >= 0 ? en : { x: -en.x, z: -en.z };
+  };
+
+  // 決定 90° 左轉 / 右轉（圓弧切線過渡，嚴格保持 G1 連續、絕不自交打結）
+  if (mode === 'left90' || mode === 'right90') {
+    const tEnd: StationVec2 =
+      mode === 'left90' ? { x: t0.z, z: -t0.x } : { x: -t0.z, z: t0.x };
+    const along = dx * t0.x + dz * t0.z;
+    const lat = dx * tEnd.x + dz * tEnd.z;
+    const kappa = 0.55228475;
+
+    if (along > 0.6 && lat > 0.6) {
+      const r = Math.min(along, lat);
+      const straightA = along - r;
+      const straightB = lat - r;
+      const arcStart: StationVec2 = {
+        x: p0.x + t0.x * straightA,
+        z: p0.z + t0.z * straightA,
+      };
+      const arcEnd: StationVec2 = {
+        x: p1.x - tEnd.x * straightB,
+        z: p1.z - tEnd.z * straightB,
+      };
+      const path = new THREE.CurvePath<THREE.Vector3>();
+      if (straightA > 0.35) {
+        path.add(
+          new THREE.LineCurve3(
+            new THREE.Vector3(p0.x, 0, p0.z),
+            new THREE.Vector3(arcStart.x, 0, arcStart.z)
+          )
+        );
+      }
+      path.add(
+        new THREE.CubicBezierCurve3(
+          new THREE.Vector3(arcStart.x, 0, arcStart.z),
+          new THREE.Vector3(arcStart.x + t0.x * r * kappa, 0, arcStart.z + t0.z * r * kappa),
+          new THREE.Vector3(arcEnd.x - tEnd.x * r * kappa, 0, arcEnd.z - tEnd.z * r * kappa),
+          new THREE.Vector3(arcEnd.x, 0, arcEnd.z)
+        )
+      );
+      if (straightB > 0.35) {
+        path.add(
+          new THREE.LineCurve3(
+            new THREE.Vector3(arcEnd.x, 0, arcEnd.z),
+            new THREE.Vector3(p1.x, 0, p1.z)
+          )
+        );
+      }
+      return resampleCurveUniform(path, Math.max(0.75, path.getLength() / Math.max(20, samples)), 20, 64);
+    }
+
+    // 游標位於起點後方或側向不足時：以安全比例句柄生成平滑無折角過渡
+    const safeAlong = Math.max(0.4, Math.abs(along));
+    const safeLat = Math.max(0.4, Math.abs(lat));
+    const maxHandle = dist * 0.52;
+    const h0 = Math.min(maxHandle, Math.max(dist * 0.28, safeAlong * 0.5));
+    const h1 = Math.min(maxHandle, Math.max(dist * 0.28, safeLat * 0.5));
+    const targetEnd = hasEnd ? resolveEndTangent(tEnd) : lat >= 0 ? tEnd : { x: -tEnd.x, z: -tEnd.z };
+    const startDir = along < -0.5 && !startStrict ? { x: -t0.x, z: -t0.z } : t0;
+    const bez = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(p0.x, 0, p0.z),
+      new THREE.Vector3(p0.x + startDir.x * h0, 0, p0.z + startDir.z * h0),
+      new THREE.Vector3(p1.x - targetEnd.x * h1, 0, p1.z - targetEnd.z * h1),
+      new THREE.Vector3(p1.x, 0, p1.z)
+    );
+    return resampleCurveUniform(bez, Math.max(0.75, bez.getLength() / Math.max(20, samples)), 20, 60);
+  }
+
+  // S 型曲線（優先使用 G2 五次平滑曲線消除接點曲率突變，短距自動退回寬肩貝茲）
+  if (mode === 's-curve') {
+    const tEnd = resolveEndTangent(t0);
+    const startDot = t0.x * chordDir.x + t0.z * chordDir.z;
+    const endDot = tEnd.x * chordDir.x + tEnd.z * chordDir.z;
+    const startDir = startDot < -0.25 && !startStrict ? { x: -t0.x, z: -t0.z } : t0;
+    const safeEnd = endDot < -0.25 && !endStrict ? { x: -tEnd.x, z: -tEnd.z } : tEnd;
+
+    // 平行雙軌 S 型過渡：採用零端點曲率 G2 五次 Hermite（平行夾角 < 12°）
+    if (startDir.x * safeEnd.x + startDir.z * safeEnd.z > 0.96) {
+      return buildG2SmoothSCurvePoints(p0, p1, startDir, Math.max(24, samples));
+    }
+
+    // 若起終點嚴格反向且橫向相隔足夠（例如同 X 軸兩端頭並排連接），使用平順 U 型半圓弧
+    if (startStrict && endStrict && startDir.x * safeEnd.x + startDir.z * safeEnd.z < -0.5 && Math.abs(startDir.x * dx + startDir.z * dz) < dist * 0.45) {
+      const r = Math.max(dist * 0.5, 4.0);
+      const h = r * 1.24;
+      const bez = new THREE.CubicBezierCurve3(
+        new THREE.Vector3(p0.x, 0, p0.z),
+        new THREE.Vector3(p0.x + startDir.x * h, 0, p0.z + startDir.z * h),
+        new THREE.Vector3(p1.x - safeEnd.x * h, 0, p1.z - safeEnd.z * h),
+        new THREE.Vector3(p1.x, 0, p1.z)
+      );
+      return resampleCurveUniform(bez, Math.max(0.75, bez.getLength() / Math.max(22, samples)), 22, 64);
+    }
+
+    const proj0 = Math.abs(dx * startDir.x + dz * startDir.z);
+    const proj1 = Math.abs(dx * safeEnd.x + dz * safeEnd.z);
+    const h0 = Math.min(dist * 0.58, Math.max(dist * 0.4, proj0 * 0.58));
+    const h1 = Math.min(dist * 0.58, Math.max(dist * 0.4, proj1 * 0.58));
+    const bez = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(p0.x, 0, p0.z),
+      new THREE.Vector3(p0.x + startDir.x * h0, 0, p0.z + startDir.z * h0),
+      new THREE.Vector3(p1.x - safeEnd.x * h1, 0, p1.z - safeEnd.z * h1),
+      new THREE.Vector3(p1.x, 0, p1.z)
+    );
+    return resampleCurveUniform(bez, Math.max(0.75, bez.getLength() / Math.max(20, samples)), 20, 60);
+  }
+
+  // 自動模式：有任一端切線吸附時，平行雙軌直接升級為 G2 五次平滑曲線，否則使用寬肩三次貝茲銜接
+  if (hasStart || hasEnd) {
+    const startDot = t0.x * chordDir.x + t0.z * chordDir.z;
+    // 若使用者從端頭直接往自身反方向拉回，直接產生直線避免 180° 尖刺折返
+    if (Math.abs(t0.x * chordDir.z - t0.z * chordDir.x) < 0.03) {
+      const tEndCheck = resolveEndTangent(chordDir);
+      if (Math.abs(tEndCheck.x * chordDir.z - tEndCheck.z * chordDir.x) < 0.03) {
+        return [p0, p1];
+      }
+    }
+    const startDir = startDot < -0.25 && !startStrict ? { x: -t0.x, z: -t0.z } : t0;
+    const tEnd = resolveEndTangent(chordDir);
+    const endDot = tEnd.x * chordDir.x + tEnd.z * chordDir.z;
+    const safeEnd = endDot < -0.25 && !endStrict ? { x: -tEnd.x, z: -tEnd.z } : tEnd;
+
+    // 平行雙軌橫向連接：若起終點切線同向且幾乎平行，直接使用鐵路級 G2 五次平滑 S 彎
+    const sameTrackDir = hasStart && hasEnd && startDir.x * safeEnd.x + startDir.z * safeEnd.z > 0.94;
+    if (sameTrackDir) {
+      return buildG2SmoothSCurvePoints(p0, p1, startDir, Math.max(24, samples));
+    }
+
+    const proj0 = Math.abs(dx * startDir.x + dz * startDir.z);
+    const proj1 = Math.abs(dx * safeEnd.x + dz * safeEnd.z);
+
+    // 若嚴格反向且並排於同一端線（U 型回轉連接），直接產生平順大圓角 U 彎
+    if (startStrict && endStrict && startDir.x * safeEnd.x + startDir.z * safeEnd.z < -0.5 && proj0 < dist * 0.45) {
+      const h = Math.max(dist * 0.58, 4.4);
+      const bez = new THREE.CubicBezierCurve3(
+        new THREE.Vector3(p0.x, 0, p0.z),
+        new THREE.Vector3(p0.x + startDir.x * h, 0, p0.z + startDir.z * h),
+        new THREE.Vector3(p1.x - safeEnd.x * h, 0, p1.z - safeEnd.z * h),
+        new THREE.Vector3(p1.x, 0, p1.z)
+      );
+      return resampleCurveUniform(bez, Math.max(0.75, bez.getLength() / Math.max(22, samples)), 22, 64);
+    }
+
+    const parallelLike = hasStart && hasEnd && startDir.x * safeEnd.x + startDir.z * safeEnd.z > 0.6;
+    const h0 = parallelLike
+      ? Math.min(dist * 0.56, Math.max(dist * 0.42, proj0 * 0.58))
+      : Math.min(dist * 0.48, Math.max(dist * 0.28, proj0 * 0.52 + dist * 0.14));
+    const h1 = parallelLike
+      ? Math.min(dist * 0.56, Math.max(dist * 0.42, proj1 * 0.58))
+      : Math.min(dist * 0.48, Math.max(dist * 0.28, proj1 * 0.52 + dist * 0.14));
+
+    // 若完全共線則維持直線避免多餘碎點
+    const startCross = Math.abs(startDir.x * chordDir.z - startDir.z * chordDir.x);
+    const endCross = Math.abs(safeEnd.x * chordDir.z - safeEnd.z * chordDir.x);
+    if (startCross < 0.025 && endCross < 0.025) {
+      return [p0, p1];
+    }
+
+    const bez = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(p0.x, 0, p0.z),
+      new THREE.Vector3(p0.x + startDir.x * h0, 0, p0.z + startDir.z * h0),
+      new THREE.Vector3(p1.x - safeEnd.x * h1, 0, p1.z - safeEnd.z * h1),
+      new THREE.Vector3(p1.x, 0, p1.z)
+    );
+    return resampleCurveUniform(bez, Math.max(0.75, bez.getLength() / Math.max(20, samples)), 20, 60);
+  }
+
+  return [p0, p1];
+}
+
+/**
+ * 統一生成 3D 預覽與提交存檔共用的平滑軌道控制點序列（保證所見即所得、切線連續）。
+ */
+export function buildSmoothTrackDraftPoints(
+  rawPoints: StationVec2[],
+  opts?: {
+    connectMode?: TrackConnectMode;
+    startTangent?: StationVec2 | null;
+    endTangent?: StationVec2 | null;
+    startStrict?: boolean;
+    endStrict?: boolean;
+    samplesPerSpan?: number;
+  }
+): StationVec2[] {
+  if (rawPoints.length < 2) return rawPoints;
+  const mode = opts?.connectMode ?? 'auto';
+  const samples = opts?.samplesPerSpan ?? 36;
+  const startStrict = Boolean(opts?.startStrict);
+  const endStrict = Boolean(opts?.endStrict);
+
+  if (rawPoints.length === 2) {
+    return buildSingleSmoothSpan(
+      rawPoints[0],
+      rawPoints[1],
+      mode,
+      opts?.startTangent,
+      opts?.endTangent,
+      samples,
+      startStrict,
+      endStrict
+    );
+  }
+
+  // 多控制點樣條：在首尾段自動執行切線過渡，中間維持平滑 centripetal Catmull-Rom
+  const lastIdx = rawPoints.length - 1;
+  if (mode !== 'auto') {
+    const prefix = rawPoints.slice(0, lastIdx);
+    const prevTan =
+      rawPoints.length >= 2
+        ? normalizeVec2({
+            x: rawPoints[lastIdx - 1].x - rawPoints[lastIdx - 2].x,
+            z: rawPoints[lastIdx - 1].z - rawPoints[lastIdx - 2].z,
+          })
+        : opts?.startTangent;
+    const span = buildSingleSmoothSpan(
+      rawPoints[lastIdx - 1],
+      rawPoints[lastIdx],
+      mode,
+      prevTan,
+      opts?.endTangent,
+      samples,
+      false,
+      endStrict
+    );
+    return dedupeClosePoints([...prefix, ...span.slice(1)], 0.14);
+  }
+
+  if (opts?.startTangent || opts?.endTangent) {
+    const merged: StationVec2[] = [rawPoints[0]];
+    for (let i = 0; i < lastIdx; i += 1) {
+      const a = rawPoints[i];
+      const b = rawPoints[i + 1];
+      const span = buildSingleSmoothSpan(
+        a,
+        b,
+        'auto',
+        i === 0 ? opts?.startTangent : null,
+        i === lastIdx - 1 ? opts?.endTangent : null,
+        Math.max(16, Math.round(samples * 0.75)),
+        i === 0 ? startStrict : false,
+        i === lastIdx - 1 ? endStrict : false
+      );
+      merged.push(...span.slice(1));
+    }
+    return dedupeClosePoints(merged, 0.14);
+  }
+
+  return rawPoints;
+}
+
 /**
  * §3.2 若新舊軌道方向存在夾角，自動使用 CubicBezierCurve3 生成 G1 平滑過渡控制點。
  */
@@ -570,24 +1051,9 @@ export function buildTangentTransitionPoints(
   p0: StationVec2,
   tan0: StationVec2,
   p1: StationVec2,
-  samples = 8
+  samples = 16
 ): StationVec2[] {
-  const dx = p1.x - p0.x;
-  const dz = p1.z - p0.z;
-  const d = Math.hypot(dx, dz);
-  if (d < 0.8) return [p0, p1];
-  const sign = dx * tan0.x + dz * tan0.z >= 0 ? 1 : -1;
-  const L = d * 0.35;
-  const c0 = new THREE.Vector3(p0.x, 0, p0.z);
-  const c1 = new THREE.Vector3(p0.x + tan0.x * sign * L, 0, p0.z + tan0.z * sign * L);
-  const dirEnd = new THREE.Vector3(dx / d, 0, dz / d);
-  const c2 = new THREE.Vector3(p1.x - dirEnd.x * L, 0, p1.z - dirEnd.z * L);
-  const c3 = new THREE.Vector3(p1.x, 0, p1.z);
-  const bez = new THREE.CubicBezierCurve3(c0, c1, c2, c3);
-  return bez.getPoints(samples).map((v) => ({
-    x: Number(v.x.toFixed(2)),
-    z: Number(v.z.toFixed(2)),
-  }));
+  return buildSingleSmoothSpan(p0, p1, 'auto', tan0, null, samples);
 }
 
 export interface TrackCurveMetrics {
@@ -681,8 +1147,8 @@ export function applyTrackTopologyMode(
     if (mode === 'both') {
       return {
         ...t,
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
         hasStartBuffer: false,
         hasEndBuffer: false,
         isTurnback: false,
@@ -691,8 +1157,8 @@ export function applyTrackTopologyMode(
     if (mode === 'left-in-right-out') {
       return {
         ...t,
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
         hasStartBuffer: false,
         hasEndBuffer: false,
         direction: 'forward' as const,
@@ -702,8 +1168,8 @@ export function applyTrackTopologyMode(
     if (mode === 'right-in-left-out') {
       return {
         ...t,
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
         hasStartBuffer: false,
         hasEndBuffer: false,
         direction: 'reverse' as const,
@@ -713,7 +1179,7 @@ export function applyTrackTopologyMode(
     if (mode === 'turnback') {
       return {
         ...t,
-        hasStartPortal: true,
+        hasStartPortal: false,
         hasEndPortal: false,
         hasStartBuffer: false,
         hasEndBuffer: true,
@@ -724,8 +1190,8 @@ export function applyTrackTopologyMode(
     // pocket-track
     return {
       ...t,
-      hasStartPortal: true,
-      hasEndPortal: true,
+      hasStartPortal: false,
+      hasEndPortal: false,
       hasStartBuffer: false,
       hasEndBuffer: false,
       isTurnback: false,
@@ -926,8 +1392,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -50, z: -trZ }, { x: 0, z: -trZ }, { x: 50, z: -trZ }],
         direction: 'reverse',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       },
       {
         id: 'tr-a-dn',
@@ -935,8 +1401,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -50, z: trZ }, { x: 0, z: trZ }, { x: 50, z: trZ }],
         direction: 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       }
     );
 
@@ -1031,8 +1497,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -50, z: -trZ }, { x: 0, z: -trZ }, { x: 50, z: -trZ }],
         direction: 'reverse',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       },
       {
         id: 'tr-s-2',
@@ -1040,8 +1506,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -50, z: trZ }, { x: 0, z: trZ }, { x: 50, z: trZ }],
         direction: 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       }
     );
 
@@ -1167,8 +1633,8 @@ export function buildFreeformTemplate(
         lineId: lid,
         points: [{ x: -54, z: zPos }, { x: 0, z: zPos }, { x: 54, z: zPos }],
         direction: idx % 2 === 0 ? 'reverse' : 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       });
     });
 
@@ -1258,8 +1724,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -52, z: -trZ }, { x: 0, z: -trZ }, { x: 52, z: -trZ }],
         direction: 'reverse',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       },
       {
         id: 'tr-sp-s',
@@ -1267,8 +1733,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -52, z: trZ }, { x: 0, z: trZ }, { x: 52, z: trZ }],
         direction: 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       }
     );
 
@@ -1364,8 +1830,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -48, z: -trZ }, { x: -10, z: -trZ }, { x: 18, z: -trZ }, { x: 48, z: -trZ - 4.2 }],
         direction: 'reverse',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       },
       {
         id: 'tr-y-a2',
@@ -1373,8 +1839,8 @@ export function buildFreeformTemplate(
         lineId: lineA,
         points: [{ x: -48, z: trZ }, { x: -10, z: trZ }, { x: 18, z: trZ }, { x: 48, z: trZ - 4.2 }],
         direction: 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       }
     );
 
@@ -1399,8 +1865,8 @@ export function buildFreeformTemplate(
         lineId: lineB,
         points: [rotPt(-46, -trZ), rotPt(0, -trZ), rotPt(46, -trZ)],
         direction: 'reverse',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       },
       {
         id: 'tr-y-b2',
@@ -1408,8 +1874,8 @@ export function buildFreeformTemplate(
         lineId: lineB,
         points: [rotPt(-46, trZ), rotPt(0, trZ), rotPt(46, trZ)],
         direction: 'forward',
-        hasStartPortal: true,
-        hasEndPortal: true,
+        hasStartPortal: false,
+        hasEndPortal: false,
       }
     );
 
@@ -1488,10 +1954,10 @@ export function buildFreeformTemplate(
   });
 
   tracks.push(
-    { id: 'tr-c-a1', floor: 'B2', lineId: lineA, points: [{ x: -48, z: -trZ }, { x: 0, z: -trZ }, { x: 48, z: -trZ }], direction: 'reverse', hasStartPortal: true, hasEndPortal: true },
-    { id: 'tr-c-a2', floor: 'B2', lineId: lineA, points: [{ x: -48, z: trZ }, { x: 0, z: trZ }, { x: 48, z: trZ }], direction: 'forward', hasStartPortal: true, hasEndPortal: true },
-    { id: 'tr-c-b1', floor: 'B3', lineId: lineB, points: [{ x: -trZ, z: -44 }, { x: -trZ, z: 0 }, { x: -trZ, z: 44 }], direction: 'forward', hasStartPortal: true, hasEndPortal: true },
-    { id: 'tr-c-b2', floor: 'B3', lineId: lineB, points: [{ x: trZ, z: -44 }, { x: trZ, z: 0 }, { x: trZ, z: 44 }], direction: 'reverse', hasStartPortal: true, hasEndPortal: true }
+    { id: 'tr-c-a1', floor: 'B2', lineId: lineA, points: [{ x: -48, z: -trZ }, { x: 0, z: -trZ }, { x: 48, z: -trZ }], direction: 'reverse', hasStartPortal: false, hasEndPortal: false },
+    { id: 'tr-c-a2', floor: 'B2', lineId: lineA, points: [{ x: -48, z: trZ }, { x: 0, z: trZ }, { x: 48, z: trZ }], direction: 'forward', hasStartPortal: false, hasEndPortal: false },
+    { id: 'tr-c-b1', floor: 'B3', lineId: lineB, points: [{ x: -trZ, z: -44 }, { x: -trZ, z: 0 }, { x: -trZ, z: 44 }], direction: 'forward', hasStartPortal: false, hasEndPortal: false },
+    { id: 'tr-c-b2', floor: 'B3', lineId: lineB, points: [{ x: trZ, z: -44 }, { x: trZ, z: 0 }, { x: trZ, z: 44 }], direction: 'reverse', hasStartPortal: false, hasEndPortal: false }
   );
 
   switches.push(

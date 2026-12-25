@@ -329,7 +329,7 @@ export const StationContextInspector: React.FC<StationContextInspectorProps> = (
                     ...prev,
                     tracks: prev.tracks.map((t) =>
                       t.id === track.id
-                        ? { ...t, hasStartBuffer: e.target.checked, hasStartPortal: !e.target.checked && t.hasStartPortal }
+                        ? { ...t, hasStartBuffer: e.target.checked, hasStartPortal: false }
                         : t
                     ),
                   }))
@@ -346,7 +346,7 @@ export const StationContextInspector: React.FC<StationContextInspectorProps> = (
                     ...prev,
                     tracks: prev.tracks.map((t) =>
                       t.id === track.id
-                        ? { ...t, hasEndBuffer: e.target.checked, hasEndPortal: !e.target.checked && t.hasEndPortal }
+                        ? { ...t, hasEndBuffer: e.target.checked, hasEndPortal: false }
                         : t
                     ),
                   }))

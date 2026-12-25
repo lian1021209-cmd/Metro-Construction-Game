@@ -104,9 +104,9 @@ export function createInfiniteGridMesh(): THREE.Mesh {
         float alpha = max(minor * 0.28, major * 0.72) * fade;
 
         // 原點 X（紅 #d96c6c）與 Z（藍 #6c9bd9）基準十字軸
-        float fx = max(fwidth(xz.z), 0.02);
+        float fx = max(fwidth(xz.y), 0.02);
         float fz = max(fwidth(xz.x), 0.02);
-        float axisXMask = (1.0 - smoothstep(0.0, fx * 1.9, abs(xz.z))) * fade;
+        float axisXMask = (1.0 - smoothstep(0.0, fx * 1.9, abs(xz.y))) * fade;
         float axisZMask = (1.0 - smoothstep(0.0, fz * 1.9, abs(xz.x))) * fade;
 
         if (axisXMask > 0.05) {
@@ -304,6 +304,150 @@ function createExitSignTextureWithColor(label: string, accentHex: string, maxAni
   tex.anisotropy = maxAniso;
   tex.needsUpdate = true;
   return tex;
+}
+
+/** 程序化預製軌道板（無砟道床）貼圖：板縫、中央排水槽陰影、微骨材顆粒與軌道磨耗帶 */
+function createSlabTrackTexture(maxAniso: number): THREE.CanvasTexture {
+  const w = 256;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#a2aab4';
+  ctx.fillRect(0, 0, w, h);
+
+  // 中央淺排水凹槽微暗影
+  const trough = ctx.createLinearGradient(w * 0.36, 0, w * 0.64, 0);
+  trough.addColorStop(0, 'rgba(60,72,86,0)');
+  trough.addColorStop(0.22, 'rgba(60,72,86,0.18)');
+  trough.addColorStop(0.5, 'rgba(48,58,72,0.26)');
+  trough.addColorStop(0.78, 'rgba(60,72,86,0.18)');
+  trough.addColorStop(1, 'rgba(60,72,86,0)');
+  ctx.fillStyle = trough;
+  ctx.fillRect(0, 0, w, h);
+
+  // 兩側鋼軌下方微深色磨耗軌跡
+  for (const cx of [w * 0.28, w * 0.72]) {
+    const g = ctx.createLinearGradient(cx - 18, 0, cx + 18, 0);
+    g.addColorStop(0, 'rgba(51,65,85,0)');
+    g.addColorStop(0.5, 'rgba(51,65,85,0.16)');
+    g.addColorStop(1, 'rgba(51,65,85,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(cx - 18, 0, 36, h);
+  }
+
+  // 混凝土微骨材噪點
+  for (let i = 0; i < 900; i += 1) {
+    const px = (i * 89 + (i % 13) * 17) % w;
+    const py = (i * 61 + (i % 17) * 19) % h;
+    const r = 0.7 + (i % 3) * 0.45;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.12)' : 'rgba(51,65,85,0.12)';
+    ctx.fillRect(px, py, r, r);
+  }
+
+  // 橫向軌道板伸縮縫（每 2.5m 一道）
+  ctx.fillStyle = 'rgba(51,65,85,0.38)';
+  ctx.fillRect(0, 0, w, 2);
+  ctx.fillRect(0, h * 0.5, w, 2);
+  ctx.fillStyle = 'rgba(248,250,252,0.18)';
+  ctx.fillRect(0, 2, w, 1);
+  ctx.fillRect(0, h * 0.5 + 2, w, 1);
+
+  // 兩側肩部微亮倒角高光
+  ctx.fillStyle = 'rgba(241,245,249,0.22)';
+  ctx.fillRect(0, 0, 12, h);
+  ctx.fillRect(w - 12, 0, 12, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAniso;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** 程序化碎石道砟貼圖：多色調花崗岩顆粒與邊坡深淺層次 */
+function createBallastTrackTexture(maxAniso: number): THREE.CanvasTexture {
+  const w = 256;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#5c6672';
+  ctx.fillRect(0, 0, w, h);
+
+  const tones = ['#7c8692', '#687380', '#4d5764', '#8e969f', '#575f6b', '#726e68'];
+  for (let i = 0; i < 2400; i += 1) {
+    const px = (i * 73 + (i % 19) * 31) % w;
+    const py = (i * 137 + (i % 23) * 11) % h;
+    const sw = 2 + (i % 4);
+    const sh = 2 + ((i * 3) % 4);
+    ctx.fillStyle = tones[i % tones.length];
+    ctx.fillRect(px, py, sw, sh);
+  }
+
+  // 兩側邊坡微暗陰影
+  const sideL = ctx.createLinearGradient(0, 0, 32, 0);
+  sideL.addColorStop(0, 'rgba(30,41,59,0.34)');
+  sideL.addColorStop(1, 'rgba(30,41,59,0)');
+  ctx.fillStyle = sideL;
+  ctx.fillRect(0, 0, 32, h);
+
+  const sideR = ctx.createLinearGradient(w - 32, 0, w, 0);
+  sideR.addColorStop(0, 'rgba(30,41,59,0)');
+  sideR.addColorStop(1, 'rgba(30,41,59,0.34)');
+  ctx.fillStyle = sideR;
+  ctx.fillRect(w - 32, 0, 32, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAniso;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** 削角單塊預應力混凝土枕木（兩側軌座加厚、中央略收腰，細節遠超方塊） */
+function buildContouredSleeperGeometry(
+  width: number,
+  height: number,
+  thickness: number
+): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  const h = height;
+  const waistH = h * 0.78;
+  const shoulderX = hw * 0.42;
+  const shape = new THREE.Shape();
+  shape.moveTo(-hw, 0);
+  shape.lineTo(hw, 0);
+  shape.lineTo(hw, h * 0.65);
+  shape.lineTo(hw * 0.94, h);
+  shape.lineTo(shoulderX, h);
+  shape.lineTo(shoulderX * 0.78, waistH);
+  shape.lineTo(-shoulderX * 0.78, waistH);
+  shape.lineTo(-shoulderX, h);
+  shape.lineTo(-hw * 0.94, h);
+  shape.lineTo(-hw, h * 0.65);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: thickness,
+    bevelEnabled: true,
+    bevelThickness: 0.007,
+    bevelSize: 0.007,
+    bevelSegments: 1,
+    curveSegments: 1,
+  });
+  // 精準對齊 bevelSize，使軌座頂面嚴格貼合鋼軌底腳（零懸浮、零下陷）
+  geo.translate(0, -h * 0.5 - 0.007, -thickness * 0.5);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 /** 計算跨層設施於上層樓板的開孔投影矩形（四邊外擴 0.35m 安全餘量，§2.4） */
@@ -723,22 +867,28 @@ function buildCurveStripGeometry(
   const half = width * 0.5;
   const totalLen = Math.max(0.1, curve.getLength());
 
+  let lastRightX = 0;
+  let lastRightZ = 1;
   for (let i = 0; i <= segments; i += 1) {
     const t = i / segments;
     const p = curve.getPointAt(t);
     const dy = profileOffsetY ? profileOffsetY(t) : 0;
     const curYTop = yTop + dy;
     const curYBot = curYTop - thickness;
-    const tan = curve.getTangentAt(t).normalize();
-    const right = new THREE.Vector3(-tan.z, 0, tan.x).normalize();
+    const tan = curve.getTangentAt(t);
+    const tLen = Math.hypot(tan.x, tan.z);
+    if (tLen > 1e-5) {
+      lastRightX = -tan.z / tLen;
+      lastRightZ = tan.x / tLen;
+    }
 
-    const cx = p.x + right.x * offsetX;
-    const cz = p.z + right.z * offsetX;
+    const cx = p.x + lastRightX * offsetX;
+    const cz = p.z + lastRightZ * offsetX;
 
-    const lx = cx - right.x * half;
-    const lz = cz - right.z * half;
-    const rx = cx + right.x * half;
-    const rz = cz + right.z * half;
+    const lx = cx - lastRightX * half;
+    const lz = cz - lastRightZ * half;
+    const rx = cx + lastRightX * half;
+    const rz = cz + lastRightZ * half;
 
     positions.push(lx, curYTop, lz, rx, curYTop, rz, lx, curYBot, lz, rx, curYBot, rz);
     const v = (t * totalLen) / 2.5;
@@ -760,6 +910,196 @@ function buildCurveStripGeometry(
   geo.computeVertexNormals();
   return geo;
 }
+
+/**
+ * 沿中心線掃掠任意 2D 截面 [offsetRight, yRel] 的閉合擠出幾何（支援硬邊分法線與平滑縱向法線，徹底消除曲面斜向陰影接縫）。
+ */
+function buildProfileSweepGeometry(
+  curve: THREE.Curve<THREE.Vector3>,
+  profile: ReadonlyArray<readonly [number, number]>,
+  offsetX: number,
+  yOrigin: number,
+  segments: number,
+  profileOffsetY?: (t: number) => number,
+  uvRepeatLength = 2.5,
+  capEnds = true,
+  splitHardAngles = true
+): THREE.BufferGeometry {
+  const m = profile.length;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const totalLen = Math.max(0.1, curve.getLength());
+
+  // 計算截面弧長比例作為 U 座標
+  const uCoords: number[] = [0];
+  let perim = 0;
+  for (let k = 1; k < m; k += 1) {
+    perim += Math.hypot(profile[k][0] - profile[k - 1][0], profile[k][1] - profile[k - 1][1]);
+    uCoords.push(perim);
+  }
+  const safePerim = Math.max(perim, 1e-4);
+
+  // 預先取樣中心線座標與橫向向量，確保頂底端面與側面法線一致且高效
+  const frames: Array<{ px: number; pz: number; rx: number; rz: number; dy: number; v: number }> = [];
+  let lastRightX = 0;
+  let lastRightZ = 1;
+  for (let i = 0; i <= segments; i += 1) {
+    const t = i / segments;
+    const p = curve.getPointAt(t);
+    const dy = profileOffsetY ? profileOffsetY(t) : 0;
+    const tan = curve.getTangentAt(t);
+    const tLen = Math.hypot(tan.x, tan.z);
+    if (tLen > 1e-5) {
+      lastRightX = -tan.z / tLen;
+      lastRightZ = tan.x / tLen;
+    }
+    frames.push({
+      px: p.x,
+      pz: p.z,
+      rx: lastRightX,
+      rz: lastRightZ,
+      dy,
+      v: (t * totalLen) / uvRepeatLength,
+    });
+  }
+
+  if (splitHardAngles && m >= 2) {
+    // 依每條截面折邊獨立發射頂點帶：橫向稜角銳利乾淨，縱向曲線維持平滑法線
+    const edgeCount = m - 1;
+    for (let k = 0; k < edgeCount; k += 1) {
+      const pA = profile[k];
+      const pB = profile[k + 1];
+      const uA = uCoords[k] / safePerim;
+      const uB = uCoords[k + 1] / safePerim;
+      const latA = offsetX + pA[0];
+      const latB = offsetX + pB[0];
+      const baseStripIdx = positions.length / 3;
+
+      for (let i = 0; i <= segments; i += 1) {
+        const f = frames[i];
+        positions.push(
+          f.px + f.rx * latA,
+          yOrigin + f.dy + pA[1],
+          f.pz + f.rz * latA,
+          f.px + f.rx * latB,
+          yOrigin + f.dy + pB[1],
+          f.pz + f.rz * latB
+        );
+        uvs.push(uA, f.v, uB, f.v);
+
+        if (i < segments) {
+          const a = baseStripIdx + i * 2;
+          const b = a + 1;
+          const c = a + 2;
+          const d = a + 3;
+          indices.push(a, b, c, b, d, c);
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i <= segments; i += 1) {
+      const f = frames[i];
+      for (let k = 0; k < m; k += 1) {
+        const lateral = offsetX + profile[k][0];
+        positions.push(
+          f.px + f.rx * lateral,
+          yOrigin + f.dy + profile[k][1],
+          f.pz + f.rz * lateral
+        );
+        uvs.push(uCoords[k] / safePerim, f.v);
+      }
+      if (i < segments) {
+        const rowA = i * m;
+        const rowB = (i + 1) * m;
+        for (let k = 0; k < m - 1; k += 1) {
+          const a = rowA + k;
+          const b = rowA + k + 1;
+          const c = rowB + k;
+          const d = rowB + k + 1;
+          indices.push(a, b, c, b, d, c);
+        }
+      }
+    }
+  }
+
+  // 端頭封口（避免開放軌道端頭出現空心穿透感）
+  if (capEnds && m >= 3) {
+    const addCap = (frameIdx: number, reverse: boolean) => {
+      const baseIdx = positions.length / 3;
+      const f = frames[frameIdx];
+      const shape2: THREE.Vector2[] = [];
+      for (let k = 0; k < m - 1; k += 1) {
+        const px = profile[k][0];
+        const py = profile[k][1];
+        positions.push(
+          f.px + f.rx * (offsetX + px),
+          yOrigin + f.dy + py,
+          f.pz + f.rz * (offsetX + px)
+        );
+        uvs.push(0.5, 0.5);
+        shape2.push(new THREE.Vector2(px, py));
+      }
+      const tris = THREE.ShapeUtils.triangulateShape(shape2, []);
+      for (const [i0, i1, i2] of tris) {
+        if (reverse) indices.push(baseIdx + i0, baseIdx + i1, baseIdx + i2);
+        else indices.push(baseIdx + i0, baseIdx + i2, baseIdx + i1);
+      }
+    };
+    addCap(0, true);
+    addCap(segments, false);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** 梯形倒角道床截面（底寬 3.52m、肩寬 3.12m、頂面平整 [-1.46, 1.46]、高 0.28m） */
+const TRACK_BED_PROFILE: ReadonlyArray<readonly [number, number]> = [
+  [-1.76, -0.26],
+  [-1.56, -0.02],
+  [-1.46, 0.02],
+  [1.46, 0.02],
+  [1.56, -0.02],
+  [1.76, -0.26],
+  [-1.76, -0.26],
+];
+
+/** 倒角混凝土護坎截面（底寬 0.14m、頂寬 0.10m、高 0.18m，實心收邊不穿模） */
+const CURB_PROFILE: ReadonlyArray<readonly [number, number]> = [
+  [-0.07, -0.18],
+  [-0.06, -0.02],
+  [-0.045, 0.0],
+  [0.045, 0.0],
+  [0.06, -0.02],
+  [0.07, -0.18],
+  [-0.07, -0.18],
+];
+
+/** Vignoles 60kg 標準工字鋼軌截面（底腳 0.14m、軌腰 0.036m、圓弧軌頭 0.074m，總高 0.15m） */
+const RAIL_VIGNOLES_PROFILE: ReadonlyArray<readonly [number, number]> = [
+  [-0.072, 0.0],
+  [-0.072, 0.022],
+  [-0.02, 0.038],
+  [-0.017, 0.098],
+  [-0.038, 0.112],
+  [-0.038, 0.136],
+  [-0.031, 0.145],
+  [-0.016, 0.15],
+  [0.016, 0.15],
+  [0.031, 0.145],
+  [0.038, 0.136],
+  [0.038, 0.112],
+  [0.017, 0.098],
+  [0.02, 0.038],
+  [0.072, 0.022],
+  [0.072, 0.0],
+  [-0.072, 0.0],
+];
 
 /**
  * 2.5D 階梯等高層／連續山地地形層（含 CAD 等高邊線、明挖基坑邊線與剖面挖空防遮擋）。
@@ -1092,91 +1432,6 @@ export function buildTerrainGroup(layout: FreeformStationLayout): THREE.Group | 
   return group;
 }
 
-function buildTunnelPortalGroup(
-  point: THREE.Vector3,
-  tangentOutward: THREE.Vector3,
-  concreteMat: THREE.Material,
-  darkConcreteMat: THREE.Material,
-  tunnelInnerMat: THREE.Material,
-  lineAccentMat: THREE.Material,
-  deepVoidMat: THREE.Material
-): THREE.Group {
-  const g = new THREE.Group();
-  g.position.set(point.x, -TRACK_DROP_M, point.z);
-  g.rotation.y = Math.atan2(tangentOutward.x, tangentOutward.z);
-
-  const innerR = 2.18;
-  const wallH = 1.65;
-  const headW = 6.3;
-  const headH = wallH + innerR + 1.08;
-
-  const shape = new THREE.Shape();
-  shape.moveTo(-headW / 2, -0.35);
-  shape.lineTo(-headW / 2, headH - 0.5);
-  shape.lineTo(-headW / 2 + 0.5, headH);
-  shape.lineTo(headW / 2 - 0.5, headH);
-  shape.lineTo(headW / 2, headH - 0.5);
-  shape.lineTo(headW / 2, -0.35);
-  shape.lineTo(innerR, -0.35);
-  shape.lineTo(innerR, wallH);
-  shape.absarc(0, wallH, innerR, 0, Math.PI, false);
-  shape.lineTo(-innerR, -0.35);
-  shape.closePath();
-
-  const portalGeo = new THREE.ExtrudeGeometry(shape, {
-    depth: 1.5,
-    bevelEnabled: true,
-    bevelThickness: 0.14,
-    bevelSize: 0.12,
-    bevelSegments: 2,
-    curveSegments: 24,
-  });
-  const portalMesh = new THREE.Mesh(portalGeo, concreteMat);
-  portalMesh.castShadow = true;
-  portalMesh.receiveShadow = true;
-  g.add(portalMesh);
-
-  const cap = new THREE.Mesh(new THREE.BoxGeometry(headW + 0.34, 0.28, 1.9), darkConcreteMat);
-  cap.position.set(0, headH + 0.12, 0.74);
-  g.add(cap);
-
-  const accent = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.22, 0.12), lineAccentMat);
-  accent.position.set(0, headH - 0.52, -0.15);
-  g.add(accent);
-
-  const barrelOuterShape = new THREE.Shape();
-  barrelOuterShape.moveTo(-innerR - 0.24, -0.2);
-  barrelOuterShape.lineTo(-innerR - 0.24, wallH);
-  barrelOuterShape.absarc(0, wallH, innerR + 0.24, Math.PI, 0, true);
-  barrelOuterShape.lineTo(innerR + 0.24, -0.2);
-  barrelOuterShape.lineTo(innerR - 0.02, -0.2);
-  barrelOuterShape.lineTo(innerR - 0.02, wallH);
-  barrelOuterShape.absarc(0, wallH, innerR - 0.02, 0, Math.PI, false);
-  barrelOuterShape.lineTo(-innerR + 0.02, -0.2);
-  barrelOuterShape.closePath();
-
-  const barrelGeo = new THREE.ExtrudeGeometry(barrelOuterShape, {
-    depth: 5.8,
-    bevelEnabled: false,
-    curveSegments: 20,
-  });
-  const barrel = new THREE.Mesh(barrelGeo, tunnelInnerMat);
-  barrel.position.z = 1.25;
-  g.add(barrel);
-
-  const capShape = new THREE.Shape();
-  capShape.moveTo(-innerR, -0.2);
-  capShape.lineTo(-innerR, wallH);
-  capShape.absarc(0, wallH, innerR, Math.PI, 0, true);
-  capShape.lineTo(innerR, -0.2);
-  capShape.closePath();
-  const capEnd = new THREE.Mesh(new THREE.ShapeGeometry(capShape, 20), deepVoidMat);
-  capEnd.position.z = 6.95;
-  g.add(capEnd);
-
-  return g;
-}
-
 function distToPointSegment(
   px: number,
   pz: number,
@@ -1239,6 +1494,54 @@ export function disposeObjectTree(root: THREE.Object3D): void {
   }
 }
 
+interface SharedStationTextures {
+  concourseTex: THREE.CanvasTexture;
+  paidTex: THREE.CanvasTexture;
+  platformTex: THREE.CanvasTexture;
+  tactileTex: THREE.CanvasTexture;
+  tactileGrayTex: THREE.CanvasTexture;
+  warningStripeTex: THREE.CanvasTexture;
+  slabTrackTex: THREE.CanvasTexture;
+  ballastTrackTex: THREE.CanvasTexture;
+}
+const sharedTextureCache = new Map<number, SharedStationTextures>();
+
+function getSharedStationTextures(maxAniso: number): SharedStationTextures {
+  const key = Math.max(1, Math.min(8, Math.round(maxAniso)));
+  const cached = sharedTextureCache.get(key);
+  if (cached) return cached;
+  const bundle: SharedStationTextures = {
+    concourseTex: createTerrazzoTexture(
+      '#eee8dc',
+      '#d9d0c0',
+      'rgba(148,136,118,0.14)',
+      'rgba(255,255,255,0.28)',
+      key
+    ),
+    paidTex: createTerrazzoTexture(
+      '#dfe7ef',
+      '#c6d2de',
+      'rgba(100,116,139,0.12)',
+      'rgba(255,255,255,0.32)',
+      key
+    ),
+    platformTex: createTerrazzoTexture(
+      '#e3e6eb',
+      '#cdd2da',
+      'rgba(100,116,139,0.12)',
+      'rgba(255,255,255,0.24)',
+      key
+    ),
+    tactileTex: createTactileTexture(key),
+    tactileGrayTex: createTactileGrayTexture(key),
+    warningStripeTex: createWarningStripeTexture(key),
+    slabTrackTex: createSlabTrackTexture(key),
+    ballastTrackTex: createBallastTrackTexture(key),
+  };
+  sharedTextureCache.set(key, bundle);
+  return bundle;
+}
+
 /**
  * 單一 stationGroup 架構（§1.1 樹狀規範）：
  * floorsGroup / tracksGroup / verticalCoresGroup / entrancesGroup / equipmentGroup / cadOverlayGroup
@@ -1285,53 +1588,55 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
     return floorStates[fid] !== 'hidden';
   });
 
-  // 高粗糙度建築磨石子與盲道貼圖
-  const concourseTex = createTerrazzoTexture(
-    '#eee8dc',
-    '#d9d0c0',
-    'rgba(148,136,118,0.14)',
-    'rgba(255,255,255,0.28)',
-    maxAniso
-  );
-  const paidTex = createTerrazzoTexture(
-    '#dfe7ef',
-    '#c6d2de',
-    'rgba(100,116,139,0.12)',
-    'rgba(255,255,255,0.32)',
-    maxAniso
-  );
-  const platformTex = createTerrazzoTexture(
-    '#e3e6eb',
-    '#cdd2da',
-    'rgba(100,116,139,0.12)',
-    'rgba(255,255,255,0.24)',
-    maxAniso
-  );
-  const tactileTex = createTactileTexture(maxAniso);
-  const tactileGrayTex = createTactileGrayTexture(maxAniso);
-  const warningStripeTex = createWarningStripeTexture(maxAniso);
-  extraDisposables.push(concourseTex, paidTex, platformTex, tactileTex, tactileGrayTex, warningStripeTex);
+  // 共用快取的高粗糙度建築磨石子與盲道貼圖（避免每次選取或編修重繪 8 張 CanvasTexture 造成卡頓）
+  const {
+    concourseTex,
+    paidTex,
+    platformTex,
+    tactileTex,
+    tactileGrayTex,
+    warningStripeTex,
+    slabTrackTex,
+    ballastTrackTex,
+  } = getSharedStationTextures(maxAniso);
 
   // 溫潤低反光建築沙盤 PBR 材質（§6.2）
   const concreteMat = new THREE.MeshStandardMaterial({ color: RENDER_PALETTE.concrete, roughness: 0.88, metalness: 0.03 });
   const darkConcreteMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.84, metalness: 0.06 });
   const columnMat = new THREE.MeshStandardMaterial({ color: 0xdce1e7, roughness: 0.82, metalness: 0.03 });
   const ballastSlabMat = new THREE.MeshStandardMaterial({
-    color: 0x828b96,
-    roughness: 0.94,
-    metalness: 0.02,
+    map: slabTrackTex,
+    color: 0xffffff,
+    roughness: 0.9,
+    metalness: 0.03,
   });
   const ballastMat = new THREE.MeshStandardMaterial({
-    color: 0x525d6b,
+    map: ballastTrackTex,
+    color: 0xffffff,
     roughness: 0.96,
-    metalness: 0.02,
+    metalness: 0.01,
   });
-  const curbMat = new THREE.MeshStandardMaterial({ color: 0x6b7582, roughness: 0.88, metalness: 0.04 });
-  const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x8b95a3, roughness: 0.9, metalness: 0.04 });
-  const fastenerMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.48, metalness: 0.68 });
-  const railSteelMat = new THREE.MeshStandardMaterial({ color: 0xd2dae3, roughness: 0.32, metalness: 0.72 });
-  const guardRailMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.42, metalness: 0.72 });
-  const stainlessMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.34, metalness: 0.72 });
+  const curbMat = new THREE.MeshStandardMaterial({ color: 0x7a8593, roughness: 0.84, metalness: 0.05 });
+  const sleeperMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88, metalness: 0.03 });
+  const fastenerMat = new THREE.MeshStandardMaterial({ color: 0x2f3b4a, roughness: 0.44, metalness: 0.72 });
+  const railSteelMat = new THREE.MeshStandardMaterial({
+    color: 0xd8e0ea,
+    roughness: 0.24,
+    metalness: 0.86,
+    envMapIntensity: 0.95,
+  });
+  const guardRailMat = new THREE.MeshStandardMaterial({
+    color: 0x6b7788,
+    roughness: 0.36,
+    metalness: 0.78,
+    envMapIntensity: 0.72,
+  });
+  const frogPlateMat = new THREE.MeshStandardMaterial({
+    color: 0x475569,
+    roughness: 0.42,
+    metalness: 0.65,
+  });
+  const stainlessMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.32, metalness: 0.74 });
   const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x2a3545, roughness: 0.48, metalness: 0.5 });
   const rubberMat = new THREE.MeshStandardMaterial({ color: 0x1b2430, roughness: 0.88, metalness: 0.02 });
   const glassMat = new THREE.MeshPhysicalMaterial({
@@ -1379,12 +1684,6 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
     transparent: true,
     opacity: 0.8,
   });
-  const tunnelInnerMat = new THREE.MeshStandardMaterial({ color: 0x263140, roughness: 0.94, metalness: 0.04 });
-  const deepVoidMat = new THREE.MeshStandardMaterial({
-    color: 0x0f172a,
-    roughness: 1,
-    side: THREE.DoubleSide,
-  });
   extraDisposables.push(
     concreteMat,
     darkConcreteMat,
@@ -1396,6 +1695,7 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
     fastenerMat,
     railSteelMat,
     guardRailMat,
+    frogPlateMat,
     stainlessMat,
     darkMetalMat,
     rubberMat,
@@ -1405,12 +1705,11 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
     ledGreenMat,
     ledAmberMat,
     ledRedMat,
-    selectedMat,
-    tunnelInnerMat,
-    deepVoidMat
+    selectedMat
   );
 
   const sleeperMatrices: THREE.Matrix4[] = [];
+  const sleeperColors: THREE.Color[] = [];
   const fastenerMatrices: THREE.Matrix4[] = [];
   const tempObj = new THREE.Object3D();
 
@@ -1643,9 +1942,60 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
 
     // 2) 單一中心線 Curve3 軌道 + 豎曲線縱坡 + 道床 + 枕木 + 扣件 + 鋼軌 + 倒角拱形洞門 + 橋墩
     const floorTracks = layout.tracks.filter((t) => t.floor === fid && t.points.length >= 2);
+    const floorTrackSampleSets = floorTracks.map((t) => {
+      const c = buildTrackCurve(t.points);
+      const len = c.getLength();
+      const isLine = c instanceof THREE.LineCurve3 || t.points.length <= 2;
+      const count = isLine ? Math.max(2, Math.round(len / 8)) : Math.max(16, Math.min(96, Math.round(len / 0.85)));
+      const pts: StationVec2[] = [];
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (let i = 0; i <= count; i += 1) {
+        const p = c.getPointAt(i / count);
+        pts.push({ x: p.x, z: p.z });
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      }
+      return { id: t.id, pts, minX, maxX, minZ, maxZ };
+    });
+    const distToTrackSet = (
+      wx: number,
+      wz: number,
+      set: { pts: StationVec2[]; minX: number; maxX: number; minZ: number; maxZ: number },
+      maxCheckDist = Infinity
+    ): number => {
+      if (
+        Number.isFinite(maxCheckDist) &&
+        (wx < set.minX - maxCheckDist ||
+          wx > set.maxX + maxCheckDist ||
+          wz < set.minZ - maxCheckDist ||
+          wz > set.maxZ + maxCheckDist)
+      ) {
+        return Infinity;
+      }
+      let minD = Infinity;
+      const pts = set.pts;
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const d = distToPointSegment(wx, wz, pts[i].x, pts[i].z, pts[i + 1].x, pts[i + 1].z);
+        if (d < minD) minD = d;
+      }
+      return minD;
+    };
+    const aabbOverlap = (
+      a: { minX: number; maxX: number; minZ: number; maxZ: number },
+      b: { minX: number; maxX: number; minZ: number; maxZ: number },
+      pad: number
+    ) =>
+      a.minX <= b.maxX + pad &&
+      a.maxX >= b.minX - pad &&
+      a.minZ <= b.maxZ + pad &&
+      a.maxZ >= b.minZ - pad;
     const terrainCfg = getTerrainConfig(layout);
     const trackSlopeProfiles = new Map<string, ReturnType<typeof buildSlopedTrackVerticalProfile>>();
-    const placedPortals: Array<{ x: number; z: number }> = [];
     const freeTrackEndpoints: Array<{
       id: string;
       x: number;
@@ -1655,101 +2005,366 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
       tz: number;
       hasPortal: boolean;
     }> = [];
-    for (const tr of floorTracks) {
+    for (let trIdx = 0; trIdx < floorTracks.length; trIdx += 1) {
+      const tr = floorTracks[trIdx];
       try {
         const curve = buildTrackCurve(tr.points);
         const slopeProfile = buildSlopedTrackVerticalProfile(curve, floorY, origin, layout);
         trackSlopeProfiles.set(tr.id, slopeProfile);
         const len = curve.getLength();
-        const segs = Math.max(24, Math.min(240, Math.round(len * 2.2)));
+        const myBounds = floorTrackSampleSets[trIdx];
+
+        const otherTrackSamples = floorTrackSampleSets.filter(
+          (s, idx) => idx !== trIdx && aabbOverlap(myBounds, s, 2.2)
+        );
+        const higherPrioritySets = floorTrackSampleSets.filter(
+          (s, idx) => idx < trIdx && aabbOverlap(myBounds, s, 3.6)
+        );
+        const isNearOtherTrack = (wx: number, wz: number, margin: number) =>
+          otherTrackSamples.some((set) => distToTrackSet(wx, wz, set, margin) < margin);
+        const distToHigherPriority = (wx: number, wz: number, maxD = 3.6) => {
+          let minD = Infinity;
+          for (const set of higherPrioritySets) {
+            const d = distToTrackSet(wx, wz, set, maxD);
+            if (d < minD) minD = d;
+          }
+          return minD;
+        };
+
+        // 支線／後建軌道在交會主線道床重疊區預先取樣平滑微降 18mm 表，避免建構時數十萬次距離運算
+        let hasDip = false;
+        const dipTableSize = Math.max(16, Math.min(80, Math.round(len / 1.0)));
+        const dipTable = higherPrioritySets.length > 0 ? new Float32Array(dipTableSize + 1) : null;
+        if (dipTable) {
+          for (let i = 0; i <= dipTableSize; i += 1) {
+            const p = curve.getPointAt(i / dipTableSize);
+            const d = distToHigherPriority(p.x, p.z, 3.5);
+            if (d < 3.4) {
+              const dip = -0.018 * (1.0 - THREE.MathUtils.smoothstep(d, 1.4, 3.4));
+              dipTable[i] = dip;
+              hasDip = true;
+            }
+          }
+        }
+        const bedOffsetY = (t: number) => {
+          const base = slopeProfile.getOffsetY(t);
+          if (!dipTable || !hasDip) return base;
+          const f = THREE.MathUtils.clamp(t, 0, 1) * dipTableSize;
+          const i0 = Math.floor(f);
+          const i1 = Math.min(dipTableSize, i0 + 1);
+          return base + THREE.MathUtils.lerp(dipTable[i0], dipTable[i1], f - i0);
+        };
+
+        // 依實際曲率自適應分段：直線軌道大幅減少冗餘頂點，曲線軌道保持柔滑高密度
+        let isEffectivelyStraight = curve instanceof THREE.LineCurve3 || tr.points.length <= 2;
+        if (!isEffectivelyStraight && tr.points.length >= 3) {
+          const tStart = curve.getTangentAt(0);
+          let maxAngle = 0;
+          for (let s = 1; s <= 6; s += 1) {
+            const ts = curve.getTangentAt(s / 6);
+            const dot = THREE.MathUtils.clamp(tStart.x * ts.x + tStart.z * ts.z, -1, 1);
+            if (1 - dot > maxAngle) maxAngle = 1 - dot;
+          }
+          if (maxAngle < 0.0004) isEffectivelyStraight = true;
+        }
+        const segs = isEffectivelyStraight
+          ? hasDip || terrainCfg.enabled
+            ? Math.max(16, Math.min(88, Math.round(len * 0.9)))
+            : Math.max(4, Math.min(20, Math.round(len / 6)))
+          : Math.max(24, Math.min(156, Math.round(len * 1.95)));
         const lineHex = lineColorMap.get(tr.lineId) ?? '#0284c7';
         const isSelected = selectedId === tr.id;
 
         const accentMat = new THREE.MeshStandardMaterial({
-          color: isSelected ? '#0284c7' : lineHex,
-          roughness: 0.55,
-          metalness: 0.1,
+          color: isSelected ? '#0ea5e9' : lineHex,
+          roughness: 0.42,
+          metalness: 0.06,
+          emissive: isSelected ? '#0284c7' : lineHex,
+          emissiveIntensity: isSelected ? 0.36 : 0.08,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
         });
         extraDisposables.push(accentMat);
 
         const trackGroup = new THREE.Group();
         const bedBaseY = -TRACK_DROP_M;
-        // 明確非重疊 Y 分層（零 polygonOffset 衝突）：
-        // 道床 [-1.32, -1.08] < 識別帶 [-1.07, -1.05] < 枕木 [-1.04, -0.92] < 扣件 [-0.92, -0.88] / 鋼軌 [-0.92, -0.78]
-        const bedTopY = bedBaseY + 0.02;
+        const bedTopY = bedBaseY + (isSelected ? 0.024 : 0.02);
         const activeBallastMat = tr.ballastType === 'ballast' ? ballastMat : ballastSlabMat;
 
-        // §3.4 整體混凝土／碎石道床
-        const bedGeo = buildCurveStripGeometry(
+        // §3.4 梯形倒角整體混凝土／碎石道床（帶銳利倒角硬邊法線與實心端頭封口）
+        const bedGeo = buildProfileSweepGeometry(
           curve,
-          TRACK_BED_WIDTH_M,
-          0.24,
+          TRACK_BED_PROFILE,
           0,
-          bedTopY,
+          bedTopY - 0.02,
           segs,
-          slopeProfile.getOffsetY
+          bedOffsetY,
+          2.6,
+          true,
+          true
         );
-        const bedMesh = new THREE.Mesh(bedGeo, isSelected ? selectedMat : activeBallastMat);
+        const bedMesh = new THREE.Mesh(bedGeo, activeBallastMat);
         bedMesh.receiveShadow = !isGhost;
+        bedMesh.castShadow = !isGhost;
         bedMesh.renderOrder = 1;
         trackGroup.add(bedMesh);
 
-        // 左右混凝土護坎
-        for (const side of [-1, 1]) {
-          const curbGeo = buildCurveStripGeometry(
-            curve,
-            0.22,
-            TRACK_DROP_M * 0.58,
-            side * (TRACK_BED_WIDTH_M * 0.5 - 0.08),
-            bedBaseY + TRACK_DROP_M * 0.52,
-            segs,
-            slopeProfile.getOffsetY
+        if (isSelected) {
+          const glowRailMat = new THREE.MeshBasicMaterial({
+            color: 0x0ea5e9,
+            transparent: true,
+            opacity: 0.85,
+          });
+          extraDisposables.push(glowRailMat);
+          for (const side of [-1, 1]) {
+            const sideGlow = new THREE.Mesh(
+              buildCurveStripGeometry(
+                curve,
+                0.085,
+                0.045,
+                side * 1.62,
+                bedTopY + 0.042,
+                segs,
+                bedOffsetY
+              ),
+              glowRailMat
+            );
+            sideGlow.renderOrder = 3;
+            trackGroup.add(sideGlow);
+          }
+          const haloMat = new THREE.MeshBasicMaterial({
+            color: 0x38bdf8,
+            transparent: true,
+            opacity: 0.18,
+            depthWrite: false,
+          });
+          extraDisposables.push(haloMat);
+          const haloMesh = new THREE.Mesh(
+            buildCurveStripGeometry(
+              curve,
+              TRACK_BED_WIDTH_M + 0.54,
+              0.028,
+              0,
+              bedBaseY - 0.22,
+              segs,
+              bedOffsetY
+            ),
+            haloMat
           );
-          const curb = new THREE.Mesh(curbGeo, curbMat);
-          curb.receiveShadow = !isGhost;
-          curb.renderOrder = 1;
-          trackGroup.add(curb);
+          haloMesh.renderOrder = 0;
+          trackGroup.add(haloMesh);
         }
 
-        // 路線色中心識別帶（位於枕木下方，不穿刺枕木與道岔）
-        const accentMesh = new THREE.Mesh(
-          buildCurveStripGeometry(
-            curve,
-            0.24,
-            0.02,
-            0,
-            bedBaseY + 0.05,
-            segs,
-            slopeProfile.getOffsetY
-          ),
-          accentMat
-        );
-        accentMesh.renderOrder = 2;
-        trackGroup.add(accentMesh);
+        // 左右倒角混凝土護坎（封口無空心）與連續俐落肩部識別線（避開枕木與斜角邊緣，絕不斷裂閃爍）
+        const curbTopY = bedBaseY + 0.15;
+        const curbOffset = 1.48; // 覆蓋 [1.41, 1.55]
+        const stripeOffset = 1.30; // 覆蓋 [1.25, 1.35]，與枕木(±1.20)及護坎(±1.41)各有 5cm 俐落間隙
+        const stripeTopY = bedTopY + 0.008;
 
-        // §3.4 鋼軌（軌距 1.435m，底面精準貼合枕木頂面 -0.92，頂面 -0.78）
+        if (otherTrackSamples.length === 0) {
+          for (const side of [-1, 1]) {
+            const curb = new THREE.Mesh(
+              buildProfileSweepGeometry(
+                curve,
+                CURB_PROFILE,
+                side * curbOffset,
+                curbTopY,
+                segs,
+                bedOffsetY,
+                3.0,
+                true,
+                true
+              ),
+              curbMat
+            );
+            curb.receiveShadow = !isGhost;
+            curb.renderOrder = 1;
+            trackGroup.add(curb);
+
+            const stripe = new THREE.Mesh(
+              buildCurveStripGeometry(
+                curve,
+                0.10,
+                0.012,
+                side * stripeOffset,
+                stripeTopY,
+                segs,
+                bedOffsetY
+              ),
+              accentMat
+            );
+            stripe.renderOrder = 2;
+            trackGroup.add(stripe);
+          }
+        } else {
+          // 以高密度線段距離精準切分護坎與肩線連續區間，交會邊界俐落收口
+          for (const side of [-1, 1]) {
+            let runPts: THREE.Vector3[] = [];
+            let runDys: number[] = [];
+            let stripePts: THREE.Vector3[] = [];
+            let stripeDys: number[] = [];
+            const makeIndexedOffset = (dys: number[]) => (t: number) => {
+              if (dys.length === 0) return 0;
+              const f = THREE.MathUtils.clamp(t, 0, 1) * (dys.length - 1);
+              const i0 = Math.floor(f);
+              const i1 = Math.min(dys.length - 1, i0 + 1);
+              return THREE.MathUtils.lerp(dys[i0], dys[i1], f - i0);
+            };
+            const flushCurb = () => {
+              if (runPts.length >= 2) {
+                const subCurve = new THREE.CatmullRomCurve3(runPts, false, 'centripetal', 0.5);
+                const subSegs = isEffectivelyStraight
+                  ? Math.max(4, Math.min(24, Math.round(subCurve.getLength() / 4)))
+                  : Math.max(8, Math.min(120, Math.round(subCurve.getLength() * 1.9)));
+                const curb = new THREE.Mesh(
+                  buildProfileSweepGeometry(
+                    subCurve,
+                    CURB_PROFILE,
+                    0,
+                    curbTopY,
+                    subSegs,
+                    makeIndexedOffset(runDys),
+                    3.0,
+                    true,
+                    true
+                  ),
+                  curbMat
+                );
+                curb.receiveShadow = !isGhost;
+                curb.renderOrder = 1;
+                trackGroup.add(curb);
+              }
+              runPts = [];
+              runDys = [];
+            };
+            const flushStripe = () => {
+              if (stripePts.length >= 2) {
+                const sCurve = new THREE.CatmullRomCurve3(stripePts, false, 'centripetal', 0.5);
+                const sSegs = isEffectivelyStraight
+                  ? Math.max(4, Math.min(24, Math.round(sCurve.getLength() / 4)))
+                  : Math.max(8, Math.min(120, Math.round(sCurve.getLength() * 1.9)));
+                const stripe = new THREE.Mesh(
+                  buildCurveStripGeometry(
+                    sCurve,
+                    0.10,
+                    0.012,
+                    0,
+                    stripeTopY,
+                    sSegs,
+                    makeIndexedOffset(stripeDys)
+                  ),
+                  accentMat
+                );
+                stripe.renderOrder = 2;
+                trackGroup.add(stripe);
+              }
+              stripePts = [];
+              stripeDys = [];
+            };
+            const sampleSteps = Math.max(20, Math.min(180, Math.round(len / 0.6)));
+            for (let i = 0; i <= sampleSteps; i += 1) {
+              const t = i / sampleSteps;
+              const p = curve.getPointAt(t);
+              const tan = curve.getTangentAt(t);
+              const tLen = Math.hypot(tan.x, tan.z);
+              const rx = tLen > 1e-5 ? -tan.z / tLen : 0;
+              const rz = tLen > 1e-5 ? tan.x / tLen : 1;
+              const dy = bedOffsetY(t);
+              const cx = p.x + rx * side * curbOffset;
+              const cz = p.z + rz * side * curbOffset;
+              const sx = p.x + rx * side * stripeOffset;
+              const sz = p.z + rz * side * stripeOffset;
+              if (isNearOtherTrack(cx, cz, 1.62)) {
+                flushCurb();
+              } else {
+                runPts.push(new THREE.Vector3(cx, 0, cz));
+                runDys.push(dy);
+              }
+              if (isNearOtherTrack(sx, sz, 1.56)) {
+                flushStripe();
+              } else {
+                stripePts.push(new THREE.Vector3(sx, 0, sz));
+                stripeDys.push(dy);
+              }
+            }
+            flushCurb();
+            flushStripe();
+          }
+        }
+
+        // §3.4 Vignoles 工字鋼軌（軌距 1.435m，硬邊分法線讓軌頭高光俐落逼真，底腳貼合枕木頂面 -0.92，軌頭頂面 -0.77）
         const sleeperBottomY = bedBaseY + 0.06;
         const sleeperTopY = sleeperBottomY + SLEEPER_HEIGHT_M;
         const railBottomY = sleeperTopY;
         const railTopY = railBottomY + RAIL_HEIGHT_M;
         for (const side of [-1, 1]) {
           const railMesh = new THREE.Mesh(
-            buildCurveStripGeometry(
+            buildProfileSweepGeometry(
               curve,
-              STATION_CONSTANTS.RAIL_HEAD_WIDTH,
-              RAIL_HEIGHT_M,
+              RAIL_VIGNOLES_PROFILE,
               side * (RAIL_GAUGE_M * 0.5),
-              railTopY,
+              railBottomY,
               segs,
-              slopeProfile.getOffsetY
+              slopeProfile.getOffsetY,
+              2.5,
+              true,
+              true
             ),
             railSteelMat
           );
+          railMesh.castShadow = false;
           railMesh.renderOrder = 4;
           trackGroup.add(railMesh);
         }
 
-        // §3.4 InstancedMesh 枕木（間距 0.65m、寬 2.4m、高 0.12m、厚 0.14m）與彈條扣件
+        // 道岔／交會區低矮內嵌轍叉襯板與喇叭口導軌（嚴格收斂於軌距內側，不再覆蓋枕木與鋼軌）
+        if (!isGhost && otherTrackSamples.length > 0) {
+          for (const endT of [0, 1]) {
+            const ep = curve.getPointAt(endT);
+            const eTan = curve.getTangentAt(endT);
+            const eLen = Math.hypot(eTan.x, eTan.z);
+            const nearOther = otherTrackSamples.some((set) => distToTrackSet(ep.x, ep.z, set, 1.45) < 1.35);
+            if (nearOther && eLen > 1e-4 && len > 3.2) {
+              const dyE = slopeProfile.getOffsetY(endT);
+              const tx = eTan.x / eLen;
+              const tz = eTan.z / eLen;
+              const sign = endT === 0 ? 1 : -1;
+              const cx = ep.x + tx * sign * 1.45;
+              const cz = ep.z + tz * sign * 1.45;
+              const yaw = Math.atan2(tx, tz);
+
+              // 低矮內嵌轍叉鑄鋼板（僅 0.56m 寬，藏於雙軌內部）
+              const plate = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.018, 1.05), frogPlateMat);
+              plate.position.set(cx, sleeperTopY + dyE + 0.008, cz);
+              plate.rotation.y = yaw;
+              plate.renderOrder = 2;
+              trackGroup.add(plate);
+
+              // 雙側喇叭口防脫軌護軌（端頭微向軌心內收）
+              const rx = -tz;
+              const rz = tx;
+              const baseOff = RAIL_GAUGE_M * 0.5 - 0.11;
+              for (const side of [-1, 1]) {
+                const grPts = [
+                  new THREE.Vector3(cx - tx * 1.05 + rx * side * (baseOff - 0.055), 0, cz - tz * 1.05 + rz * side * (baseOff - 0.055)),
+                  new THREE.Vector3(cx - tx * 0.72 + rx * side * baseOff, 0, cz - tz * 0.72 + rz * side * baseOff),
+                  new THREE.Vector3(cx + tx * 0.72 + rx * side * baseOff, 0, cz + tz * 0.72 + rz * side * baseOff),
+                  new THREE.Vector3(cx + tx * 1.05 + rx * side * (baseOff - 0.055), 0, cz + tz * 1.05 + rz * side * (baseOff - 0.055)),
+                ];
+                const grCurve = new THREE.CatmullRomCurve3(grPts, false, 'centripetal', 0.5);
+                const gr = new THREE.Mesh(
+                  buildCurveStripGeometry(grCurve, 0.044, 0.095, 0, railBottomY + dyE + 0.118, 12),
+                  guardRailMat
+                );
+                gr.renderOrder = 4;
+                trackGroup.add(gr);
+              }
+            }
+          }
+        }
+
+        // §3.4 InstancedMesh 削角單塊枕木（微色差變化）與彈條扣件（以精準線段距離自動讓位避免交會重疊閃爍）
         if (!isGhost) {
           const sleeperStep = STATION_CONSTANTS.SLEEPER_SPACING;
           const count = Math.max(2, Math.floor(len / sleeperStep));
@@ -1757,9 +2372,18 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
             const t = i / count;
             const p = curve.getPointAt(t);
             const dy = slopeProfile.getOffsetY(t);
-            const tan = curve.getTangentAt(t).normalize();
-            const yaw = Math.atan2(tan.x, tan.z);
-            const right = new THREE.Vector3(-tan.z, 0, tan.x).normalize();
+            // 若後建立的分支枕木落入主線核心（< 1.08m），精準省略重疊枕木杜絕穿透閃爍
+            if (higherPrioritySets.length > 0 && distToHigherPriority(p.x, p.z, 1.2) < 1.08) {
+              continue;
+            }
+            const tanRaw = curve.getTangentAt(t);
+            const tanLen = Math.hypot(tanRaw.x, tanRaw.z);
+            if (tanLen < 1e-5) continue;
+            const tanX = tanRaw.x / tanLen;
+            const tanZ = tanRaw.z / tanLen;
+            const yaw = Math.atan2(tanX, tanZ);
+            const rightX = -tanZ;
+            const rightZ = tanX;
 
             tempObj.position.set(
               p.x,
@@ -1770,12 +2394,16 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
             tempObj.scale.set(1, 1, 1);
             tempObj.updateMatrix();
             sleeperMatrices.push(tempObj.matrix.clone());
+            const tint = tr.ballastType === 'ballast'
+              ? 0.52 + ((i * 17 + trIdx * 31) % 7) * 0.025
+              : 0.58 + ((i * 13 + trIdx * 23) % 7) * 0.018;
+            sleeperColors.push(new THREE.Color(tint, tint + 0.015, tint + 0.032));
 
             for (const side of [-1, 1]) {
               tempObj.position.set(
-                p.x + right.x * side * (RAIL_GAUGE_M * 0.5),
-                floorY + sleeperTopY + dy + 0.02,
-                p.z + right.z * side * (RAIL_GAUGE_M * 0.5)
+                p.x + rightX * side * (RAIL_GAUGE_M * 0.5),
+                floorY + sleeperTopY + dy + 0.022,
+                p.z + rightZ * side * (RAIL_GAUGE_M * 0.5)
               );
               tempObj.rotation.set(0, yaw, 0);
               tempObj.scale.set(1, 1, 1);
@@ -1817,58 +2445,11 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
         }
       }
 
-      // 洞門去重與邊界判定：只允許放在真正進出站體邊界的自由端點，避免沿側邊/銜接點重複堆疊一排洞門
-      const canPlacePortalAt = (pt: THREE.Vector3, isStart: boolean): boolean => {
-        const otherTracks = floorTracks.filter((ot) => ot.id !== tr.id);
-        for (const ot of otherTracks) {
-          const oc = buildTrackCurve(ot.points);
-          const samples = 24;
-          for (let i = 0; i <= samples; i += 1) {
-            const op = oc.getPointAt(i / samples);
-            if (Math.hypot(op.x - pt.x, op.z - pt.z) < 2.6) {
-              return false; // 已銜接至其他軌道，屬於內部節點
-            }
-          }
-        }
-        // 同樓層歐氏距離去重（2.4m 內不疊加），避免重複生成一排洞門且不誤傷 4.4m 平行雙線
-        if (placedPortals.some((pp) => Math.hypot(pp.x - pt.x, pp.z - pt.z) < 2.4)) {
-          return false;
-        }
-        // 避免在軌道內部（起終點重複頂點）重複疊加
-        if (isStart && tr.points.length >= 2) {
-          const pNext = tr.points[1];
-          if (Math.hypot(pNext.x - pt.x, pNext.z - pt.z) < 0.8) return false;
-        }
-        placedPortals.push({ x: pt.x, z: pt.z });
-        return true;
-      };
-
+      // 軌道終端（死端／折返／端頭）保持開放乾淨，不生成隧道洞門，僅在需要時保留端頭止衝擋
       const p0 = curve.getPointAt(0);
       const dy0 = slopeProfile.getOffsetY(0);
       const t0 = curve.getTangentAt(0).normalize().negate();
-      const placedStartPortal = Boolean(tr.hasStartPortal && canPlacePortalAt(p0, true));
-      if (placedStartPortal) {
-        const portal = buildTunnelPortalGroup(
-          p0,
-          t0,
-          concreteMat,
-          darkConcreteMat,
-          tunnelInnerMat,
-          accentMat,
-          deepVoidMat
-        );
-        portal.position.y += dy0;
-        if (terrainCfg.enabled) {
-          for (const side of [-1, 1]) {
-            const wing = new THREE.Mesh(new THREE.BoxGeometry(0.45, 5.0, 4.2), concreteMat);
-            wing.position.set(side * 3.4, 2.0, -1.6);
-            wing.rotation.y = side * 0.35;
-            wing.castShadow = true;
-            portal.add(wing);
-          }
-        }
-        trackGroup.add(portal);
-      } else if (tr.hasStartBuffer || tr.isTurnback) {
+      if (tr.hasStartBuffer || tr.isTurnback) {
         const buf = buildBufferStopGroup(p0, t0, darkMetalMat, stainlessMat, extraDisposables);
         buf.position.y += dy0;
         trackGroup.add(buf);
@@ -1877,38 +2458,15 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
       const p1 = curve.getPointAt(1);
       const dy1 = slopeProfile.getOffsetY(1);
       const t1 = curve.getTangentAt(1).normalize();
-      const placedEndPortal = Boolean(tr.hasEndPortal && canPlacePortalAt(p1, false));
-      if (placedEndPortal) {
-        const portal = buildTunnelPortalGroup(
-          p1,
-          t1,
-          concreteMat,
-          darkConcreteMat,
-          tunnelInnerMat,
-          accentMat,
-          deepVoidMat
-        );
-        portal.position.y += dy1;
-        if (terrainCfg.enabled) {
-          for (const side of [-1, 1]) {
-            const wing = new THREE.BoxGeometry(0.45, 5.0, 4.2);
-            const wingMesh = new THREE.Mesh(wing, concreteMat);
-            wingMesh.position.set(side * 3.4, 2.0, -1.6);
-            wingMesh.rotation.y = side * 0.35;
-            wingMesh.castShadow = true;
-            portal.add(wingMesh);
-          }
-        }
-        trackGroup.add(portal);
-      } else if (tr.hasEndBuffer || tr.isTurnback) {
+      if (tr.hasEndBuffer || tr.isTurnback) {
         const buf = buildBufferStopGroup(p1, t1, darkMetalMat, stainlessMat, extraDisposables);
         buf.position.y += dy1;
         trackGroup.add(buf);
       }
 
       freeTrackEndpoints.push(
-        { id: tr.id, x: p0.x, z: p0.z, y: -TRACK_DROP_M + dy0 + 0.32, tx: t0.x, tz: t0.z, hasPortal: placedStartPortal },
-        { id: tr.id, x: p1.x, z: p1.z, y: -TRACK_DROP_M + dy1 + 0.32, tx: t1.x, tz: t1.z, hasPortal: placedEndPortal }
+        { id: tr.id, x: p0.x, z: p0.z, y: -TRACK_DROP_M + dy0 + 0.32, tx: t0.x, tz: t0.z, hasPortal: false },
+        { id: tr.id, x: p1.x, z: p1.z, y: -TRACK_DROP_M + dy1 + 0.32, tx: t1.x, tz: t1.z, hasPortal: false }
       );
 
         tagEntity(trackGroup, tr.id, 'track', fid);
@@ -1938,7 +2496,7 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
           const dx = b.x - a.x;
           const dz = b.z - a.z;
           const d = Math.hypot(dx, dz);
-          if (d <= 0.12 || d >= 6.5) continue;
+          if (d <= 0.25 || d >= 6.5) continue;
           const ux = dx / d;
           const uz = dz / d;
           const facingEachOther = a.tx * ux + a.tz * uz > 0.35 && -(b.tx * ux + b.tz * uz) > 0.35;
@@ -1968,7 +2526,7 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
         const isSelected = selectedId === sw.id;
         const swGroup = new THREE.Group();
         const bedBaseY = -TRACK_DROP_M;
-        const swBedTopY = bedBaseY + 0.032; // 比主線道床(-1.08)略高 1.2cm，杜絕共面閃爍
+        const swBedTopY = bedBaseY + 0.012; // 略低於主線道床(-1.08) 8mm，徹底杜絕共面隆起與色線閃爍
         const swSleeperBottomY = bedBaseY + 0.052; // 比主線枕木(-1.04)低 8mm，交叉處無 Z-fighting
         const sleeperTopY = bedBaseY + 0.06 + SLEEPER_HEIGHT_M;
         const railTopY = sleeperTopY + RAIL_HEIGHT_M;
@@ -1981,10 +2539,26 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
 
         for (const curve of curves) {
           const len = curve.getLength();
-          const segs = Math.max(24, Math.round(len * 2.4));
+          const segs = Math.max(32, Math.round(len * 3.0));
 
           const swBed = new THREE.Mesh(
-            buildCurveStripGeometry(curve, TRACK_BED_WIDTH_M * 0.82, 0.22, 0, swBedTopY, segs, swOffsetY),
+            buildProfileSweepGeometry(
+              curve,
+              [
+                [-1.42, -0.22],
+                [-1.24, 0.0],
+                [1.24, 0.0],
+                [1.42, -0.22],
+                [-1.42, -0.22],
+              ],
+              0,
+              swBedTopY,
+              segs,
+              swOffsetY,
+              2.6,
+              true,
+              true
+            ),
             isSelected ? selectedMat : ballastSlabMat
           );
           swBed.renderOrder = 1;
@@ -1992,7 +2566,17 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
 
           for (const side of [-1, 1]) {
             const rMesh = new THREE.Mesh(
-              buildCurveStripGeometry(curve, 0.105, RAIL_HEIGHT_M, side * (RAIL_GAUGE_M * 0.5), railTopY, segs, swOffsetY),
+              buildProfileSweepGeometry(
+                curve,
+                RAIL_VIGNOLES_PROFILE,
+                side * (RAIL_GAUGE_M * 0.5),
+                sleeperTopY,
+                segs,
+                swOffsetY,
+                2.5,
+                true,
+                true
+              ),
               railSteelMat
             );
             rMesh.renderOrder = 4;
@@ -2000,7 +2584,7 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
 
             // 防脫軌內側護軌條
             const gMesh = new THREE.Mesh(
-              buildCurveStripGeometry(curve, 0.055, 0.11, side * (RAIL_GAUGE_M * 0.5 - 0.14), railTopY - 0.03, segs, swOffsetY),
+              buildCurveStripGeometry(curve, 0.048, 0.095, side * (RAIL_GAUGE_M * 0.5 - 0.12), railTopY - 0.025, segs, swOffsetY),
               guardRailMat
             );
             gMesh.renderOrder = 4;
@@ -2046,6 +2630,7 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
               tempObj.scale.set(1.14, 1, 1);
               tempObj.updateMatrix();
               sleeperMatrices.push(tempObj.matrix.clone());
+              sleeperColors.push(new THREE.Color(0.54, 0.56, 0.59));
             }
           }
         }
@@ -2053,8 +2638,8 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
         if (sw.kind === 'scissors' && curves.length === 2) {
           const c0 = curves[0].getPointAt(0.5);
           const c1 = curves[1].getPointAt(0.5);
-          const frog = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.06, 1.5), fastenerMat);
-          frog.position.set((c0.x + c1.x) * 0.5, sleeperTopY + swOffsetY(0.5) + 0.03, (c0.z + c1.z) * 0.5);
+          const frog = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.022, 0.86), fastenerMat);
+          frog.position.set((c0.x + c1.x) * 0.5, sleeperTopY + swOffsetY(0.5) + 0.011, (c0.z + c1.z) * 0.5);
           frog.rotation.y = Math.PI / 4;
           frog.renderOrder = 3;
           swGroup.add(frog);
@@ -2165,18 +2750,23 @@ export function buildFreeformStationGroup(options: BuildStationOptions): THREE.G
     }
   }
 
-  // 6) 批次化 InstancedMesh 枕木（2.4m × 0.12m × 0.14m）與扣件（加入 tracksGroup）
+  // 6) 批次化 InstancedMesh 削角混凝土枕木（微色差變化）與扣件（加入 tracksGroup）
   if (sleeperMatrices.length > 0) {
-    const sleeperGeo = new THREE.BoxGeometry(
+    const sleeperGeo = buildContouredSleeperGeometry(
       STATION_CONSTANTS.SLEEPER_WIDTH,
       SLEEPER_HEIGHT_M,
       STATION_CONSTANTS.SLEEPER_THICKNESS
     );
     const sleeperInst = new THREE.InstancedMesh(sleeperGeo, sleeperMat, sleeperMatrices.length);
-    for (let i = 0; i < sleeperMatrices.length; i += 1) sleeperInst.setMatrixAt(i, sleeperMatrices[i]);
+    for (let i = 0; i < sleeperMatrices.length; i += 1) {
+      sleeperInst.setMatrixAt(i, sleeperMatrices[i]);
+      if (sleeperColors[i]) sleeperInst.setColorAt(i, sleeperColors[i]);
+    }
     sleeperInst.instanceMatrix.needsUpdate = true;
+    if (sleeperInst.instanceColor) sleeperInst.instanceColor.needsUpdate = true;
     sleeperInst.computeBoundingSphere();
     sleeperInst.receiveShadow = true;
+    sleeperInst.castShadow = false;
     sleeperInst.renderOrder = 2;
     tracksGroup.add(sleeperInst);
     extraDisposables.push(sleeperGeo);
@@ -2628,9 +3218,11 @@ function buildFixtureGroup(
     box.castShadow = !isGhost;
     g.add(box);
 
+    const throatMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 });
+    mats.extraDisposables.push(throatMat);
     const throat = new THREE.Mesh(
       new THREE.BoxGeometry(3.0, 2.35, 3.2),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 })
+      throatMat
     );
     throat.position.set(0, canopyBaseY + 1.18, 0.8);
     g.add(throat);
@@ -2681,9 +3273,11 @@ function buildFixtureGroup(
     const accentHex = (fx.lineId ? lineColorMap.get(fx.lineId) : undefined) ?? Array.from(lineColorMap.values())[0] ?? '#0284c7';
     const tex = createExitSignTextureWithColor(fx.label ?? 'A', accentHex, mats.maxAniso);
     mats.extraDisposables.push(tex);
+    const plaqueMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.45 });
+    mats.extraDisposables.push(plaqueMat);
     const plaque = new THREE.Mesh(
       new THREE.BoxGeometry(1.45, 1.45, 0.12),
-      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.45 })
+      plaqueMat
     );
     plaque.position.set(0, canopyBaseY + 3.9, 2.85);
     g.add(plaque);

@@ -29,6 +29,7 @@ import {
   disposeObjectTree,
 } from '../utils/station3dBuilder';
 import {
+  buildSmoothTrackDraftPoints,
   buildSwitchCurves,
   buildTrackCurve,
   clampExitToConcourse,
@@ -36,11 +37,13 @@ import {
   findBestSwitchCandidate,
   findNearestTrackSnapNode,
   getFloorY,
+  getSnapOutwardTangent,
   getStationOrigin,
   polygonAreaSqm,
   resolveGateClearance,
   uid,
   worldToStationLocal,
+  type TrackConnectMode,
   type TrackCurveMetrics,
   type TrackSnapNodeResult,
 } from '../utils/stationInteriorFreeform';
@@ -214,15 +217,30 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
   const rulerRef = useRef<THREE.Group | null>(null);
   const measureGroupRef = useRef<THREE.Group | null>(null);
   const requestRenderRef = useRef<(() => void) | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const maxAnisoRef = useRef<number>(4);
   const fitGoalRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
+  const terrainKeyRef = useRef<string>('');
+  const previewRafRef = useRef<number>(0);
+  const rebuildPreviewRef = useRef<(() => void) | null>(null);
+  const hoverPointRef = useRef<StationVec2 | null>(null);
+  const snapNodeRef = useRef<TrackSnapNodeResult | null>(null);
+  const lastHudSyncRef = useRef<number>(0);
+  const dragRafRef = useRef<number>(0);
+  const pendingDragRef = useRef<{ slabId: string; vertexIndex: number; x: number; z: number } | null>(null);
 
   const [draftPoints, setDraftPoints] = useState<StationVec2[]>([]);
-  const [hoverPoint, setHoverPoint] = useState<StationVec2 | null>(null);
-  const [snapNode, setSnapNode] = useState<TrackSnapNodeResult | null>(null);
+  const [slabHoverArea, setSlabHoverArea] = useState<number>(0);
+  const [snapActiveHud, setSnapActiveHud] = useState<boolean>(false);
+  const [trackConnectMode, setTrackConnectMode] = useState<TrackConnectMode>('auto');
+  const [shiftGridActive, setShiftGridActive] = useState<boolean>(false);
   const [trackPreviewMetrics, setTrackPreviewMetrics] = useState<TrackCurveMetrics | null>(null);
   const [measurePts, setMeasurePts] = useState<MeasurePoint3D[]>([]);
   const [budgetShortfallWan, setBudgetShortfallWan] = useState<number>(0);
+
+  const draftStartSnapRef = useRef<TrackSnapNodeResult | null>(null);
+  const rawHoverPtRef = useRef<StationVec2 | null>(null);
+  const shiftHeldRef = useRef<boolean>(false);
 
   const stateRef = useRef({
     layout,
@@ -242,8 +260,8 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     orthoLock,
     angleStepDeg,
     draftPoints,
-    hoverPoint,
-    snapNode,
+    trackConnectMode,
+    shiftGridActive,
     measurePts,
     onRotateByDelta,
     onSelectEntity,
@@ -270,8 +288,8 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     orthoLock,
     angleStepDeg,
     draftPoints,
-    hoverPoint,
-    snapNode,
+    trackConnectMode,
+    shiftGridActive,
     measurePts,
     onRotateByDelta,
     onSelectEntity,
@@ -283,9 +301,13 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
 
   useEffect(() => {
     setDraftPoints([]);
-    setSnapNode(null);
+    draftStartSnapRef.current = null;
+    snapNodeRef.current = null;
+    setSnapActiveHud(false);
+    setSlabHoverArea(0);
     setTrackPreviewMetrics(null);
     setBudgetShortfallWan(0);
+    if (activeTool !== 'track') setTrackConnectMode('auto');
     if (activeTool !== 'measure') setMeasurePts([]);
   }, [activeTool, activeFloor]);
 
@@ -329,12 +351,91 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     s.onSelectEntity({ id: nextSlab.id, type: 'slab' });
   };
 
-  const commitTrackDraft = (pts: StationVec2[]) => {
+  const resolveSmoothTrackPoints = (
+    rawPts: StationVec2[],
+    mode: TrackConnectMode,
+    startSnap: TrackSnapNodeResult | null,
+    endSnap: TrackSnapNodeResult | null
+  ): StationVec2[] => {
+    if (rawPts.length < 2) return rawPts;
+    const startTangent = getSnapOutwardTangent(startSnap, rawPts[1]);
+    const endTangent = endSnap
+      ? getSnapOutwardTangent(endSnap, rawPts[rawPts.length - 2])
+      : null;
+    // endSnap.tangent 為向外切線；到達該節點時須取反方向以便順接
+    const alignedEndTan = endTangent
+      ? { x: -endTangent.x, z: -endTangent.z }
+      : null;
+    return buildSmoothTrackDraftPoints(rawPts, {
+      connectMode: mode,
+      startTangent,
+      endTangent: alignedEndTan,
+      startStrict: startSnap ? startSnap.nodeKind === 'start' || startSnap.nodeKind === 'end' : false,
+      endStrict: endSnap ? endSnap.nodeKind === 'start' || endSnap.nodeKind === 'end' : false,
+      samplesPerSpan: 36,
+    });
+  };
+
+  const computeTrackSnapAt = (
+    x: number,
+    z: number,
+    shiftOn: boolean,
+    isSecondOrLaterPoint: boolean
+  ): TrackSnapNodeResult | null => {
     const s = stateRef.current;
-    if (pts.length < 2) {
+    const ignoreOpts =
+      isSecondOrLaterPoint && draftStartSnapRef.current && s.draftPoints.length > 0
+        ? {
+            ignoreTrackId:
+              draftStartSnapRef.current.nodeKind === 'tangent'
+                ? draftStartSnapRef.current.trackId
+                : undefined,
+            ignorePoint: s.draftPoints[0],
+            ignoreTangentRadius: 4.5,
+          }
+        : undefined;
+    if (shiftOn) {
+      // 按住 Shift 時強制吸附在 2m 網格上，僅在節點幾乎重合時沿用其切線方向
+      return findNearestTrackSnapNode(
+        s.layout,
+        s.activeFloor,
+        x,
+        z,
+        0.35,
+        s.nodeSnapEnabled,
+        s.tangentSnapEnabled,
+        ignoreOpts
+      );
+    }
+    return findNearestTrackSnapNode(
+      s.layout,
+      s.activeFloor,
+      x,
+      z,
+      STATION_CONSTANTS.SNAP_RADIUS_M,
+      s.nodeSnapEnabled,
+      s.tangentSnapEnabled,
+      ignoreOpts
+    );
+  };
+
+  const commitTrackDraft = (
+    rawPts: StationVec2[],
+    overrideEndSnap?: TrackSnapNodeResult | null
+  ) => {
+    const s = stateRef.current;
+    if (rawPts.length < 2) {
       setDraftPoints([]);
+      draftStartSnapRef.current = null;
       return;
     }
+    const endSnapToUse = overrideEndSnap !== undefined ? overrideEndSnap : snapNodeRef.current;
+    const pts = resolveSmoothTrackPoints(
+      rawPts,
+      s.trackConnectMode,
+      draftStartSnapRef.current,
+      endSnapToUse
+    );
     const estCost = buildTrackCurve(pts).getLength() * 0.0038;
     const aff = checkAffordable(estCost);
     if (!aff.ok) {
@@ -343,17 +444,6 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     }
     const startPt = pts[0];
     const endPt = pts[pts.length - 1];
-    const isNearCurve = (p: StationVec2, tr: FreeformTrack): boolean => {
-      const c = buildTrackCurve(tr.points);
-      for (let i = 0; i <= 24; i += 1) {
-        const cp = c.getPointAt(i / 24);
-        if (Math.hypot(cp.x - p.x, cp.z - p.z) < 3.0) return true;
-      }
-      return false;
-    };
-    const floorTracks = s.layout.tracks.filter((t) => t.floor === s.activeFloor && t.points.length >= 2);
-    const startConnected = floorTracks.some((t) => isNearCurve(startPt, t));
-    const endConnected = floorTracks.some((t) => isNearCurve(endPt, t));
 
     const nextTrack: FreeformTrack = {
       id: uid('tr'),
@@ -361,8 +451,9 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       lineId: s.selectedLineId,
       points: pts,
       direction: 'forward',
-      hasStartPortal: !startConnected,
-      hasEndPortal: !endConnected,
+      // 軌道終端不自動生成隧道洞門，保持開放乾淨
+      hasStartPortal: false,
+      hasEndPortal: false,
       ballastType: 'slab',
     };
     s.onCommitLayout((prev) => {
@@ -371,31 +462,71 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
         const tp0 = t.points[0];
         const tp1 = t.points[t.points.length - 1];
         const clearStart =
-          t.hasStartPortal &&
-          (Math.hypot(tp0.x - startPt.x, tp0.z - startPt.z) < 3.0 ||
-            Math.hypot(tp0.x - endPt.x, tp0.z - endPt.z) < 3.0);
+          Math.hypot(tp0.x - startPt.x, tp0.z - startPt.z) < 2.4 ||
+          Math.hypot(tp0.x - endPt.x, tp0.z - endPt.z) < 2.4;
         const clearEnd =
-          t.hasEndPortal &&
-          (Math.hypot(tp1.x - startPt.x, tp1.z - startPt.z) < 3.0 ||
-            Math.hypot(tp1.x - endPt.x, tp1.z - endPt.z) < 3.0);
+          Math.hypot(tp1.x - startPt.x, tp1.z - startPt.z) < 2.4 ||
+          Math.hypot(tp1.x - endPt.x, tp1.z - endPt.z) < 2.4;
         if (!clearStart && !clearEnd) return t;
         return {
           ...t,
-          ...(clearStart ? { hasStartPortal: false } : {}),
-          ...(clearEnd ? { hasEndPortal: false } : {}),
+          ...(clearStart ? { hasStartPortal: false, hasStartBuffer: false } : {}),
+          ...(clearEnd ? { hasEndPortal: false, hasEndBuffer: false } : {}),
         };
       });
       return { ...prev, tracks: [...updatedTracks, nextTrack] };
     });
     setDraftPoints([]);
-    setSnapNode(null);
+    draftStartSnapRef.current = null;
+    snapNodeRef.current = null;
+    setSnapActiveHud(false);
     setTrackPreviewMetrics(null);
     s.onSelectEntity({ id: nextTrack.id, type: 'track' });
   };
 
+  const schedulePreviewRebuild = () => {
+    if (previewRafRef.current) return;
+    previewRafRef.current = requestAnimationFrame(() => {
+      previewRafRef.current = 0;
+      rebuildPreviewRef.current?.();
+    });
+  };
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    const syncHoverWithShift = (shiftOn: boolean) => {
+      const raw = rawHoverPtRef.current;
+      if (!raw) return;
       const s = stateRef.current;
+      const snapped: StationVec2 = {
+        x: snapValue(raw.x, shiftOn),
+        z: snapValue(raw.z, shiftOn),
+      };
+      if (s.activeTool === 'track') {
+        const snap = computeTrackSnapAt(snapped.x, snapped.z, shiftOn, s.draftPoints.length > 0);
+        snapNodeRef.current = snap;
+        setSnapActiveHud(Boolean(snap && !shiftOn));
+        hoverPointRef.current = shiftOn ? snapped : snap ? snap.point : snapped;
+      } else {
+        hoverPointRef.current = snapped;
+      }
+      schedulePreviewRebuild();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+      const s = stateRef.current;
+      if (e.key === 'Shift' && !shiftHeldRef.current) {
+        shiftHeldRef.current = true;
+        setShiftGridActive(true);
+        syncHoverWithShift(true);
+        return;
+      }
       if (e.key === 'Enter' && s.draftPoints.length > 0) {
         if (s.activeTool.startsWith('slab-')) {
           e.preventDefault();
@@ -407,12 +538,63 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       } else if (e.key === 'Escape' && (s.draftPoints.length > 0 || s.measurePts.length > 0)) {
         e.stopPropagation();
         setDraftPoints([]);
+        draftStartSnapRef.current = null;
         setMeasurePts([]);
-        setSnapNode(null);
+        snapNodeRef.current = null;
+        setSnapActiveHud(false);
+      } else if (s.activeTool === 'track' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'r') {
+          e.preventDefault();
+          e.stopPropagation();
+          setTrackConnectMode((prev) => {
+            const next = prev === 'left90' ? 'auto' : 'left90';
+            s.onNotify?.(next === 'left90' ? '軌道連接：往左 90° 平滑轉向' : '軌道連接：自動切線對齊');
+            return next;
+          });
+        } else if (lower === 'y') {
+          e.preventDefault();
+          e.stopPropagation();
+          setTrackConnectMode((prev) => {
+            const next = prev === 'right90' ? 'auto' : 'right90';
+            s.onNotify?.(next === 'right90' ? '軌道連接：往右 90° 平滑轉向' : '軌道連接：自動切線對齊');
+            return next;
+          });
+        } else if (lower === 'g') {
+          e.preventDefault();
+          e.stopPropagation();
+          setTrackConnectMode((prev) => {
+            const next = prev === 's-curve' ? 'auto' : 's-curve';
+            s.onNotify?.(next === 's-curve' ? '軌道連接：S 型平滑曲線' : '軌道連接：自動切線對齊');
+            return next;
+          });
+        }
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift' && shiftHeldRef.current) {
+        shiftHeldRef.current = false;
+        setShiftGridActive(false);
+        syncHoverWithShift(false);
+      }
+    };
+
+    const onBlur = () => {
+      if (shiftHeldRef.current) {
+        shiftHeldRef.current = false;
+        setShiftGridActive(false);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -430,13 +612,18 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       powerPreference: 'high-performance',
     });
     const isSoftwareGl = detectSoftwareWebGL(renderer);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    // 上限 1.5x 在高分屏減少 ~44% 像素渲染負擔同時維持銳利度
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setSize(width, height);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.04;
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // 僅在幾何實際重建時更新陰影貼圖，平移／旋轉鏡頭期間零陰影重算開銷
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = !isSoftwareGl;
+    rendererRef.current = renderer;
     maxAnisoRef.current = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     container.appendChild(renderer.domElement);
 
@@ -521,18 +708,6 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     let disposed = false;
     let lastTime = performance.now();
 
-    const afterDraw = () => {
-      if (!isSoftwareGl) return;
-      const gl = renderer.getContext();
-      if (gl && 'fenceSync' in gl && typeof gl.fenceSync === 'function') {
-        const sync = (gl as WebGL2RenderingContext).fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-        if (sync) {
-          (gl as WebGL2RenderingContext).flush();
-          (gl as WebGL2RenderingContext).deleteSync(sync);
-        }
-      }
-    };
-
     const renderFrame = (now: number) => {
       rafId = 0;
       if (disposed) return;
@@ -565,7 +740,6 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
         mat.uniforms.uCenter.value.copy(controls.target);
       }
       renderer.render(scene, camera);
-      afterDraw();
       if (needsMore) requestRender();
     };
 
@@ -581,7 +755,12 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
     const hitPoint = new THREE.Vector3();
 
-    const getLocalPlanePoint = (clientX: number, clientY: number, shift: boolean): StationVec2 | null => {
+    const getLocalPlanePoint = (
+      clientX: number,
+      clientY: number,
+      shift: boolean,
+      saveRaw = false
+    ): StationVec2 | null => {
       const rect = renderer.domElement.getBoundingClientRect();
       pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -591,10 +770,17 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       floorPlane.constant = -fy;
       if (!raycaster.ray.intersectPlane(floorPlane, hitPoint)) return null;
       const local = worldToStationLocal(hitPoint.x, hitPoint.z, origin);
+      if (saveRaw) {
+        rawHoverPtRef.current = { x: local.x, z: local.z };
+      }
       const base = { x: snapValue(local.x, shift), z: snapValue(local.z, shift) };
       const s = stateRef.current;
       const last = s.draftPoints[s.draftPoints.length - 1];
-      return applyOrthoConstraint(last, base, s.orthoLock && !s.activeTool.startsWith('switch-'));
+      return applyOrthoConstraint(
+        last,
+        base,
+        !shift && s.orthoLock && !s.activeTool.startsWith('switch-')
+      );
     };
 
     const pickHandle = (clientX: number, clientY: number): THREE.Object3D | null => {
@@ -646,7 +832,7 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
         } else if (handle?.userData.handleType === 'slab-midpoint') {
           const slabId = handle.userData.slabId as string;
           const afterIdx = handle.userData.afterIndex as number;
-          const pt = getLocalPlanePoint(e.clientX, e.clientY, e.shiftKey);
+          const pt = getLocalPlanePoint(e.clientX, e.clientY, e.shiftKey || shiftHeldRef.current);
           if (pt) {
             stateRef.current.onCommitLayout((prev) => ({
               ...prev,
@@ -663,54 +849,90 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      const pt = getLocalPlanePoint(e.clientX, e.clientY, e.shiftKey);
+      const shiftOn = e.shiftKey || shiftHeldRef.current;
+      if (shiftOn !== shiftHeldRef.current) {
+        shiftHeldRef.current = shiftOn;
+        setShiftGridActive(shiftOn);
+      }
+      const s = stateRef.current;
+      // 選取／刪除／量測非拖曳狀態下直接跳過射線計算與預覽重建，徹底消除滑鼠移動卡頓
+      if (
+        !draggingVertex &&
+        (s.activeTool === 'select' || s.activeTool === 'delete' || s.activeTool === 'measure')
+      ) {
+        return;
+      }
+      const pt = getLocalPlanePoint(e.clientX, e.clientY, shiftOn, true);
       if (!pt) return;
 
       if (draggingVertex) {
-        const { slabId, vertexIndex } = draggingVertex;
-        const updater = (prev: FreeformStationLayout): FreeformStationLayout => ({
-          ...prev,
-          slabs: prev.slabs.map((sl) => {
-            if (sl.id !== slabId) return sl;
-            const nextPts = sl.points.map((v, i) => (i === vertexIndex ? { ...v, x: pt.x, z: pt.z } : v));
-            return { ...sl, points: nextPts };
-          }),
-        });
-        if (stateRef.current.onUpdateLayoutLive) stateRef.current.onUpdateLayoutLive(updater);
-        else stateRef.current.onCommitLayout(updater);
-        return;
-      }
-
-      const s = stateRef.current;
-      if (s.activeTool === 'track') {
-        const snap = findNearestTrackSnapNode(
-          s.layout,
-          s.activeFloor,
-          pt.x,
-          pt.z,
-          STATION_CONSTANTS.SNAP_RADIUS_M,
-          s.nodeSnapEnabled,
-          s.tangentSnapEnabled
-        );
-        setSnapNode(snap);
-        const effPt = snap ? snap.point : pt;
-        setHoverPoint(effPt);
-        if (s.draftPoints.length >= 1) {
-          setTrackPreviewMetrics(estimateTrackCurveMetrics([...s.draftPoints, effPt], s.layout, s.activeFloor));
-        } else {
-          setTrackPreviewMetrics(null);
+        pendingDragRef.current = {
+          slabId: draggingVertex.slabId,
+          vertexIndex: draggingVertex.vertexIndex,
+          x: pt.x,
+          z: pt.z,
+        };
+        if (!dragRafRef.current) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = 0;
+            const d = pendingDragRef.current;
+            pendingDragRef.current = null;
+            if (!d) return;
+            const updater = (prev: FreeformStationLayout): FreeformStationLayout => ({
+              ...prev,
+              slabs: prev.slabs.map((sl) => {
+                if (sl.id !== d.slabId) return sl;
+                const nextPts = sl.points.map((v, i) =>
+                  i === d.vertexIndex ? { ...v, x: d.x, z: d.z } : v
+                );
+                return { ...sl, points: nextPts };
+              }),
+            });
+            if (stateRef.current.onUpdateLayoutLive) stateRef.current.onUpdateLayoutLive(updater);
+            else stateRef.current.onCommitLayout(updater);
+          });
         }
         return;
       }
 
-      setSnapNode(null);
-      setTrackPreviewMetrics(null);
-      setHoverPoint(pt);
+      if (s.activeTool === 'track') {
+        const snap = computeTrackSnapAt(pt.x, pt.z, shiftOn, s.draftPoints.length > 0);
+        const nextHover = shiftOn ? pt : snap ? snap.point : pt;
+        const prevHover = hoverPointRef.current;
+        const prevSnap = snapNodeRef.current;
+        const sameSnap =
+          (prevSnap === null && snap === null) ||
+          (prevSnap !== null &&
+            snap !== null &&
+            prevSnap.trackId === snap.trackId &&
+            prevSnap.nodeKind === snap.nodeKind &&
+            Math.hypot(prevSnap.point.x - snap.point.x, prevSnap.point.z - snap.point.z) < 0.08);
+        if (prevHover && sameSnap && Math.hypot(prevHover.x - nextHover.x, prevHover.z - nextHover.z) < 0.1) {
+          return;
+        }
+        snapNodeRef.current = snap;
+        hoverPointRef.current = nextHover;
+        schedulePreviewRebuild();
+        return;
+      }
+
+      const prevHover = hoverPointRef.current;
+      if (prevHover && Math.hypot(prevHover.x - pt.x, prevHover.z - pt.z) < 0.1) {
+        return;
+      }
+      snapNodeRef.current = null;
+      hoverPointRef.current = pt;
+      schedulePreviewRebuild();
     };
 
     const onPointerUp = (e: PointerEvent) => {
       if (draggingVertex) {
         draggingVertex = null;
+        if (dragRafRef.current) {
+          cancelAnimationFrame(dragRafRef.current);
+          dragRafRef.current = 0;
+        }
+        pendingDragRef.current = null;
         controls.enabled = true;
         return;
       }
@@ -724,7 +946,8 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
           const s = stateRef.current;
           if (s.draftPoints.length > 0) {
             setDraftPoints([]);
-            setSnapNode(null);
+            snapNodeRef.current = null;
+            setSnapActiveHud(false);
             return;
           }
           const picked = pickEntity(e.clientX, e.clientY);
@@ -745,8 +968,16 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
 
       const s = stateRef.current;
       s.onContextInspect?.(null);
-      const rawPt = getLocalPlanePoint(e.clientX, e.clientY, e.shiftKey);
-      const pt = s.activeTool === 'track' && s.snapNode ? s.snapNode.point : rawPt;
+      const shiftOn = e.shiftKey || shiftHeldRef.current;
+      const rawPt = getLocalPlanePoint(e.clientX, e.clientY, shiftOn);
+      const freshTrackSnap =
+        s.activeTool === 'track' && rawPt
+          ? computeTrackSnapAt(rawPt.x, rawPt.z, shiftOn, s.draftPoints.length > 0)
+          : null;
+      const pt =
+        s.activeTool === 'track' && !shiftOn && freshTrackSnap
+          ? freshTrackSnap.point
+          : rawPt;
 
       if (s.activeTool === 'measure') {
         if (!rawPt) return;
@@ -792,6 +1023,21 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       }
 
       if (s.activeTool === 'track') {
+        if (s.draftPoints.length === 0) {
+          draftStartSnapRef.current = freshTrackSnap;
+          snapNodeRef.current = freshTrackSnap;
+          setSnapActiveHud(Boolean(freshTrackSnap && !shiftOn));
+          setDraftPoints([pt]);
+          return;
+        }
+        const prevPt = s.draftPoints[s.draftPoints.length - 1];
+        const segLen = Math.hypot(pt.x - prevPt.x, pt.z - prevPt.z);
+        if (segLen < 0.8) return;
+        // 往左 90°（R）/ 往右 90°（Y）/ S 型曲線（G）模式下，或第二下已精準吸附到目標軌道時，直接完成平滑銜接
+        if (s.trackConnectMode !== 'auto' || freshTrackSnap !== null) {
+          commitTrackDraft([...s.draftPoints, pt], freshTrackSnap);
+          return;
+        }
         setDraftPoints((prev) => [...prev, pt]);
         return;
       }
@@ -940,7 +1186,16 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     return () => {
       disposed = true;
       requestRenderRef.current = null;
+      rendererRef.current = null;
       if (rafId) cancelAnimationFrame(rafId);
+      if (previewRafRef.current) {
+        cancelAnimationFrame(previewRafRef.current);
+        previewRafRef.current = 0;
+      }
+      if (dragRafRef.current) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = 0;
+      }
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
@@ -999,6 +1254,9 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       });
       scene.add(stationGroup);
       modelRef.current = stationGroup;
+      if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+        rendererRef.current.shadowMap.needsUpdate = true;
+      }
     } catch (err) {
       console.error('[Station3D] rebuildStationScene failed:', err);
     }
@@ -1037,6 +1295,10 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       disposeObjectTree(rulerRef.current);
       rulerRef.current = null;
     }
+    if (formationRuler === 'off') {
+      requestRenderRef.current?.();
+      return;
+    }
     const rg = buildFormationRulerGroup(layout, formationRuler);
     if (rg) {
       const origin = getStationOrigin(layout);
@@ -1057,34 +1319,43 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       mg.remove(c);
       disposeObjectTree(c);
     }
+    if (measurePts.length === 0) {
+      requestRenderRef.current?.();
+      return;
+    }
     const origin = getStationOrigin(layout);
     mg.position.set(origin.x, origin.y, origin.z);
     mg.rotation.y = (-origin.yaw * Math.PI) / 180;
-    if (measurePts.length > 0) {
-      const mat = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
-      const sGeo = new THREE.SphereGeometry(0.42, 12, 12);
-      for (const p of measurePts) {
-        const m = new THREE.Mesh(sGeo, mat);
-        m.position.set(p.x, p.y + 0.25, p.z);
-        mg.add(m);
-      }
-      if (measurePts.length === 2) {
-        const a = measurePts[0];
-        const b = measurePts[1];
-        const lGeo = new THREE.BufferGeometry().setFromPoints([
-          new THREE.Vector3(a.x, a.y + 0.25, a.z),
-          new THREE.Vector3(b.x, b.y + 0.25, b.z),
-        ]);
-        mg.add(new THREE.Line(lGeo, new THREE.LineBasicMaterial({ color: 0x06b6d4 })));
-      }
+    const mat = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
+    const sGeo = new THREE.SphereGeometry(0.42, 12, 12);
+    for (const p of measurePts) {
+      const m = new THREE.Mesh(sGeo, mat);
+      m.position.set(p.x, p.y + 0.25, p.z);
+      mg.add(m);
+    }
+    if (measurePts.length === 2) {
+      const a = measurePts[0];
+      const b = measurePts[1];
+      const lGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(a.x, a.y + 0.25, a.z),
+        new THREE.Vector3(b.x, b.y + 0.25, b.z),
+      ]);
+      mg.add(new THREE.Line(lGeo, new THREE.LineBasicMaterial({ color: 0x06b6d4 })));
     }
     requestRenderRef.current?.();
   }, [measurePts, layout]);
 
-  // Rebuild independent terrain layer
+  // Rebuild independent terrain layer only when terrain config, origin, or slab footprint changes
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
+    const origin = getStationOrigin(layout);
+    const slabSig = layout.slabs
+      .map((s) => `${s.id}:${s.floor}:${s.points.length}:${Math.round(s.points[0]?.x ?? 0)},${Math.round(s.points[0]?.z ?? 0)}`)
+      .join('|');
+    const nextKey = `${JSON.stringify(layout.terrain ?? null)}|${origin.x},${origin.y},${origin.z},${origin.yaw}|${slabSig}`;
+    if (nextKey === terrainKeyRef.current) return;
+    terrainKeyRef.current = nextKey;
     if (terrainRef.current) {
       scene.remove(terrainRef.current);
       disposeObjectTree(terrainRef.current);
@@ -1095,11 +1366,14 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       scene.add(terrainGroup);
       terrainRef.current = terrainGroup;
     }
+    if (rendererRef.current && rendererRef.current.shadowMap.enabled) {
+      rendererRef.current.shadowMap.needsUpdate = true;
+    }
     requestRenderRef.current?.();
   }, [layout]);
 
-  // Ghost preview + cyan node/tangent snap ring + red over-budget warning preview
-  useEffect(() => {
+  // Imperative Ghost preview builder (invoked inside rAF on pointer move — zero React re-renders per pixel!)
+  const rebuildPreview = () => {
     const preview = previewRef.current;
     if (!preview) return;
     while (preview.children.length > 0) {
@@ -1108,27 +1382,49 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       disposeObjectTree(child);
     }
 
-    const origin = getStationOrigin(layout);
+    const s = stateRef.current;
+    const hoverPoint = hoverPointRef.current;
+    const snapNode = snapNodeRef.current;
+    const {
+      activeTool: curTool,
+      activeFloor: curFloor,
+      draftPoints: curDraft,
+      trackConnectMode: curMode,
+      shiftGridActive: curShift,
+      toolRotation: curRot,
+      layout: curLayout,
+      enforceBudget: curEnforce,
+      availableBudgetYi: curAvail,
+      baselineCostYi: curBase,
+      currentCostYi: curCost,
+    } = s;
+
+    const origin = getStationOrigin(curLayout);
     preview.position.set(origin.x, origin.y, origin.z);
     preview.rotation.y = (-origin.yaw * Math.PI) / 180;
 
-    const extraCost = estimateSingleActionCostYi(activeTool, draftPoints, hoverPoint);
-    const shortfallRaw = enforceBudget
-      ? Math.max(0, currentCostYi - baselineCostYi) + extraCost - availableBudgetYi
+    const extraCost = estimateSingleActionCostYi(curTool, curDraft, hoverPoint);
+    const shortfallRaw = curEnforce
+      ? Math.max(0, curCost - curBase) + extraCost - curAvail
       : 0;
     const affordable = shortfallRaw <= 0.005;
-    setBudgetShortfallWan(
-      !affordable && activeTool !== 'select' && activeTool !== 'delete' && activeTool !== 'measure'
+    const nextShortfall =
+      !affordable && curTool !== 'select' && curTool !== 'delete' && curTool !== 'measure'
         ? Math.max(1, Math.round(shortfallRaw * 10000))
-        : 0
-    );
+        : 0;
+    const now = performance.now();
+    const shouldSyncHud = now - lastHudSyncRef.current >= 75;
+    if (shouldSyncHud) {
+      lastHudSyncRef.current = now;
+      setBudgetShortfallWan((prev) => (prev === nextShortfall ? prev : nextShortfall));
+    }
 
-    if (!hoverPoint || activeTool === 'select' || activeTool === 'delete' || activeTool === 'measure') {
+    if (!hoverPoint || curTool === 'select' || curTool === 'delete' || curTool === 'measure') {
       requestRenderRef.current?.();
       return;
     }
 
-    const fy = getFloorY(activeFloor);
+    const fy = getFloorY(curFloor);
     const ghostColor = affordable ? 0x0284c7 : 0xef4444;
     const ghostMat = new THREE.MeshBasicMaterial({
       color: ghostColor,
@@ -1139,7 +1435,7 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     const lineMat = new THREE.LineBasicMaterial({ color: ghostColor });
 
     // §3.2 節點／切線青藍色發光吸附圓環與切線箭頭
-    if (snapNode && activeTool === 'track') {
+    if (snapNode && curTool === 'track') {
       const ringGeo = new THREE.RingGeometry(0.65, 1.05, 24);
       ringGeo.rotateX(-Math.PI / 2);
       const ring = new THREE.Mesh(
@@ -1149,20 +1445,27 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       ring.position.set(snapNode.point.x, fy + 0.25, snapNode.point.z);
       preview.add(ring);
 
-      const dir = new THREE.Vector3(snapNode.tangent.x, 0, snapNode.tangent.z).normalize();
-      const arrow = new THREE.ArrowHelper(
-        dir,
-        new THREE.Vector3(snapNode.point.x, fy + 0.35, snapNode.point.z),
-        4.2,
-        0x06b6d4,
-        1.1,
-        0.7
-      );
-      preview.add(arrow);
+      const dLen = Math.hypot(snapNode.tangent.x, snapNode.tangent.z);
+      if (dLen > 1e-4) {
+        const dir = new THREE.Vector3(snapNode.tangent.x / dLen, 0, snapNode.tangent.z / dLen);
+        const arrow = new THREE.ArrowHelper(
+          dir,
+          new THREE.Vector3(snapNode.point.x, fy + 0.35, snapNode.point.z),
+          4.2,
+          0x06b6d4,
+          1.1,
+          0.7
+        );
+        preview.add(arrow);
+      }
     }
 
-    if (activeTool.startsWith('slab-')) {
-      const pts = [...draftPoints, hoverPoint];
+    if (curTool.startsWith('slab-')) {
+      const pts = [...curDraft, hoverPoint];
+      if (shouldSyncHud && pts.length >= 3) {
+        const area = Math.round(polygonAreaSqm(pts));
+        setSlabHoverArea((prev) => (prev === area ? prev : area));
+      }
       const linePts = pts.map((p) => new THREE.Vector3(p.x, fy + 0.14, p.z));
       if (pts.length >= 3) linePts.push(new THREE.Vector3(pts[0].x, fy + 0.14, pts[0].z));
       preview.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), lineMat));
@@ -1182,52 +1485,172 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
         fillGeo.translate(0, fy + 0.09, 0);
         preview.add(new THREE.Mesh(fillGeo, ghostMat));
       }
-    } else if (activeTool === 'track') {
-      const pts = [...draftPoints, hoverPoint];
-      if (pts.length >= 2) {
-        const curve = buildTrackCurve(pts);
-        const linePts = curve
-          .getPoints(Math.max(16, pts.length * 14))
-          .map((v) => new THREE.Vector3(v.x, fy - 0.55, v.z));
-        preview.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), lineMat));
+    } else if (curTool === 'track') {
+      const rawPts = [...curDraft, hoverPoint];
+      const smoothPts =
+        rawPts.length >= 2
+          ? resolveSmoothTrackPoints(rawPts, curMode, draftStartSnapRef.current, snapNode)
+          : rawPts;
+
+      if (curShift) {
+        const crossMat = new THREE.LineBasicMaterial({ color: 0x0ea5e9 });
+        const crossGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(hoverPoint.x - 1.6, fy + 0.16, hoverPoint.z),
+          new THREE.Vector3(hoverPoint.x + 1.6, fy + 0.16, hoverPoint.z),
+          new THREE.Vector3(hoverPoint.x, fy + 0.16, hoverPoint.z - 1.6),
+          new THREE.Vector3(hoverPoint.x, fy + 0.16, hoverPoint.z + 1.6),
+        ]);
+        preview.add(new THREE.LineSegments(crossGeo, crossMat));
       }
+
+      if (smoothPts.length >= 2) {
+        const curve = buildTrackCurve(smoothPts);
+        const curveLen = curve.getLength();
+        const segCount = Math.max(24, Math.min(120, Math.round(curveLen * 2.0)));
+
+        const halfW = STATION_CONSTANTS.TRACK_BED_WIDTH * 0.5;
+        const halfGauge = STATION_CONSTANTS.STANDARD_GAUGE * 0.5;
+        const ribPos: number[] = [];
+        const ribIdx: number[] = [];
+        const linePts: THREE.Vector3[] = [];
+        const leftRailPts: THREE.Vector3[] = [];
+        const rightRailPts: THREE.Vector3[] = [];
+        let lastRx = 0;
+        let lastRz = 1;
+        for (let i = 0; i <= segCount; i += 1) {
+          const t = i / segCount;
+          const p = curve.getPointAt(t);
+          const tan = curve.getTangentAt(t);
+          const tLen = Math.hypot(tan.x, tan.z);
+          if (tLen > 1e-5) {
+            lastRx = -tan.z / tLen;
+            lastRz = tan.x / tLen;
+          }
+          ribPos.push(
+            p.x - lastRx * halfW,
+            fy - 0.92,
+            p.z - lastRz * halfW,
+            p.x + lastRx * halfW,
+            fy - 0.92,
+            p.z + lastRz * halfW
+          );
+          linePts.push(new THREE.Vector3(p.x, fy - 0.72, p.z));
+          leftRailPts.push(new THREE.Vector3(p.x - lastRx * halfGauge, fy - 0.76, p.z - lastRz * halfGauge));
+          rightRailPts.push(new THREE.Vector3(p.x + lastRx * halfGauge, fy - 0.76, p.z + lastRz * halfGauge));
+          if (i < segCount) {
+            const b = i * 2;
+            ribIdx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
+          }
+        }
+        const ribGeo = new THREE.BufferGeometry();
+        ribGeo.setAttribute('position', new THREE.Float32BufferAttribute(ribPos, 3));
+        ribGeo.setIndex(ribIdx);
+        ribGeo.computeVertexNormals();
+        preview.add(
+          new THREE.Mesh(
+            ribGeo,
+            new THREE.MeshBasicMaterial({
+              color: ghostColor,
+              transparent: true,
+              opacity: affordable ? 0.24 : 0.34,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            })
+          )
+        );
+
+        const railPreviewMat = new THREE.LineBasicMaterial({ color: affordable ? 0x0369a1 : 0xb91c1c });
+        preview.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(leftRailPts), railPreviewMat));
+        preview.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(rightRailPts), railPreviewMat));
+        preview.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), lineMat));
+
+        const startPt = curve.getPointAt(0);
+        const startTan = curve.getTangentAt(0);
+        const sLen = Math.hypot(startTan.x, startTan.z);
+        if (sLen > 1e-4) {
+          preview.add(
+            new THREE.ArrowHelper(
+              new THREE.Vector3(startTan.x / sLen, 0, startTan.z / sLen),
+              new THREE.Vector3(startPt.x, fy + 0.25, startPt.z),
+              3.2,
+              0x06b6d4,
+              0.85,
+              0.5
+            )
+          );
+        }
+        const endPt = curve.getPointAt(1);
+        const endTan = curve.getTangentAt(1);
+        const eLen = Math.hypot(endTan.x, endTan.z);
+        if (eLen > 1e-4) {
+          preview.add(
+            new THREE.ArrowHelper(
+              new THREE.Vector3(endTan.x / eLen, 0, endTan.z / eLen),
+              new THREE.Vector3(endPt.x, fy + 0.25, endPt.z),
+              3.6,
+              affordable ? 0x0284c7 : 0xef4444,
+              0.95,
+              0.55
+            )
+          );
+        }
+
+        if (shouldSyncHud) {
+          const nextSnapActive = Boolean(snapNode && !curShift);
+          setSnapActiveHud((prev) => (prev === nextSnapActive ? prev : nextSnapActive));
+          const nextMetrics = estimateTrackCurveMetrics(smoothPts, curLayout, curFloor);
+          setTrackPreviewMetrics((prev) =>
+            prev &&
+            prev.lengthM === nextMetrics.lengthM &&
+            prev.minRadiusM === nextMetrics.minRadiusM &&
+            prev.maxGradePermille === nextMetrics.maxGradePermille &&
+            prev.level === nextMetrics.level
+              ? prev
+              : nextMetrics
+          );
+        }
+      } else if (shouldSyncHud) {
+        setTrackPreviewMetrics((prev) => (prev === null ? prev : null));
+      }
+
       const dotGeo = new THREE.SphereGeometry(0.45, 10, 10);
-      for (const p of pts) {
+      for (const p of rawPts) {
         const dot = new THREE.Mesh(dotGeo, ghostMat);
         dot.position.set(p.x, fy + 0.12, p.z);
         preview.add(dot);
       }
     } else if (
-      activeTool === 'switch-single' ||
-      activeTool === 'switch-scissors' ||
-      activeTool === 'switch-turnout'
+      curTool === 'switch-single' ||
+      curTool === 'switch-scissors' ||
+      curTool === 'switch-turnout'
     ) {
       const swKind: FreeformSwitchKind =
-        activeTool === 'switch-scissors'
+        curTool === 'switch-scissors'
           ? 'scissors'
-          : activeTool === 'switch-turnout'
+          : curTool === 'switch-turnout'
           ? 'turnout'
           : 'single-crossover';
-      const cand = findBestSwitchCandidate(layout, activeFloor, hoverPoint.x, hoverPoint.z, swKind);
+      const cand = findBestSwitchCandidate(curLayout, curFloor, hoverPoint.x, hoverPoint.z, swKind);
       if (cand) {
-        const curves = buildSwitchCurves(cand, layout.tracks);
+        const curves = buildSwitchCurves(cand, curLayout.tracks);
         for (const c of curves) {
-          const pts = c.getPoints(24).map((v) => new THREE.Vector3(v.x, fy - 0.5, v.z));
-          const tube = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 24, 0.35, 6, false);
+          if (c.getLength() < 0.4) continue;
+          const pts = c.getPoints(22).map((v) => new THREE.Vector3(v.x, fy - 0.5, v.z));
+          const tube = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 22, 0.32, 6, false);
           preview.add(new THREE.Mesh(tube, ghostMat));
         }
       }
-    } else if (activeTool === 'wall' || activeTool === 'psd' || activeTool === 'gate') {
-      if (draftPoints.length === 1) {
-        const s = draftPoints[0];
-        const len = Math.max(0.5, Math.hypot(hoverPoint.x - s.x, hoverPoint.z - s.z));
-        const ang = -Math.atan2(hoverPoint.z - s.z, hoverPoint.x - s.x);
-        const h = activeTool === 'gate' ? 1.05 : STATION_CONSTANTS.PSD_HEIGHT_FULL;
+    } else if (curTool === 'wall' || curTool === 'psd' || curTool === 'gate') {
+      if (curDraft.length === 1) {
+        const st = curDraft[0];
+        const len = Math.max(0.5, Math.hypot(hoverPoint.x - st.x, hoverPoint.z - st.z));
+        const ang = -Math.atan2(hoverPoint.z - st.z, hoverPoint.x - st.x);
+        const h = curTool === 'gate' ? 1.05 : STATION_CONSTANTS.PSD_HEIGHT_FULL;
         const box = new THREE.Mesh(
-          new THREE.BoxGeometry(len, h, activeTool === 'gate' ? 1.45 : 0.36),
+          new THREE.BoxGeometry(len, h, curTool === 'gate' ? 1.45 : 0.36),
           ghostMat
         );
-        box.position.set((s.x + hoverPoint.x) * 0.5, fy + h * 0.5, (s.z + hoverPoint.z) * 0.5);
+        box.position.set((st.x + hoverPoint.x) * 0.5, fy + h * 0.5, (st.z + hoverPoint.z) * 0.5);
         box.rotation.y = ang;
         preview.add(box);
       } else {
@@ -1238,33 +1661,40 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
     } else {
       const g = new THREE.Group();
       g.position.set(hoverPoint.x, fy, hoverPoint.z);
-      g.rotation.y = (-toolRotation * Math.PI) / 180;
+      g.rotation.y = (-curRot * Math.PI) / 180;
       const box =
-        activeTool === 'exit'
+        curTool === 'exit'
           ? new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.8, 4.6), ghostMat)
-          : activeTool === 'elevator'
+          : curTool === 'elevator'
           ? new THREE.Mesh(new THREE.BoxGeometry(2.65, 5.2, 2.65), ghostMat)
-          : activeTool === 'service-desk'
+          : curTool === 'service-desk'
           ? new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 2.0, 16), ghostMat)
-          : activeTool === 'equipment-room'
+          : curTool === 'equipment-room'
           ? new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.2, 3.8), ghostMat)
-          : activeTool === 'tvm'
+          : curTool === 'tvm'
           ? new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.0, 0.8), ghostMat)
-          : activeTool === 'signage'
+          : curTool === 'signage'
           ? new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.72, 0.25), ghostMat)
           : new THREE.Mesh(new THREE.BoxGeometry(9.2, 1.4, 2.0), ghostMat);
-      box.position.y = activeTool === 'elevator' ? 0.5 : activeTool === 'signage' ? 3.2 : activeTool === 'escalator' || activeTool === 'stairs' ? -1.0 : 1.2;
+      box.position.y = curTool === 'elevator' ? 0.5 : curTool === 'signage' ? 3.2 : curTool === 'escalator' || curTool === 'stairs' ? -1.0 : 1.2;
       g.add(box);
       preview.add(g);
     }
 
     requestRenderRef.current?.();
+  };
+  rebuildPreviewRef.current = rebuildPreview;
+
+  useEffect(() => {
+    lastHudSyncRef.current = 0;
+    rebuildPreview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeTool,
     activeFloor,
     draftPoints,
-    hoverPoint,
-    snapNode,
+    trackConnectMode,
+    shiftGridActive,
     toolRotation,
     layout,
     enforceBudget,
@@ -1334,8 +1764,8 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
       className="relative h-full w-full select-none overflow-hidden bg-[#eef1f5]"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {(draftPoints.length > 0 || budgetShortfallWan > 0 || trackPreviewMetrics || activeTool === 'measure') && (
-        <div className="pointer-events-none absolute top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-300 bg-white/95 px-3.5 py-1.5 text-[11px] font-semibold shadow-md">
+      {(activeTool === 'track' || draftPoints.length > 0 || budgetShortfallWan > 0 || trackPreviewMetrics || activeTool === 'measure') && (
+        <div className="pointer-events-auto absolute top-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-slate-300 bg-white/95 px-3.5 py-1.5 text-[11px] font-semibold shadow-md">
           {budgetShortfallWan > 0 ? (
             <span className="text-rose-600">
               經費不足（缺口 ¥{budgetShortfallWan} 萬）
@@ -1350,26 +1780,58 @@ export const StationInterior3DEditor: React.FC<StationInterior3DEditorProps> = (
                 量測尺：請依序點擊兩點（已選 {measurePts.length}/2）
               </span>
             )
-          ) : activeTool === 'track' && trackPreviewMetrics ? (
-            <span
-              className={`font-mono ${
-                trackPreviewMetrics.level === 'error'
-                  ? 'text-rose-600'
-                  : trackPreviewMetrics.level === 'warn'
-                  ? 'text-amber-600'
-                  : 'text-emerald-700'
-              }`}
-            >
-              長 {trackPreviewMetrics.lengthM}m · R={trackPreviewMetrics.minRadiusM ?? '∞'}m · g={trackPreviewMetrics.maxGradePermille}‰
-              {snapNode ? ' · 已吸附' : ''}
-            </span>
+          ) : activeTool === 'track' ? (
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 rounded-full bg-slate-100 p-0.5 text-[10px]">
+                {(
+                  [
+                    { id: 'auto', label: '自動' },
+                    { id: 'left90', label: '左90° R' },
+                    { id: 'right90', label: '右90° Y' },
+                    { id: 's-curve', label: 'S曲線 G' },
+                  ] as ReadonlyArray<{ id: TrackConnectMode; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTrackConnectMode(item.id)}
+                    className={`rounded-full px-2 py-0.5 font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      trackConnectMode === item.id
+                        ? 'bg-sky-600 text-white'
+                        : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              {shiftGridActive && (
+                <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-800 whitespace-nowrap">
+                  網格吸附 (Shift)
+                </span>
+              )}
+              {trackPreviewMetrics ? (
+                <span
+                  className={`font-mono whitespace-nowrap ${
+                    trackPreviewMetrics.level === 'error'
+                      ? 'text-rose-600'
+                      : trackPreviewMetrics.level === 'warn'
+                      ? 'text-amber-600'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  長 {trackPreviewMetrics.lengthM}m · R={trackPreviewMetrics.minRadiusM ?? '∞'}m · g={trackPreviewMetrics.maxGradePermille}‰
+                  {snapActiveHud && !shiftGridActive ? ' · 已吸附' : ''}
+                </span>
+              ) : (
+                <span className="text-slate-600 whitespace-nowrap">
+                  Shift 網格 · R 左90° · Y 右90° · G S曲線
+                </span>
+              )}
+            </div>
           ) : activeTool.startsWith('slab-') ? (
             <span className="text-slate-700">
-              已選 {draftPoints.length} 個頂點（{draftPoints.length >= 3 ? `${Math.round(polygonAreaSqm([...draftPoints, ...(hoverPoint ? [hoverPoint] : [])]))}m²` : '繪製中'}）· 點擊起點／雙擊／Enter 封閉
-            </span>
-          ) : activeTool === 'track' ? (
-            <span className="text-slate-700">
-              樣條軌道 · 點擊設控制點（靠近端點自動吸附）· 雙擊／Enter 完成
+              已選 {draftPoints.length} 個頂點（{draftPoints.length >= 2 && slabHoverArea > 0 ? `${slabHoverArea}m²` : '繪製中'}）· 點擊起點／雙擊／Enter 封閉
             </span>
           ) : (
             <span className="text-slate-700">

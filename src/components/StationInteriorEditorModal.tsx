@@ -384,6 +384,7 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
       } else if (e.key === 'e' || e.key === 'E') {
         handleRotateByDelta(step);
       } else if (e.key === 'r' || e.key === 'R') {
+        if (activeTool === 'track') return;
         handleRotateByDelta(90);
       } else if (e.key === 'f' || e.key === 'F') {
         setFitCameraSignal((n) => n + 1);
@@ -404,7 +405,7 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [angleStepDeg, contextState, handleDeleteSelected, handleRedo, handleRotateByDelta, handleUndo, onClose, selectedEntity]);
+  }, [activeTool, angleStepDeg, contextState, handleDeleteSelected, handleRedo, handleRotateByDelta, handleUndo, onClose, selectedEntity]);
 
   const handleApplyTemplate = (tplId: FreeformTemplateId) => {
     setHistory((h) => [...h.slice(-24), cloneFreeformLayout(layout)]);
@@ -1429,30 +1430,34 @@ export const StationInteriorEditorModal: React.FC<StationInteriorEditorModalProp
               {selectedTrack && (
                 <div className="space-y-1.5 text-[10px]">
                   <label className="flex items-center justify-between text-slate-700">
-                    <span>起點拱形洞門</span>
+                    <span>起點端頭止衝擋</span>
                     <input
                       type="checkbox"
-                      checked={Boolean(selectedTrack.hasStartPortal)}
+                      checked={Boolean(selectedTrack.hasStartBuffer)}
                       onChange={(e) => {
                         setLayout((prev) => ({
                           ...prev,
                           tracks: prev.tracks.map((t) =>
-                            t.id === selectedTrack.id ? { ...t, hasStartPortal: e.target.checked } : t
+                            t.id === selectedTrack.id
+                              ? { ...t, hasStartBuffer: e.target.checked, hasStartPortal: false }
+                              : t
                           ),
                         }));
                       }}
                     />
                   </label>
                   <label className="flex items-center justify-between text-slate-700">
-                    <span>終點拱形洞門</span>
+                    <span>終點端頭止衝擋</span>
                     <input
                       type="checkbox"
-                      checked={Boolean(selectedTrack.hasEndPortal)}
+                      checked={Boolean(selectedTrack.hasEndBuffer)}
                       onChange={(e) => {
                         setLayout((prev) => ({
                           ...prev,
                           tracks: prev.tracks.map((t) =>
-                            t.id === selectedTrack.id ? { ...t, hasEndPortal: e.target.checked } : t
+                            t.id === selectedTrack.id
+                              ? { ...t, hasEndBuffer: e.target.checked, hasEndPortal: false }
+                              : t
                           ),
                         }));
                       }}
