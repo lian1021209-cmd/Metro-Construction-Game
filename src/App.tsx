@@ -44,6 +44,7 @@ import { ACHIEVEMENT_SPECS } from './utils/achievementsAndReports';
 import {
   buildTimelineEvents,
   projectNetworkAtReplayStep,
+  type ReplayOrderMode,
 } from './utils/buildTimeline';
 import {
   computeInstantNetRateWanPerDay,
@@ -233,7 +234,11 @@ export default function App() {
   const [replayProgress, setReplayProgress] = useState(0);
   const [replaySpeed, setReplaySpeed] = useState<ReplaySpeed>(4);
   const [replayShowFutureGhost, setReplayShowFutureGhost] = useState(true);
-  const [replayShowTrains, setReplayShowTrains] = useState(true);
+  const [replayShowTrains, setReplayShowTrains] = useState(false);
+  const [replayOrderMode, setReplayOrderMode] =
+    useState<ReplayOrderMode>('build-order');
+  const [replayCustomOrderIds, setReplayCustomOrderIds] = useState<string[]>([]);
+  const [replayReversedEventIds, setReplayReversedEventIds] = useState<string[]>([]);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -490,18 +495,49 @@ export default function App() {
     setReplayPlaying(false);
   }, [networkEpoch]);
 
-  const replayTimeline = useMemo(() => {
+  const replayBaseTimeline = useMemo(() => {
     if (!replayMode) return null;
     return buildTimelineEvents(
       stations,
       lines,
       depots,
       substations,
-      displayTotalMinute
+      displayTotalMinute,
+      { mode: 'build-order' }
     );
     // 進入回放後固定參考當前總分鐘基線，避免時鐘滴答重算整個時間軸
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [replayMode, stations, lines, depots, substations]);
+
+  const replayTimeline = useMemo(() => {
+    if (!replayMode || !replayBaseTimeline) return null;
+    if (replayOrderMode === 'build-order') {
+      return replayBaseTimeline;
+    }
+    return buildTimelineEvents(
+      stations,
+      lines,
+      depots,
+      substations,
+      displayTotalMinute,
+      {
+        mode: 'custom',
+        customOrderIds: replayCustomOrderIds,
+        reversedEventIds: replayReversedEventIds,
+      }
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    depots,
+    lines,
+    replayBaseTimeline,
+    replayCustomOrderIds,
+    replayMode,
+    replayOrderMode,
+    replayReversedEventIds,
+    stations,
+    substations,
+  ]);
 
   const replayProjection = useMemo(() => {
     if (!replayMode || !replayTimeline) return null;
@@ -509,18 +545,74 @@ export default function App() {
       { stations, lines, depots, substations },
       replayTimeline,
       replayProgress,
-      { showFutureGhost: replayShowFutureGhost }
+      {
+        showFutureGhost: replayShowFutureGhost,
+        reversedEventIds:
+          replayOrderMode === 'custom' ? replayReversedEventIds : undefined,
+      }
     );
   }, [
     depots,
     lines,
     replayMode,
+    replayOrderMode,
     replayProgress,
+    replayReversedEventIds,
     replayShowFutureGhost,
     replayTimeline,
     stations,
     substations,
   ]);
+
+  const handleChangeReplayOrderMode = useCallback(
+    (nextMode: ReplayOrderMode) => {
+      if (nextMode === 'custom' && replayBaseTimeline) {
+        const baseIds = replayBaseTimeline.events.map((ev) => ev.id);
+        setReplayCustomOrderIds((prev) => {
+          const validPrev = prev.filter((id) => baseIds.includes(id));
+          const missing = baseIds.filter((id) => !validPrev.includes(id));
+          return [...validPrev, ...missing];
+        });
+      }
+      setReplayOrderMode(nextMode);
+      setReplayProgress(0);
+      setReplayPlaying(true);
+    },
+    [replayBaseTimeline]
+  );
+
+  const handleMoveCustomReplayItem = useCallback(
+    (eventId: string, delta: -1 | 1) => {
+      if (!replayTimeline) return;
+      const ordered = replayTimeline.events.map((ev) => ev.id);
+      const idx = ordered.indexOf(eventId);
+      const targetIdx = idx + delta;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.length) return;
+      const next = [...ordered];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      setReplayCustomOrderIds(next);
+    },
+    [replayTimeline]
+  );
+
+  const handleToggleReverseReplayEvent = useCallback((eventId: string) => {
+    setReplayReversedEventIds((prev) =>
+      prev.includes(eventId)
+        ? prev.filter((id) => id !== eventId)
+        : [...prev, eventId]
+    );
+  }, []);
+
+  const handleResetCustomReplayOrder = useCallback(() => {
+    if (replayBaseTimeline) {
+      setReplayCustomOrderIds(replayBaseTimeline.events.map((ev) => ev.id));
+    } else {
+      setReplayCustomOrderIds([]);
+    }
+    setReplayReversedEventIds([]);
+    setReplayProgress(0);
+  }, [replayBaseTimeline]);
 
   useEffect(() => {
     if (!replayMode || !replayPlaying || !replayTimeline) return;
@@ -570,6 +662,7 @@ export default function App() {
     setFollowingTrainId(null);
     selectTarget(null);
     setToolMode('select');
+    setReplayShowTrains(false);
     setReplayProgress(0);
     setReplayPlaying(true);
     setReplayMode(true);
@@ -1185,6 +1278,8 @@ export default function App() {
           speed={replaySpeed}
           showFutureGhost={replayShowFutureGhost}
           showTrains={replayShowTrains}
+          orderMode={replayOrderMode}
+          reversedEventIds={replayReversedEventIds}
           currentEvent={replayProjection.currentEvent}
           displayTotalMinute={replayProjection.displayTotalMinute}
           completedStepCount={replayProjection.completedStepCount}
@@ -1196,6 +1291,10 @@ export default function App() {
           onChangeSpeed={setReplaySpeed}
           onToggleFutureGhost={() => setReplayShowFutureGhost((v) => !v)}
           onToggleShowTrains={() => setReplayShowTrains((v) => !v)}
+          onChangeOrderMode={handleChangeReplayOrderMode}
+          onMoveCustomItem={handleMoveCustomReplayItem}
+          onToggleReverseEvent={handleToggleReverseReplayEvent}
+          onResetCustomOrder={handleResetCustomReplayOrder}
           onRestart={() => {
             setReplayProgress(0);
             setReplayPlaying(true);

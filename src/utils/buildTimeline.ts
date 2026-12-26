@@ -6,11 +6,20 @@ import type {
   MetroSubstation,
   SegmentMeta,
 } from '../types/metro';
+import { sampleSegmentCurve } from './geometry';
 import {
   getLineSections,
   resolveLineSegmentMeta,
   syncLineWithSections,
 } from './lineSections';
+
+export type ReplayOrderMode = 'build-order' | 'custom';
+
+export interface BuildTimelineOptions {
+  mode?: ReplayOrderMode;
+  customOrderIds?: string[];
+  reversedEventIds?: string[];
+}
 
 export type BuildEventKind =
   | 'station'
@@ -68,10 +77,19 @@ export interface ReplayGhostSegment {
   waypoints?: GeoPoint[];
 }
 
+export interface ReplayContinuousLine {
+  key: string;
+  lineId: string;
+  color: string;
+  points: GeoPoint[];
+}
+
 export interface ReplayOverlayState {
   active: boolean;
   showFutureGhost: boolean;
   progress: number;
+  continuousLines: ReplayContinuousLine[];
+  ghostLines: ReplayContinuousLine[];
   growingSegments: ReplayGrowingSegment[];
   ghostSegments: ReplayGhostSegment[];
   ghostStations: Array<{ id: string; position: GeoPoint; name: string }>;
@@ -98,6 +116,111 @@ const KIND_PRIORITY: Record<BuildEventKind, number> = {
 
 function makePairKey(lineId: string, a: string, b: string): string {
   return a < b ? `${lineId}:${a}<->${b}` : `${lineId}:${b}<->${a}`;
+}
+
+/**
+ * 統一將線段方向調整為「由左至右、若左右相近則由上至下」：
+ * - 左側優先（lng 較小為起點）
+ * - 上側優先（lng 相近時 lat 較大為起點）
+ * 若起終點對調，同步反轉 waypoints 保持曲線一致。
+ */
+function orientLeftTopFirst(
+  fromPos: GeoPoint,
+  toPos: GeoPoint,
+  waypoints?: GeoPoint[]
+): { fromPos: GeoPoint; toPos: GeoPoint; waypoints?: GeoPoint[] } {
+  const dLng = fromPos.lng - toPos.lng;
+  const shouldSwap =
+    Math.abs(dLng) > 1e-5 ? dLng > 0 : fromPos.lat < toPos.lat;
+  if (!shouldSwap) {
+    return { fromPos, toPos, waypoints };
+  }
+  return {
+    fromPos: toPos,
+    toPos: fromPos,
+    waypoints: waypoints ? [...waypoints].reverse() : undefined,
+  };
+}
+
+function appendUniqueGeoPoint(out: GeoPoint[], pt: GeoPoint): void {
+  if (out.length === 0) {
+    out.push(pt);
+    return;
+  }
+  const prev = out[out.length - 1];
+  if (Math.hypot(prev.lat - pt.lat, prev.lng - pt.lng) > 1e-9) {
+    out.push(pt);
+  }
+}
+
+function sliceGeoPolylineByFraction(
+  pts: GeoPoint[],
+  fraction: number
+): GeoPoint[] {
+  if (pts.length < 2) return pts;
+  const clamped = Math.max(0, Math.min(1, fraction));
+  if (clamped >= 1) return pts;
+  if (clamped <= 0) return [pts[0]];
+
+  const segLens: number[] = [];
+  let totalLen = 0;
+  for (let i = 0; i < pts.length - 1; i += 1) {
+    const avgLatRad = ((pts[i].lat + pts[i + 1].lat) * 0.5 * Math.PI) / 180;
+    const cosLat = Math.max(0.2, Math.cos(avgLatRad));
+    const len = Math.hypot(
+      (pts[i + 1].lng - pts[i].lng) * cosLat,
+      pts[i + 1].lat - pts[i].lat
+    );
+    segLens.push(len);
+    totalLen += len;
+  }
+  if (totalLen <= 1e-12) return [pts[0]];
+
+  const targetLen = totalLen * clamped;
+  let accum = 0;
+  const sliced: GeoPoint[] = [pts[0]];
+  for (let i = 0; i < segLens.length; i += 1) {
+    const segLen = segLens[i];
+    if (accum + segLen >= targetLen) {
+      const localT = segLen > 1e-12 ? (targetLen - accum) / segLen : 0;
+      const tip: GeoPoint = {
+        lat: pts[i].lat + (pts[i + 1].lat - pts[i].lat) * localT,
+        lng: pts[i].lng + (pts[i + 1].lng - pts[i].lng) * localT,
+      };
+      appendUniqueGeoPoint(sliced, tip);
+      return sliced;
+    }
+    appendUniqueGeoPoint(sliced, pts[i + 1]);
+    accum += segLen;
+  }
+  return sliced;
+}
+
+function buildSectionGeoPoints(
+  line: MetroLine,
+  section: string[],
+  stations: Record<string, MetroStation>,
+  stepsPerSpan = 18
+): GeoPoint[] {
+  const out: GeoPoint[] = [];
+  for (let i = 0; i < section.length - 1; i += 1) {
+    const fromId = section[i];
+    const toId = section[i + 1];
+    const stA = stations[fromId];
+    const stB = stations[toId];
+    if (!stA || !stB) continue;
+    const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
+    const curve = sampleSegmentCurve(
+      stA.position,
+      stB.position,
+      meta.waypoints,
+      stepsPerSpan
+    );
+    for (const pt of curve) {
+      appendUniqueGeoPoint(out, pt);
+    }
+  }
+  return out;
 }
 
 export function getMaxBuildIndex(
@@ -156,14 +279,17 @@ export function buildTimelineEvents(
   lines: MetroLine[],
   depots: Record<string, MetroDepot>,
   substations: Record<string, MetroSubstation>,
-  fallbackCurrentMinute = 440
+  fallbackCurrentMinute = 440,
+  options?: BuildTimelineOptions
 ): BuildTimeline {
   const rawEvents: BuildTimelineEvent[] = [];
   const stationAdded = new Set<string>();
   const pairAdded = new Set<string>();
   let hasSyntheticStamps = false;
 
-  // 為缺乏時間戳的實體準備合理的合成基線（以現有線路 -> 分段 -> 車站順序遞增，展現自然的生長節奏）
+  const orderMode: ReplayOrderMode = options?.mode ?? 'build-order';
+
+  // 為缺乏時間戳的實體準備合理的合成基線
   let syntheticIdx = 1;
   const BASE_SYNTH_MINUTE = Math.max(
     440,
@@ -179,15 +305,35 @@ export function buildTimelineEvents(
     };
   };
 
-  // 先檢查既有最大時間戳，讓需要補齊的舊物件不會壓過已有時間戳
+  // 先檢查既有最大／最小時間戳，讓缺乏時間戳的預設既有路段排在新建造路段之前
   const existingMaxIdx = getMaxBuildIndex(stations, lines, depots, substations);
   const hasAnyRealStamp = existingMaxIdx > 0;
+  let existingMinIdx = Infinity;
+  let existingMinAt = Infinity;
+  if (hasAnyRealStamp) {
+    for (const line of lines) {
+      for (const sec of getLineSections(line)) {
+        for (let i = 0; i < sec.length - 1; i += 1) {
+          const meta = resolveLineSegmentMeta(line.segmentMeta, sec[i], sec[i + 1]);
+          if (typeof meta.buildIndex === 'number' && Number.isFinite(meta.buildIndex)) {
+            if (meta.buildIndex < existingMinIdx) {
+              existingMinIdx = meta.buildIndex;
+              existingMinAt =
+                typeof meta.builtAt === 'number' ? meta.builtAt : BASE_SYNTH_MINUTE;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(existingMinIdx)) existingMinIdx = 1;
+  if (!Number.isFinite(existingMinAt)) existingMinAt = BASE_SYNTH_MINUTE;
 
   if (hasAnyRealStamp) {
     syntheticIdx = 1;
   }
 
-  // 依照線路與區段順序先收集預設順序表，確保舊存檔回放呈現優雅的沿線推進
+  // 依照線路順序先收集預設順序表
   const orderedStationIds: string[] = [];
   const seenInLine = new Set<string>();
   for (const line of lines) {
@@ -212,111 +358,78 @@ export function buildTimelineEvents(
   const synthDepotStamp = new Map<string, { buildIndex: number; builtAt: number }>();
   const synthSubStamp = new Map<string, { buildIndex: number; builtAt: number }>();
 
-  // 若完全無時間戳，沿線交替配發「建站 -> 連線」序號，讓動畫呈現邊建邊連的自然感
+  // 取得一條線路區段陣列的連通推進順序（從最左／最上端點沿線連續推進，避免中途跳段）
+  const orderSectionPairsContinuously = (
+    line: MetroLine,
+    sec: string[]
+  ): Array<{ fromId: string; toId: string; pk: string }> => {
+    const out: Array<{ fromId: string; toId: string; pk: string }> = [];
+    if (sec.length < 2) return out;
+    const first = stations[sec[0]];
+    const last = stations[sec[sec.length - 1]];
+    let orderedSec = sec;
+    if (first && last) {
+      const dLng = first.position.lng - last.position.lng;
+      const shouldReverse =
+        Math.abs(dLng) > 1e-5 ? dLng > 0 : first.position.lat < last.position.lat;
+      if (shouldReverse) orderedSec = [...sec].reverse();
+    }
+    for (let i = 0; i < orderedSec.length - 1; i += 1) {
+      const fromId = orderedSec[i];
+      const toId = orderedSec[i + 1];
+      if (!stations[fromId] || !stations[toId]) continue;
+      out.push({ fromId, toId, pk: makePairKey(line.id, fromId, toId) });
+    }
+    return out;
+  };
+
+  // 若完全無時間戳，依線路順序沿各區段連續配發序號（從左／上端點一路推進到另一端）
   if (!hasAnyRealStamp) {
-    const placedSt = new Set<string>();
-    for (const line of lines) {
-      const sections = getLineSections(line);
-      for (const sec of sections) {
-        for (let i = 0; i < sec.length; i += 1) {
-          const sid = sec[i];
-          if (stations[sid] && !placedSt.has(sid)) {
-            placedSt.add(sid);
-            synthStationStamp.set(sid, nextSynthStamp());
-          }
-          if (i > 0) {
-            const fromId = sec[i - 1];
-            const toId = sec[i];
-            const pk = makePairKey(line.id, fromId, toId);
-            if (stations[fromId] && stations[toId] && !synthSegStamp.has(pk)) {
-              synthSegStamp.set(pk, nextSynthStamp());
-            }
-          }
-        }
-      }
-    }
-    for (const sid of orderedStationIds) {
-      if (!placedSt.has(sid)) {
-        placedSt.add(sid);
-        synthStationStamp.set(sid, nextSynthStamp());
-      }
-    }
-    for (const dp of Object.values(depots)) {
-      synthDepotStamp.set(dp.id, nextSynthStamp());
-    }
-    for (const sub of Object.values(substations)) {
-      synthSubStamp.set(sub.id, nextSynthStamp());
-    }
-  } else {
-    let tailIdx = existingMaxIdx + 1;
-    const ensureTail = () => {
-      const idx = tailIdx;
-      tailIdx += 1;
-      hasSyntheticStamps = true;
-      return {
-        buildIndex: idx,
-        builtAt: Math.max(fallbackCurrentMinute, BASE_SYNTH_MINUTE + idx * 10),
-      };
-    };
-    for (const sid of orderedStationIds) {
-      if (typeof stations[sid].buildIndex !== 'number') {
-        synthStationStamp.set(sid, {
-          buildIndex: Math.max(0.1, syntheticIdx * 0.001),
-          builtAt: BASE_SYNTH_MINUTE + syntheticIdx,
-        });
-        syntheticIdx += 1;
-        hasSyntheticStamps = true;
-      }
-    }
     for (const line of lines) {
       for (const sec of getLineSections(line)) {
-        for (let i = 0; i < sec.length - 1; i += 1) {
-          const fromId = sec[i];
-          const toId = sec[i + 1];
-          const pk = makePairKey(line.id, fromId, toId);
-          const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
-          if (typeof meta.buildIndex !== 'number' && !synthSegStamp.has(pk)) {
-            synthSegStamp.set(pk, ensureTail());
+        const pairs = orderSectionPairsContinuously(line, sec);
+        for (const item of pairs) {
+          if (synthSegStamp.has(item.pk)) continue;
+          synthSegStamp.set(item.pk, nextSynthStamp());
+        }
+      }
+    }
+  } else {
+    // 對於缺乏時間戳的預設既有區段（例如初始範本線），排在所有玩家新建造區段之前，且沿各線連續推進
+    const missingPairs: string[] = [];
+    for (const line of lines) {
+      for (const sec of getLineSections(line)) {
+        const pairs = orderSectionPairsContinuously(line, sec);
+        for (const item of pairs) {
+          const meta = resolveLineSegmentMeta(line.segmentMeta, item.fromId, item.toId);
+          if (
+            typeof meta.buildIndex !== 'number' &&
+            !synthSegStamp.has(item.pk) &&
+            !missingPairs.includes(item.pk)
+          ) {
+            missingPairs.push(item.pk);
           }
         }
       }
     }
-    for (const dp of Object.values(depots)) {
-      if (typeof dp.buildIndex !== 'number') {
-        synthDepotStamp.set(dp.id, ensureTail());
-      }
-    }
-    for (const sub of Object.values(substations)) {
-      if (typeof sub.buildIndex !== 'number') {
-        synthSubStamp.set(sub.id, ensureTail());
-      }
-    }
-  }
-
-  // 1. 車站建造事件
-  for (const sid of orderedStationIds) {
-    const st = stations[sid];
-    if (!st || stationAdded.has(sid)) continue;
-    stationAdded.add(sid);
-    const stamp =
-      typeof st.buildIndex === 'number'
-        ? {
-            buildIndex: st.buildIndex,
-            builtAt: typeof st.builtAt === 'number' ? st.builtAt : BASE_SYNTH_MINUTE,
-          }
-        : synthStationStamp.get(sid) ?? { buildIndex: 1, builtAt: BASE_SYNTH_MINUTE };
-    rawEvents.push({
-      id: `ev-st-${sid}`,
-      kind: 'station',
-      buildIndex: stamp.buildIndex,
-      builtAt: stamp.builtAt,
-      label: st.name,
-      sublabel: '新建車站',
-      color: '#0f172a',
-      stationId: sid,
+    const baseMissingIdx = existingMinIdx - missingPairs.length;
+    const baseMissingAt = Math.max(0, existingMinAt - missingPairs.length * 10);
+    missingPairs.forEach((pk, idx) => {
+      hasSyntheticStamps = true;
+      synthSegStamp.set(pk, {
+        buildIndex: baseMissingIdx + idx,
+        builtAt: baseMissingAt + idx * 10,
+      });
     });
   }
 
+  // 回放僅保留線路區間與通車事件，不含獨立站點／車輛段／變電所事件
+  void stationAdded;
+  void synthStationStamp;
+  void synthDepotStamp;
+  void synthSubStamp;
+
+  // 1. 回放模式僅呈現線路生長，不產生獨立車站事件
   // 2. 區間連線與開通分段事件
   for (const line of lines) {
     const sections = getLineSections(line);
@@ -370,96 +483,117 @@ export function buildTimelineEvents(
         });
         lineFirstSeg = false;
 
-        // 若區間具有獨立的「正式開通」時間戳且晚於建造序號，額外生成一筆開通事件
-        if (
-          isOp &&
-          typeof meta.openedBuildIndex === 'number' &&
-          meta.openedBuildIndex > stamp.buildIndex
-        ) {
-          rawEvents.push({
-            id: `ev-open-${line.id}-${fromId}-${toId}`,
-            kind: 'section-open',
-            buildIndex: meta.openedBuildIndex,
-            builtAt:
-              typeof meta.openedAt === 'number' ? meta.openedAt : stamp.builtAt + 10,
-            label: `${line.name} ${stA.name}—${stB.name}`,
-            sublabel: '正式通車',
-            color: line.color,
-            lineId: line.id,
-            fromId,
-            toId,
-            metaKey,
-            isOperationalSegment: true,
-            sectionIndex: sIdx,
-            isMilestone: true,
-          });
-        }
+        // 回放為單一連續純線條，不額外產生重複的「正式通車」分段閃爍事件
       }
     }
   }
 
-  // 3. 車輛段 / 停車場事件
-  for (const dp of Object.values(depots)) {
-    const stamp =
-      typeof dp.buildIndex === 'number'
-        ? {
-            buildIndex: dp.buildIndex,
-            builtAt: typeof dp.builtAt === 'number' ? dp.builtAt : BASE_SYNTH_MINUTE,
-          }
-        : synthDepotStamp.get(dp.id) ?? { buildIndex: 1, builtAt: BASE_SYNTH_MINUTE };
-    rawEvents.push({
-      id: `ev-dp-${dp.id}`,
-      kind: 'depot',
-      buildIndex: stamp.buildIndex,
-      builtAt: stamp.builtAt,
-      label: dp.name,
-      sublabel: dp.tier === 'stabling-yard' ? '新建停車場' : '新建車輛段',
-      color: '#334155',
-      depotId: dp.id,
-      isMilestone: true,
-    });
-  }
+  const getEventAnchor = (ev: BuildTimelineEvent): { lng: number; lat: number } => {
+    if (ev.fromId && ev.toId) {
+      const a = stations[ev.fromId];
+      const b = stations[ev.toId];
+      if (a && b) {
+        return {
+          lng: (a.position.lng + b.position.lng) * 0.5,
+          lat: (a.position.lat + b.position.lat) * 0.5,
+        };
+      }
+    }
+    return { lng: 0, lat: 0 };
+  };
 
-  // 4. 主變電所事件
-  for (const sub of Object.values(substations)) {
-    const stamp =
-      typeof sub.buildIndex === 'number'
-        ? {
-            buildIndex: sub.buildIndex,
-            builtAt: typeof sub.builtAt === 'number' ? sub.builtAt : BASE_SYNTH_MINUTE,
-          }
-        : synthSubStamp.get(sub.id) ?? { buildIndex: 1, builtAt: BASE_SYNTH_MINUTE };
-    rawEvents.push({
-      id: `ev-sub-${sub.id}`,
-      kind: 'substation',
-      buildIndex: stamp.buildIndex,
-      builtAt: stamp.builtAt,
-      label: sub.name,
-      sublabel: '新建主變電所',
-      color: '#d97706',
-      substationId: sub.id,
-      isMilestone: true,
-    });
-  }
-
+  // 嚴格依真實建造先後排序：例如「一號線建完 -> 二號線 -> 一號線延伸」
+  // 絕不把後期才延伸的區間往前合併到原本路線裡
   rawEvents.sort((a, b) => {
     if (a.buildIndex !== b.buildIndex) return a.buildIndex - b.buildIndex;
     if (a.builtAt !== b.builtAt) return a.builtAt - b.builtAt;
     const pDiff = KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind];
     if (pDiff !== 0) return pDiff;
+    const anchorA = getEventAnchor(a);
+    const anchorB = getEventAnchor(b);
+    const dLng = anchorA.lng - anchorB.lng;
+    if (Math.abs(dLng) > 1e-5) return dLng;
+    const dLat = anchorB.lat - anchorA.lat;
+    if (Math.abs(dLat) > 1e-5) return dLat;
     return a.id.localeCompare(b.id);
   });
 
+  // 僅針對「同一時刻、同一條線」的並列批次，沿已建端點連續往外串接，保留跨線真實先後順序
+  const buildOrderEvents: BuildTimelineEvent[] = [];
+  const builtNodesByLine = new Map<string, Set<string>>();
+  let cursor = 0;
+  while (cursor < rawEvents.length) {
+    const first = rawEvents[cursor];
+    let end = cursor + 1;
+    while (
+      end < rawEvents.length &&
+      rawEvents[end].buildIndex === first.buildIndex &&
+      rawEvents[end].builtAt === first.builtAt &&
+      rawEvents[end].lineId === first.lineId
+    ) {
+      end += 1;
+    }
+    const batch = rawEvents.slice(cursor, end);
+    cursor = end;
+
+    if (batch.length <= 1 || !first.lineId) {
+      for (const ev of batch) {
+        buildOrderEvents.push(ev);
+        if (ev.lineId) {
+          const ns = builtNodesByLine.get(ev.lineId) ?? new Set<string>();
+          if (ev.fromId) ns.add(ev.fromId);
+          if (ev.toId) ns.add(ev.toId);
+          builtNodesByLine.set(ev.lineId, ns);
+        }
+      }
+      continue;
+    }
+
+    const ns = builtNodesByLine.get(first.lineId) ?? new Set<string>();
+    const remaining = [...batch];
+    while (remaining.length > 0) {
+      let pickIdx = remaining.findIndex(
+        (e) =>
+          (e.fromId && ns.has(e.fromId)) ||
+          (e.toId && ns.has(e.toId))
+      );
+      if (pickIdx < 0) pickIdx = 0;
+      const [picked] = remaining.splice(pickIdx, 1);
+      buildOrderEvents.push(picked);
+      if (picked.fromId) ns.add(picked.fromId);
+      if (picked.toId) ns.add(picked.toId);
+    }
+    builtNodesByLine.set(first.lineId, ns);
+  }
+
+  let finalEvents = buildOrderEvents;
+  if (orderMode === 'custom' && options?.customOrderIds && options.customOrderIds.length > 0) {
+    const rankMap = new Map<string, number>();
+    options.customOrderIds.forEach((id, idx) => {
+      if (!rankMap.has(id)) rankMap.set(id, idx);
+    });
+    const defaultIndexMap = new Map<string, number>();
+    buildOrderEvents.forEach((ev, idx) => defaultIndexMap.set(ev.id, idx));
+    finalEvents = [...buildOrderEvents].sort((a, b) => {
+      const ra = rankMap.get(a.id);
+      const rb = rankMap.get(b.id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return (defaultIndexMap.get(a.id) ?? 0) - (defaultIndexMap.get(b.id) ?? 0);
+    });
+  }
+
   const minBuiltAt =
-    rawEvents.length > 0 ? rawEvents[0].builtAt : fallbackCurrentMinute;
+    finalEvents.length > 0 ? finalEvents[0].builtAt : fallbackCurrentMinute;
   const maxBuiltAt =
-    rawEvents.length > 0
-      ? rawEvents[rawEvents.length - 1].builtAt
+    finalEvents.length > 0
+      ? finalEvents[finalEvents.length - 1].builtAt
       : fallbackCurrentMinute;
 
   return {
-    events: rawEvents,
-    totalSteps: rawEvents.length,
+    events: finalEvents,
+    totalSteps: finalEvents.length,
     minBuiltAt,
     maxBuiltAt,
     hasSyntheticStamps,
@@ -534,7 +668,7 @@ export function projectNetworkAtReplayStep(
   },
   timeline: BuildTimeline,
   progressFloat: number,
-  options: { showFutureGhost: boolean }
+  options: { showFutureGhost: boolean; reversedEventIds?: string[] }
 ): ReplayNetworkProjection {
   const total = timeline.totalSteps;
   const clamped = Math.max(0, Math.min(total, progressFloat));
@@ -652,13 +786,18 @@ export function projectNetworkAtReplayStep(
           activeEvent.fromId,
           activeEvent.toId
         );
+        const oriented = orientLeftTopFirst(
+          stA.position,
+          stB.position,
+          meta.waypoints
+        );
         growingSegments.push({
           key: `grow-${activeEvent.id}`,
           lineId: line.id,
           color: line.color,
-          fromPos: stA.position,
-          toPos: stB.position,
-          waypoints: meta.waypoints,
+          fromPos: oriented.fromPos,
+          toPos: oriented.toPos,
+          waypoints: oriented.waypoints,
           progress: partialFrac,
           isPlanned: !activeEvent.isOperationalSegment,
         });
@@ -678,13 +817,18 @@ export function projectNetworkAtReplayStep(
           activeEvent.fromId,
           activeEvent.toId
         );
+        const oriented = orientLeftTopFirst(
+          stA.position,
+          stB.position,
+          meta.waypoints
+        );
         growingSegments.push({
           key: `open-${activeEvent.id}`,
           lineId: line.id,
           color: line.color,
-          fromPos: stA.position,
-          toPos: stB.position,
-          waypoints: meta.waypoints,
+          fromPos: oriented.fromPos,
+          toPos: oriented.toPos,
+          waypoints: oriented.waypoints,
           progress: partialFrac,
           isPlanned: false,
           isOpeningFlash: true,
@@ -721,34 +865,189 @@ export function projectNetworkAtReplayStep(
     }
   }
 
-  // 尚未建成的幽靈預覽（可切換開啟/關閉）
-  const ghostSegments: ReplayGhostSegment[] = [];
-  const ghostStations: Array<{ id: string; position: GeoPoint; name: string }> = [];
-  if (options.showFutureGhost) {
-    for (const st of Object.values(base.stations)) {
-      if (!builtStations[st.id]) {
-        ghostStations.push({ id: st.id, position: st.position, name: st.name });
+  // 建立單一連續無分段的回放線路（將已完成區段與生長中的區間合併為同一條 GeoPoint[]）
+  const reversedEventSet = new Set(options.reversedEventIds ?? []);
+  const continuousLines: ReplayContinuousLine[] = [];
+  const activeSeg =
+    activeEvent &&
+    partialFrac > 0.005 &&
+    activeEvent.kind === 'segment' &&
+    activeEvent.lineId &&
+    activeEvent.fromId &&
+    activeEvent.toId
+      ? {
+          eventId: activeEvent.id,
+          lineId: activeEvent.lineId,
+          fromId: activeEvent.fromId,
+          toId: activeEvent.toId,
+          frac: partialFrac,
+          reversed: reversedEventSet.has(activeEvent.id),
+        }
+      : null;
+
+  for (const baseLine of base.lines) {
+    const edges = builtEdgesByLine.get(baseLine.id) ?? [];
+    const sections = groupEdgesIntoSections(edges);
+    const isGrowingOnThisLine = Boolean(
+      activeSeg && activeSeg.lineId === baseLine.id
+    );
+    let attachedGrowing = false;
+
+    const sectionObjs = sections.map((sec, sIdx) => ({
+      sec,
+      sIdx,
+      pts: buildSectionGeoPoints(baseLine, sec, base.stations, 18),
+    }));
+
+    if (isGrowingOnThisLine && activeSeg) {
+      const stA = base.stations[activeSeg.fromId];
+      const stB = base.stations[activeSeg.toId];
+      if (stA && stB) {
+        // 優先接續在既有區段的頭尾端點上，確保「線路延伸一定從延伸的那端開始接」且全程是同一條不中斷的 polyline
+        for (const sObj of sectionObjs) {
+          if (sObj.sec.length < 2) continue;
+          const headId = sObj.sec[0];
+          const tailId = sObj.sec[sObj.sec.length - 1];
+
+          let startId: string | null = null;
+          let endId: string | null = null;
+          let attachSide: 'head' | 'tail' | null = null;
+
+          if (tailId === activeSeg.fromId) {
+            startId = activeSeg.fromId;
+            endId = activeSeg.toId;
+            attachSide = 'tail';
+          } else if (tailId === activeSeg.toId) {
+            startId = activeSeg.toId;
+            endId = activeSeg.fromId;
+            attachSide = 'tail';
+          } else if (headId === activeSeg.fromId) {
+            startId = activeSeg.fromId;
+            endId = activeSeg.toId;
+            attachSide = 'head';
+          } else if (headId === activeSeg.toId) {
+            startId = activeSeg.toId;
+            endId = activeSeg.fromId;
+            attachSide = 'head';
+          }
+
+          if (startId && endId && attachSide) {
+            const startSt = base.stations[startId];
+            const endSt = base.stations[endId];
+            const meta = resolveLineSegmentMeta(
+              baseLine.segmentMeta,
+              startId,
+              endId
+            );
+            const fullCurve = sampleSegmentCurve(
+              startSt.position,
+              endSt.position,
+              meta.waypoints,
+              24
+            );
+            const sliced = sliceGeoPolylineByFraction(fullCurve, activeSeg.frac);
+            if (sliced.length >= 2) {
+              if (attachSide === 'tail') {
+                for (const pt of sliced) {
+                  appendUniqueGeoPoint(sObj.pts, pt);
+                }
+              } else {
+                const prefix = [...sliced].reverse();
+                const merged: GeoPoint[] = [];
+                for (const pt of prefix) appendUniqueGeoPoint(merged, pt);
+                for (const pt of sObj.pts) appendUniqueGeoPoint(merged, pt);
+                sObj.pts = merged;
+              }
+              attachedGrowing = true;
+              break;
+            }
+          }
+        }
       }
     }
-    const ghostSeen = new Set<string>();
+
+    for (const sObj of sectionObjs) {
+      if (sObj.pts.length >= 2) {
+        continuousLines.push({
+          key: `cl-${baseLine.id}-${sObj.sIdx}`,
+          lineId: baseLine.id,
+          color: baseLine.color,
+          points: sObj.pts,
+        });
+      }
+    }
+
+    // 若生長中的區間是支線分岔或全新獨立起點
+    if (isGrowingOnThisLine && activeSeg && !attachedGrowing) {
+      const stA = base.stations[activeSeg.fromId];
+      const stB = base.stations[activeSeg.toId];
+      if (stA && stB) {
+        const builtNodeIds = new Set<string>();
+        for (const sObj of sectionObjs) {
+          for (const sid of sObj.sec) builtNodeIds.add(sid);
+        }
+        let growFromId = activeSeg.fromId;
+        let growToId = activeSeg.toId;
+        if (builtNodeIds.has(activeSeg.toId) && !builtNodeIds.has(activeSeg.fromId)) {
+          growFromId = activeSeg.toId;
+          growToId = activeSeg.fromId;
+        } else if (
+          !builtNodeIds.has(activeSeg.fromId) &&
+          !builtNodeIds.has(activeSeg.toId)
+        ) {
+          const dLng = stA.position.lng - stB.position.lng;
+          const shouldSwap =
+            Math.abs(dLng) > 1e-5 ? dLng > 0 : stA.position.lat < stB.position.lat;
+          if (shouldSwap) {
+            growFromId = activeSeg.toId;
+            growToId = activeSeg.fromId;
+          }
+          // 僅在尚未接上既有線路時套用使用者指定起訖反轉
+          if (activeSeg.reversed) {
+            const tmp = growFromId;
+            growFromId = growToId;
+            growToId = tmp;
+          }
+        }
+        const startSt = base.stations[growFromId];
+        const endSt = base.stations[growToId];
+        const meta = resolveLineSegmentMeta(
+          baseLine.segmentMeta,
+          growFromId,
+          growToId
+        );
+        const fullCurve = sampleSegmentCurve(
+          startSt.position,
+          endSt.position,
+          meta.waypoints,
+          24
+        );
+        const sliced = sliceGeoPolylineByFraction(fullCurve, activeSeg.frac);
+        if (sliced.length >= 2) {
+          continuousLines.push({
+            key: `cl-grow-${baseLine.id}-${activeSeg.fromId}-${activeSeg.toId}`,
+            lineId: baseLine.id,
+            color: baseLine.color,
+            points: sliced,
+          });
+        }
+      }
+    }
+  }
+
+  // 尚未建成的底線預覽：同樣將整條線路拼接為單一連續細實線（無分段、無虛線、無站點圓點）
+  const ghostLines: ReplayContinuousLine[] = [];
+  if (options.showFutureGhost) {
     for (const line of base.lines) {
-      for (const sec of getLineSections(line)) {
-        for (let i = 0; i < sec.length - 1; i += 1) {
-          const fromId = sec[i];
-          const toId = sec[i + 1];
-          const pk = makePairKey(line.id, fromId, toId);
-          if (builtPairSet.has(pk) || ghostSeen.has(pk)) continue;
-          ghostSeen.add(pk);
-          const stA = base.stations[fromId];
-          const stB = base.stations[toId];
-          if (!stA || !stB) continue;
-          const meta = resolveLineSegmentMeta(line.segmentMeta, fromId, toId);
-          ghostSegments.push({
-            key: pk,
+      const sections = getLineSections(line);
+      for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+        const pts = buildSectionGeoPoints(line, sections[sIdx], base.stations, 18);
+        if (pts.length >= 2) {
+          ghostLines.push({
+            key: `gl-${line.id}-${sIdx}`,
+            lineId: line.id,
             color: line.color,
-            fromPos: stA.position,
-            toPos: stB.position,
-            waypoints: meta.waypoints,
+            points: pts,
           });
         }
       }
@@ -767,15 +1066,17 @@ export function projectNetworkAtReplayStep(
   return {
     stations: builtStations,
     lines: builtLines,
-    depots: builtDepots,
-    substations: builtSubstations,
+    depots: base.depots,
+    substations: base.substations,
     overlay: {
       active: true,
       showFutureGhost: options.showFutureGhost,
       progress: clamped,
-      growingSegments,
-      ghostSegments,
-      ghostStations,
+      continuousLines,
+      ghostLines,
+      growingSegments: [],
+      ghostSegments: [],
+      ghostStations: [],
     },
     currentEvent,
     displayTotalMinute,

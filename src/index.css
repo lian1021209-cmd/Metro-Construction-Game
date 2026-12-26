@@ -298,6 +298,184 @@
   border: none !important;
 }
 
+.metro-depot-div-icon,
+.metro-substation-div-icon {
+  background: transparent !important;
+  border: none !important;
+}
+
+.mf-st-marker {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.mf-st-node,
+.mf-aux-icon,
+.mf-train-glyph {
+  transform: scale(var(--mf-node-scale, 1));
+  transform-origin: center center;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.mf-st-marker[data-mf-keep="1"] .mf-st-node,
+.mf-aux-marker[data-mf-keep="1"] .mf-aux-icon,
+[data-train-rot][data-mf-keep="1"] .mf-train-glyph {
+  transform: scale(1);
+}
+
+.mf-st-marker.mf-node-hidden,
+.mf-aux-marker.mf-node-hidden,
+[data-train-rot].mf-train-hidden {
+  pointer-events: none !important;
+}
+
+.mf-st-marker.mf-node-hidden:not([data-mf-keep="1"]):not([data-mf-overloaded="1"]) .mf-st-node,
+.mf-aux-marker.mf-node-hidden:not([data-mf-keep="1"]) .mf-aux-icon,
+[data-train-rot].mf-train-hidden:not([data-mf-keep="1"]) .mf-train-glyph {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.32);
+}
+
+.mf-st-label {
+  position: absolute;
+  bottom: calc(100% + 1px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  font-size: 11px;
+  line-height: 1.22;
+  font-weight: 600;
+  text-shadow: 0 0 3px #ffffff, 0 0 6px #ffffff, 0 1px 2px #ffffff;
+  white-space: nowrap;
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-drag: none;
+  opacity: 1;
+  transition: opacity 140ms ease, transform 140ms ease, font-size 120ms ease, padding 120ms ease;
+}
+
+.mf-st-badge {
+  position: absolute;
+  top: calc(100% - 1px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  line-height: 1.28;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 140ms ease;
+}
+
+[data-mf-zoom-tier="mid"] .mf-st-label {
+  font-size: 10px;
+  padding: 1px 4.5px;
+  bottom: calc(100% + 0px);
+}
+
+[data-mf-zoom-tier="mid"] .mf-st-marker:not([data-mf-keep="1"]):not([data-mf-overloaded="1"]) .mf-st-badge {
+  opacity: 0;
+}
+
+[data-mf-zoom-tier="far"] .mf-st-marker:not([data-mf-keep="1"]) .mf-st-label,
+[data-mf-zoom-tier="far"] .mf-st-marker:not([data-mf-keep="1"]):not([data-mf-overloaded="1"]) .mf-st-badge,
+.mf-st-marker.mf-label-hidden:not([data-mf-keep="1"]) .mf-st-label,
+.mf-st-marker.mf-label-hidden:not([data-mf-keep="1"]):not([data-mf-overloaded="1"]) .mf-st-badge {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(2px);
+}
+
+[data-mf-zoom-tier="far"] .mf-aux-marker:not([data-mf-keep="1"]) .mf-aux-label,
+.mf-aux-marker.mf-label-hidden:not([data-mf-keep="1"]) .mf-aux-label {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.leaflet-marker-pane,
+.leaflet-metro-trains-pane-pane,
+.leaflet-metro-handles-pane-pane,
+.leaflet-metro-od-pane-pane .leaflet-marker-icon,
+.metroforge-ml-host .maplibregl-marker {
+  transition: opacity 150ms ease;
+}
+
+/* 遠景縮放（zoom < 12）：隱藏站點、站名、列車、車輛段、變電所與浮動標記，僅保留路線與地圖 */
+[data-mf-zoom-tier="far"] .leaflet-marker-pane,
+[data-mf-zoom-tier="far"] .leaflet-metro-trains-pane-pane,
+[data-mf-zoom-tier="far"] .leaflet-metro-handles-pane-pane,
+[data-mf-zoom-tier="far"] .leaflet-metro-od-pane-pane .leaflet-marker-icon,
+[data-mf-zoom-tier="far"] .maplibregl-marker {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+[data-mf-zoom-tier="far"] .leaflet-marker-pane *,
+[data-mf-zoom-tier="far"] .leaflet-metro-trains-pane-pane *,
+[data-mf-zoom-tier="far"] .leaflet-metro-handles-pane-pane *,
+[data-mf-zoom-tier="far"] .maplibregl-marker * {
+  pointer-events: none !important;
+}
+
+/* 回放模式：隱藏站點、站名、車輛段、變電所與浮動標記（預設不顯示列車，僅保留線路與地圖） */
+[data-mf-replay="true"] .leaflet-marker-pane,
+[data-mf-replay="true"] .leaflet-metro-handles-pane-pane,
+[data-mf-replay="true"] .leaflet-metro-od-pane-pane .leaflet-marker-icon,
+[data-mf-replay="true"] .maplibregl-marker:not(.mf-ml-train-marker) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+[data-mf-replay="true"] .leaflet-marker-pane *,
+[data-mf-replay="true"] .leaflet-metro-handles-pane-pane *,
+[data-mf-replay="true"] .maplibregl-marker:not(.mf-ml-train-marker) * {
+  pointer-events: none !important;
+}
+
+.mf-aux-label {
+  transition: opacity 140ms ease;
+}
+
+/* 滑鼠懸停時（非遠景）清晰放大站點、列車並顯示站名與附屬設施標籤 */
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover .mf-st-marker .mf-st-node,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover .mf-st-marker .mf-st-node,
+.leaflet-container:not([data-mf-zoom-tier="far"]) .mf-st-marker:hover .mf-st-node,
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover .mf-aux-marker .mf-aux-icon,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover .mf-aux-marker .mf-aux-icon,
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover [data-train-rot] .mf-train-glyph,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover [data-train-rot] .mf-train-glyph {
+  opacity: 1 !important;
+  transform: scale(1.12) !important;
+}
+
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover .mf-st-marker .mf-st-label,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover .mf-st-marker .mf-st-label,
+.leaflet-container:not([data-mf-zoom-tier="far"]) .mf-st-marker:hover .mf-st-label,
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover .mf-aux-marker .mf-aux-label,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover .mf-aux-marker .mf-aux-label {
+  opacity: 1 !important;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0) !important;
+  z-index: 950;
+}
+
+.leaflet-container:not([data-mf-zoom-tier="far"]) .leaflet-marker-icon:hover,
+.metroforge-ml-host:not([data-mf-zoom-tier="far"]) .maplibregl-marker:hover {
+  z-index: 950 !important;
+}
+
 /* 细微滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

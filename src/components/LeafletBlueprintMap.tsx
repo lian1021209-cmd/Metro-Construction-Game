@@ -91,6 +91,7 @@ import {
 } from '../utils/buildingExtrusion';
 import {
   compute25dTrainScreenBearing,
+  computeReplayStrokeWidth,
   ensure25dMetroSourcesAndLayers,
   set25dLayersVisibility,
   sync25dDistrictsAndGraticule,
@@ -134,6 +135,45 @@ function escapeHtml(text: string): string {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+type ZoomLabelTier = 'far' | 'mid' | 'near';
+
+function getZoomLabelTier(zoom: number): ZoomLabelTier {
+  if (zoom < 12) return 'far';
+  if (zoom < 13.5) return 'mid';
+  return 'near';
+}
+
+function estimateLabelWidthPx(text: string, fontPx: number, padX: number): number {
+  let w = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    // CJK / fullwidth / wide symbols
+    w += code > 0x2e7f ? fontPx * 1.04 : fontPx * 0.6;
+  }
+  return w + padX * 2;
+}
+
+interface LabelRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+function labelRectsOverlap(
+  a: LabelRect,
+  b: LabelRect,
+  padX: number,
+  padY: number
+): boolean {
+  return !(
+    a.right + padX < b.left ||
+    a.left - padX > b.right ||
+    a.bottom + padY < b.top ||
+    a.top - padY > b.bottom
+  );
 }
 
 function buildStationMarkerHtml(
@@ -189,15 +229,15 @@ function buildStationMarkerHtml(
   const safeName = escapeHtml(station.name);
   const throughTag =
     isInterchange && hasThroughService
-      ? `<div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(224,242,254,0.96);border:1px solid rgba(2,132,199,0.55);font-size:9px;line-height:1.25;font-weight:700;color:#0369a1;white-space:nowrap;pointer-events:none;">跨线贯通</div>`
+      ? `<div class="mf-st-badge" style="background:rgba(224,242,254,0.96);border:1px solid rgba(2,132,199,0.55);font-weight:700;color:#0369a1;">跨线贯通</div>`
       : '';
   const crowdBadge =
     waiting?.status === 'overloaded'
-      ? `<div style="margin-top:2px;padding:0 4px;border-radius:3px;background:rgba(255,241,242,0.95);border:1px solid rgba(251,113,133,0.75);font-size:9px;line-height:1.3;font-weight:600;color:#be123c;white-space:nowrap;pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.08);">候车拥挤</div>`
+      ? `<div class="mf-st-badge" style="background:rgba(255,241,242,0.95);border:1px solid rgba(251,113,133,0.75);font-weight:600;color:#be123c;box-shadow:0 1px 2px rgba(15,23,42,0.08);">候车拥挤</div>`
       : throughTag;
 
   const nodeMarkup = isInterchange
-    ? `<div style="
+    ? `<div class="mf-st-node" style="
         display:inline-flex;
         align-items:center;
         gap:3px;
@@ -215,7 +255,7 @@ function buildStationMarkerHtml(
             `<span style="width:7.5px;height:7.5px;border-radius:9999px;background:${c};display:block;shrink:0;"></span>`
         )
         .join('')}</div>`
-    : `<div style="
+    : `<div class="mf-st-node" style="
         width:${isUnserved ? 12 : 13}px;
         height:${isUnserved ? 12 : 13}px;
         border-radius:9999px;
@@ -250,25 +290,25 @@ function buildStationMarkerHtml(
     ? '#475569'
     : '#0f172a';
 
+  const isKeep = isSelected || brushRole !== null;
+  const isOverloaded = waiting?.status === 'overloaded';
+  const prio = isKeep
+    ? 4
+    : isOverloaded
+    ? 3
+    : isInterchange
+    ? 2
+    : !isUnserved && !isPlannedOnly
+    ? 1
+    : 0;
+
   return `
-    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;cursor:${cursorCss};user-select:none;-webkit-user-drag:none;">
-      <div style="
-        margin-bottom:4px;
-        padding:1.5px 6px;
-        border-radius:5px;
+    <div class="mf-st-marker" data-mf-keep="${isKeep ? '1' : '0'}" data-mf-overloaded="${isOverloaded ? '1' : '0'}" data-mf-prio="${prio}" style="cursor:${cursorCss};">
+      <div class="mf-st-label" style="
         background:${labelBg};
         border:${labelBorder};
-        box-shadow:0 1px 3px rgba(15,23,42,0.14);
-        font-size:11px;
-        line-height:1.22;
-        font-weight:600;
         color:${labelColor};
-        text-shadow:0 0 3px #ffffff, 0 0 6px #ffffff, 0 1px 2px #ffffff;
-        white-space:nowrap;
-        pointer-events:auto;
         cursor:${cursorCss};
-        user-select:none;
-        -webkit-user-drag:none;
       ">${safeName}</div>
       ${nodeMarkup}
       ${crowdBadge}
@@ -287,8 +327,8 @@ function buildStationIcon(
 ): L.DivIcon {
   return L.divIcon({
     className: 'metro-station-div-icon',
-    iconSize: [148, 56],
-    iconAnchor: [74, 28],
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
     html: buildStationMarkerHtml(
       station,
       lineColors,
@@ -343,10 +383,10 @@ function buildTrainIconHtml(
         <path d="M15 2.6L17.6 5L15 7.4V2.6Z" fill="${color}"/>
       `;
   return `
-    <div data-train-rot style="width:22px;height:14px;display:flex;align-items:center;justify-content:center;transform:rotate(${bearingDeg.toFixed(
+    <div data-train-rot data-mf-keep="${isSelected ? '1' : '0'}" style="width:22px;height:14px;display:flex;align-items:center;justify-content:center;transform:rotate(${bearingDeg.toFixed(
       1
     )}deg);transform-origin:center center;cursor:pointer;${ring}">
-      <svg width="20" height="10" viewBox="0 0 20 10" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <svg class="mf-train-glyph" width="20" height="10" viewBox="0 0 20 10" fill="none" xmlns="http://www.w3.org/2000/svg">
         <rect x="1" y="1" width="18" height="8" rx="3.5" fill="${fill}" stroke="${borderStroke}" stroke-width="${
     isSelected ? '1.8' : '1.35'
   }"/>
@@ -380,8 +420,8 @@ function buildDepotMarkerHtml(
     : 'box-shadow:0 1px 4px rgba(15,23,42,0.22);';
 
   return `
-    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
-      <div style="
+    <div class="mf-aux-marker" data-mf-keep="${isSelected || isBrushAnchor ? '1' : '0'}" style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
+      <div class="mf-aux-icon" style="
         width:24px;
         height:15px;
         border-radius:4px;
@@ -398,7 +438,7 @@ function buildDepotMarkerHtml(
         <span style="height:1.8px;background:${borderColor};border-radius:1px;display:block;"></span>
         <span style="height:1.8px;background:${borderColor};border-radius:1px;display:block;"></span>
       </div>
-      <div style="
+      <div class="mf-aux-label" style="
         margin-top:3px;
         padding:1px 5px;
         border-radius:4px;
@@ -477,8 +517,8 @@ function buildSubstationMarkerHtml(
       : '#0f766e';
 
   return `
-    <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
-      <div style="
+    <div class="mf-aux-marker" data-mf-keep="${isSelected || status === 'overloaded' ? '1' : '0'}" style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
+      <div class="mf-aux-icon" style="
         width:22px;
         height:22px;
         border-radius:6px;
@@ -494,7 +534,7 @@ function buildSubstationMarkerHtml(
           <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
         </svg>
       </div>
-      <div style="
+      <div class="mf-aux-label" style="
         margin-top:3px;
         padding:1px 5px;
         border-radius:4px;
@@ -830,6 +870,9 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     lastEnrichMs: 0,
     lastUiSyncMs: 0,
   });
+  const labelLayoutRafRef = useRef<number | null>(null);
+  const lastLineRenderKeyRef = useRef<string>('');
+  const renderReplayLayerRef = useRef<() => void>(() => {});
   const mlStationMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
   const mlDepotMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
   const mlSubstationMarkersRef = useRef<Map<string, MapLibreMarker>>(new Map());
@@ -1149,6 +1192,400 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         }
       ).addTo(gratGroup);
     }
+  }, []);
+
+  // 按縮放層級與螢幕碰撞檢測裁切站名與附屬設施標籤（避免縮放時文字覆蓋地圖）
+  const runStationLabelLayout = useCallback(() => {
+    const is25d = latestRef.current.cameraDimension === '2.5d';
+    const curStations = latestRef.current.stations;
+    const curDepots = latestRef.current.depots;
+    const curSubstations = latestRef.current.substations;
+
+    const projectZoomAndContainer = (() => {
+      if (is25d) {
+        const mlMap = mlMapRef.current;
+        const container = mlContainerRef.current;
+        if (!mlMap || !container) return null;
+        const w = container.clientWidth || 1280;
+        const h = container.clientHeight || 720;
+        return {
+          zoom: mlMap.getZoom() + 1,
+          container,
+          w,
+          h,
+          is25d: true,
+        };
+      }
+      const map = mapRef.current;
+      if (!map) return null;
+      const container = map.getContainer();
+      const size = map.getSize();
+      return {
+        zoom: map.getZoom(),
+        container,
+        w: size.x || container.clientWidth || 1280,
+        h: size.y || container.clientHeight || 720,
+        is25d: false,
+      };
+    })();
+
+    if (!projectZoomAndContainer) return;
+
+    const { zoom, container, w, h } = projectZoomAndContainer;
+    const tier = getZoomLabelTier(zoom);
+    if (container.dataset.mfZoomTier !== tier) {
+      container.dataset.mfZoomTier = tier;
+    }
+
+    // 站點圓點隨縮放連續縮小（zoom 9 → 0.45x，zoom 14+ → 1.0x）
+    const nodeScale = Math.max(
+      0.45,
+      Math.min(1, 0.45 + ((zoom - 9) / 5) * 0.55)
+    );
+    const nodeScaleStr = nodeScale.toFixed(2);
+    if (container.style.getPropertyValue('--mf-node-scale') !== nodeScaleStr) {
+      container.style.setProperty('--mf-node-scale', nodeScaleStr);
+    }
+
+    const fontPx = tier === 'mid' ? 10 : 11;
+    const labelPadX = tier === 'mid' ? 4.5 : 6;
+    const labelH = tier === 'mid' ? 16 : 19;
+    const labelBottomOffset = tier === 'mid' ? 14 : 15;
+    const collidePadX = tier === 'mid' ? 9 : 6;
+    const collidePadY = tier === 'mid' ? 5 : 3;
+    const allowNodeCull = latestRef.current.toolMode !== 'draw-line';
+    const minDotDist =
+      !allowNodeCull ? 0 : tier === 'far' ? 15 : tier === 'mid' ? 11 : 0;
+    const minDotDistSq = minDotDist * minDotDist;
+
+    type Candidate = {
+      id: string;
+      el: HTMLElement;
+      keep: boolean;
+      prio: number;
+      x: number;
+      y: number;
+      rect: LabelRect;
+      isAux: boolean;
+    };
+
+    const candidates: Candidate[] = [];
+    const margin = 120;
+
+    const projectPoint = (lat: number, lng: number, leafletMarker?: L.Marker) => {
+      if (projectZoomAndContainer.is25d) {
+        const mlMap = mlMapRef.current;
+        if (!mlMap) return null;
+        const pt = mlMap.project([lng, lat]);
+        return { x: pt.x, y: pt.y };
+      }
+      const map = mapRef.current;
+      if (!map || !leafletMarker) return null;
+      const pt = map.latLngToContainerPoint(leafletMarker.getLatLng());
+      return { x: pt.x, y: pt.y };
+    };
+
+    if (projectZoomAndContainer.is25d) {
+      for (const [id, marker] of mlStationMarkersRef.current.entries()) {
+        const st = curStations[id];
+        const root = marker.getElement().querySelector('.mf-st-marker') as HTMLElement | null;
+        if (!st || !root) continue;
+        const pt = projectPoint(st.position.lat, st.position.lng);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const prio = Number(root.dataset.mfPrio ?? 0);
+        const lw = estimateLabelWidthPx(st.name, fontPx, labelPadX);
+        candidates.push({
+          id,
+          el: root,
+          keep,
+          prio,
+          x: pt.x,
+          y: pt.y,
+          isAux: false,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y - labelBottomOffset - labelH,
+            bottom: pt.y - labelBottomOffset,
+          },
+        });
+      }
+      for (const [id, marker] of mlDepotMarkersRef.current.entries()) {
+        const dp = curDepots[id];
+        const root = marker.getElement().querySelector('.mf-aux-marker') as HTMLElement | null;
+        if (!dp || !root) continue;
+        const pt = projectPoint(dp.position.lat, dp.position.lng);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const lw = estimateLabelWidthPx(`${dp.name} · +99列`, 10, 5);
+        candidates.push({
+          id: `depot:${id}`,
+          el: root,
+          keep,
+          prio: keep ? 4 : -1,
+          x: pt.x,
+          y: pt.y,
+          isAux: true,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y + 10,
+            bottom: pt.y + 27,
+          },
+        });
+      }
+      for (const [id, marker] of mlSubstationMarkersRef.current.entries()) {
+        const sub = curSubstations[id];
+        const root = marker.getElement().querySelector('.mf-aux-marker') as HTMLElement | null;
+        if (!sub || !root) continue;
+        const pt = projectPoint(sub.position.lat, sub.position.lng);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const lw = estimateLabelWidthPx(`${sub.name} · 100%`, 10, 5);
+        candidates.push({
+          id: `sub:${id}`,
+          el: root,
+          keep,
+          prio: keep ? 4 : -1,
+          x: pt.x,
+          y: pt.y,
+          isAux: true,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y + 12,
+            bottom: pt.y + 29,
+          },
+        });
+      }
+    } else {
+      for (const [id, marker] of markerByIdRef.current.entries()) {
+        const st = curStations[id];
+        const root = marker.getElement()?.querySelector('.mf-st-marker') as HTMLElement | null;
+        if (!st || !root) continue;
+        const pt = projectPoint(st.position.lat, st.position.lng, marker);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const prio = Number(root.dataset.mfPrio ?? 0);
+        const lw = estimateLabelWidthPx(st.name, fontPx, labelPadX);
+        candidates.push({
+          id,
+          el: root,
+          keep,
+          prio,
+          x: pt.x,
+          y: pt.y,
+          isAux: false,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y - labelBottomOffset - labelH,
+            bottom: pt.y - labelBottomOffset,
+          },
+        });
+      }
+      for (const [id, marker] of depotMarkerByIdRef.current.entries()) {
+        const dp = curDepots[id];
+        const root = marker.getElement()?.querySelector('.mf-aux-marker') as HTMLElement | null;
+        if (!dp || !root) continue;
+        const pt = projectPoint(dp.position.lat, dp.position.lng, marker);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const lw = estimateLabelWidthPx(`${dp.name} · +99列`, 10, 5);
+        candidates.push({
+          id: `depot:${id}`,
+          el: root,
+          keep,
+          prio: keep ? 4 : -1,
+          x: pt.x,
+          y: pt.y,
+          isAux: true,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y + 10,
+            bottom: pt.y + 27,
+          },
+        });
+      }
+      for (const [id, marker] of substationMarkerByIdRef.current.entries()) {
+        const sub = curSubstations[id];
+        const root = marker.getElement()?.querySelector('.mf-aux-marker') as HTMLElement | null;
+        if (!sub || !root) continue;
+        const pt = projectPoint(sub.position.lat, sub.position.lng, marker);
+        if (!pt || pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+        const keep = root.dataset.mfKeep === '1';
+        const lw = estimateLabelWidthPx(`${sub.name} · 100%`, 10, 5);
+        candidates.push({
+          id: `sub:${id}`,
+          el: root,
+          keep,
+          prio: keep ? 4 : -1,
+          x: pt.x,
+          y: pt.y,
+          isAux: true,
+          rect: {
+            left: pt.x - lw * 0.5,
+            right: pt.x + lw * 0.5,
+            top: pt.y + 12,
+            bottom: pt.y + 29,
+          },
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.prio !== b.prio) return b.prio - a.prio;
+      return a.id.localeCompare(b.id);
+    });
+
+    const accepted: LabelRect[] = [];
+    const acceptedDots: Array<{ x: number; y: number }> = [];
+
+    for (const c of candidates) {
+      let hideNode = false;
+      if (minDotDistSq > 0 && !c.keep && c.prio < 3) {
+        for (let i = 0; i < acceptedDots.length; i++) {
+          const dx = c.x - acceptedDots[i].x;
+          const dy = c.y - acceptedDots[i].y;
+          if (dx * dx + dy * dy < minDotDistSq) {
+            hideNode = true;
+            break;
+          }
+        }
+      }
+      if (!hideNode) {
+        acceptedDots.push({ x: c.x, y: c.y });
+      }
+      const alreadyNodeHidden = c.el.classList.contains('mf-node-hidden');
+      if (hideNode !== alreadyNodeHidden) {
+        c.el.classList.toggle('mf-node-hidden', hideNode);
+      }
+
+      let hide = hideNode;
+      if (!hide && tier === 'far') {
+        hide = !c.keep;
+      } else if (!hide && !c.keep) {
+        for (let i = 0; i < accepted.length; i++) {
+          if (labelRectsOverlap(c.rect, accepted[i], collidePadX, collidePadY)) {
+            hide = true;
+            break;
+          }
+        }
+      }
+      if (!hide) {
+        accepted.push(c.rect);
+      }
+      const alreadyHidden = c.el.classList.contains('mf-label-hidden');
+      if (hide !== alreadyHidden) {
+        c.el.classList.toggle('mf-label-hidden', hide);
+      }
+    }
+
+    // 同步裁切縮放時互相重疊的列車（保留選取中列車與直達快車優先顯示）
+    const minTrainDist = tier === 'far' ? 18 : tier === 'mid' ? 11 : 0;
+    const minTrainDistSq = minTrainDist * minTrainDist;
+    const trainItems: Array<{
+      id: string;
+      el: HTMLElement;
+      keep: boolean;
+      prio: number;
+      x: number;
+      y: number;
+    }> = [];
+
+    if (projectZoomAndContainer.is25d) {
+      const mlMap = mlMapRef.current;
+      if (mlMap) {
+        for (const [tid, entry] of mlTrainMarkersRef.current.entries()) {
+          const rotEl = entry.marker.getElement().querySelector('[data-train-rot]') as HTMLElement | null;
+          if (!rotEl) continue;
+          const keep = entry.isSelected;
+          const ll = entry.marker.getLngLat();
+          const pt = mlMap.project([ll.lng, ll.lat]);
+          if (pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+          trainItems.push({
+            id: tid,
+            el: rotEl,
+            keep,
+            prio: keep ? 3 : entry.serviceRole === 'express' ? 2 : 1,
+            x: pt.x,
+            y: pt.y,
+          });
+        }
+      }
+    } else {
+      const map = mapRef.current;
+      if (map) {
+        for (const [tid, entry] of trainMarkerByIdRef.current.entries()) {
+          const rotEl = entry.marker.getElement()?.querySelector('[data-train-rot]') as HTMLElement | null;
+          if (!rotEl) continue;
+          const keep = entry.isSelected;
+          const pt = map.latLngToContainerPoint(entry.marker.getLatLng());
+          if (pt.x < -margin || pt.x > w + margin || pt.y < -margin || pt.y > h + margin) continue;
+          trainItems.push({
+            id: tid,
+            el: rotEl,
+            keep,
+            prio: keep ? 3 : entry.serviceRole === 'express' ? 2 : 1,
+            x: pt.x,
+            y: pt.y,
+          });
+        }
+      }
+    }
+
+    if (minTrainDistSq === 0) {
+      for (const t of trainItems) {
+        if (t.el.classList.contains('mf-train-hidden')) {
+          t.el.classList.remove('mf-train-hidden');
+        }
+      }
+    } else {
+      trainItems.sort((a, b) => {
+        if (a.prio !== b.prio) return b.prio - a.prio;
+        return a.id.localeCompare(b.id);
+      });
+      const acceptedTrains: Array<{ x: number; y: number }> = [];
+      for (const t of trainItems) {
+        let hideTrain = false;
+        if (!t.keep) {
+          for (let i = 0; i < acceptedTrains.length; i++) {
+            const dx = t.x - acceptedTrains[i].x;
+            const dy = t.y - acceptedTrains[i].y;
+            if (dx * dx + dy * dy < minTrainDistSq) {
+              hideTrain = true;
+              break;
+            }
+          }
+        }
+        if (!hideTrain) {
+          acceptedTrains.push({ x: t.x, y: t.y });
+        }
+        const alreadyHidden = t.el.classList.contains('mf-train-hidden');
+        if (hideTrain !== alreadyHidden) {
+          t.el.classList.toggle('mf-train-hidden', hideTrain);
+        }
+      }
+    }
+  }, []);
+
+  const scheduleStationLabelLayout = useCallback(() => {
+    if (labelLayoutRafRef.current !== null) return;
+    labelLayoutRafRef.current = window.requestAnimationFrame(() => {
+      labelLayoutRafRef.current = null;
+      runStationLabelLayout();
+    });
+  }, [runStationLabelLayout]);
+
+  useEffect(() => {
+    return () => {
+      if (labelLayoutRafRef.current !== null) {
+        window.cancelAnimationFrame(labelLayoutRafRef.current);
+        labelLayoutRafRef.current = null;
+      }
+    };
   }, []);
 
   const findStationNearContainerPoint = useCallback(
@@ -1947,12 +2384,16 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       return;
     }
     const cur = latestRef.current;
+    const liveMlZoom = Math.max(
+      MIN_CITY_ZOOM,
+      Math.min(MAX_CITY_ZOOM, mlMap.getZoom() + 1)
+    );
     sync25dLinesLayer({
       mlMap,
       lines: cur.lines,
       stations: cur.stations,
-      depots: cur.depots,
-      substations: cur.substations,
+      depots: cur.replayOverlay?.active ? {} : cur.depots,
+      substations: cur.replayOverlay?.active ? {} : cur.substations,
       powerGridReport: cur.powerGridReport,
       activeLineId: cur.activeLineId,
       selection: cur.selection,
@@ -1961,7 +2402,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       activeFaults: cur.activeFaults ?? [],
       hideUiForScreenshot: cur.hideUiForScreenshot,
       trackRenderMode: cur.trackRenderMode,
-      zoomLevel: cur.zoomLevel,
+      zoomLevel: liveMlZoom,
+      replayActive: Boolean(cur.replayOverlay?.active),
       dragStationOverride: dragging25dStationRef.current,
       dragDepotOverride: dragging25dDepotRef.current,
       dragSubstationOverride: dragging25dSubstationRef.current,
@@ -1973,6 +2415,10 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     const group = linesLayerRef.current;
     if (!group) return;
     group.clearLayers();
+    if (latestRef.current.replayOverlay?.active) {
+      // 回放模式改由 renderReplayLayer 獨立繪製單一連續細實線，避免疊加分段線／白邊／股道
+      return;
+    }
 
     const {
       lines: curLines,
@@ -1998,15 +2444,18 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     const isSchematic = curTrackRenderMode === 'schematic';
     const liveZoom = mapRef.current?.getZoom() ?? curZoomLevel;
+    const isFarZoom = liveZoom < 12;
+    const isMidZoom = !isFarZoom && liveZoom < 13.5;
+    lastLineRenderKeyRef.current = `${getZoomLabelTier(liveZoom)}:${Math.round(liveZoom * 2)}`;
     const refCenterLat =
       mapRef.current?.getCenter().lat ??
       CITY_PRESETS[latestRef.current.cityPreset].center.lat;
-    const halfGauge = isSchematic
+    const halfGauge = isSchematic && !isFarZoom
       ? computeHalfGaugeMeters(refCenterLat, liveZoom)
       : 0;
 
     const hitInteractive =
-      curToolMode === 'select' || curToolMode === 'erase';
+      !isFarZoom && (curToolMode === 'select' || curToolMode === 'erase');
 
     const getStationGeoPos = (st: MetroStation): GeoPoint => {
       if (draggingRef.current?.stationId === st.id) {
@@ -2014,6 +2463,64 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       }
       return st.position;
     };
+
+    if (isFarZoom) {
+      // 远景（zoom < 12）：每条线路按连通区段合并为单一连续细实线，无分段、无虚线、无粗白边
+      const slimW = Math.max(
+        1.3,
+        Math.min(2.4, 1.3 + ((liveZoom - 8) / 4) * 1.1)
+      );
+      for (const line of curLines) {
+        const isActive = line.id === curActiveLineId;
+        const lineW = isActive ? slimW + 0.5 : slimW;
+        const opacity =
+          curMapViewMode === 'od-flow' ? 0.5 : isActive ? 1 : 0.9;
+        for (const sec of getLineSections(line)) {
+          const stitched: L.LatLngExpression[] = [];
+          for (let idx = 0; idx < sec.length - 1; idx += 1) {
+            const fromId = sec[idx];
+            const toId = sec[idx + 1];
+            const fromSt = curStations[fromId];
+            const toSt = curStations[toId];
+            if (!fromSt || !toSt) continue;
+            const segMeta = resolveOrientedSegmentMeta(
+              line.segmentMeta,
+              fromId,
+              toId
+            );
+            const dragWp = draggingWaypointRef.current;
+            const activeWaypoints =
+              dragWp &&
+              dragWp.lineId === line.id &&
+              dragWp.fromId === fromId &&
+              dragWp.toId === toId
+                ? dragWp.waypoints
+                : segMeta.waypoints;
+            const curveGeoPts = sampleSegmentCurve(
+              getStationGeoPos(fromSt),
+              getStationGeoPos(toSt),
+              activeWaypoints
+            );
+            for (let k = 0; k < curveGeoPts.length; k++) {
+              if (idx > 0 && k === 0 && stitched.length > 0) continue;
+              stitched.push(convertDisplay(curveGeoPts[k]));
+            }
+          }
+          if (stitched.length >= 2) {
+            L.polyline(stitched, {
+              pane: 'metro-lines-pane',
+              color: line.color,
+              weight: lineW,
+              opacity,
+              lineCap: 'round',
+              lineJoin: 'round',
+              interactive: false,
+            }).addTo(group);
+          }
+        }
+      }
+      return;
+    }
 
     // 选中主变电所时绘制供电覆盖范围与馈线接驳关系
     if (curSelection?.kind === 'substation' && !curHideUi) {
@@ -2087,7 +2594,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       }
     }
 
-    // 绘制车辆段出入段联络线
+    // 绘制车辆段出入段联络线（回放模式只保留正线）
+    if (!latestRef.current.replayOverlay?.active)
     for (const depot of Object.values(curDepots)) {
       if (!depot.connectedStationId) continue;
       const targetSt = curStations[depot.connectedStationId];
@@ -2148,7 +2656,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     >();
     if (isSchematic && networkSchematics.length > 0) {
       const casingWeight =
-        (liveZoom >= 14 ? 2.6 : 1.9) + 2.4;
+        (liveZoom >= 14 ? 2.2 : isMidZoom ? 1.35 : 1.75) + (isMidZoom ? 1.3 : 1.8);
       const casingOpacity = curMapViewMode === 'od-flow' ? 0.35 : 0.8;
 
       // 1) 站台方塊（貼合連續樣條曲線切線）
@@ -2280,7 +2788,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             curOdEval.segments[undirectedSegmentKey(line.id, fromId, toId)];
 
           let strokeColor = line.color;
-          let baseWeight = isActive ? 6 : 4.5;
+          let baseWeight = isMidZoom
+            ? isActive
+              ? 3.8
+              : 2.8
+            : isActive
+            ? 4.8
+            : 3.6;
           let restOpacity = underConstruction
             ? isSelected
               ? 0.85
@@ -2297,15 +2811,15 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
               const lf = segFlow?.loadFactor ?? 0;
               if (lf >= 0.9) {
                 strokeColor = '#e11d48';
-                baseWeight = 7.2;
+                baseWeight = isMidZoom ? 4.8 : 5.8;
                 restOpacity = 0.98;
               } else if (lf >= 0.65) {
                 strokeColor = '#d97706';
-                baseWeight = 6.2;
+                baseWeight = isMidZoom ? 4.1 : 5.0;
                 restOpacity = 0.96;
               } else {
                 strokeColor = '#16a34a';
-                baseWeight = 5.2;
+                baseWeight = isMidZoom ? 3.4 : 4.2;
                 restOpacity = 0.92;
               }
             }
@@ -2336,13 +2850,17 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           const railWeight = isSchematic
             ? liveZoom >= 14
               ? isActive
-                ? 2.7
-                : 2.3
+                ? 2.4
+                : 2.0
+              : isMidZoom
+              ? isActive
+                ? 1.65
+                : 1.35
               : isActive
               ? 2.0
               : 1.7
             : underConstruction
-            ? Math.max(2.6, baseWeight - 1.4)
+            ? Math.max(2.2, baseWeight - 1.0)
             : baseWeight;
 
           const schematicTracks = isSchematic
@@ -2359,13 +2877,13 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             L.polyline(pts, {
               pane: 'metro-lines-pane',
               color: '#ffffff',
-              weight: baseWeight + 5,
+              weight: baseWeight + (isMidZoom ? 2 : 2.8),
               opacity:
                 curMapViewMode === 'od-flow'
                   ? 0.55
                   : underConstruction
-                  ? 0.82
-                  : 0.97,
+                  ? 0.8
+                  : 0.95,
               lineCap: 'round',
               lineJoin: 'round',
               interactive: false,
@@ -2722,6 +3240,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       fadeAnimation: false,
       attributionControl: true,
     });
+    map.getContainer().dataset.mfZoomTier = getZoomLabelTier(startZoom);
 
     const districtsPane = map.createPane('metro-districts-pane');
     districtsPane.style.zIndex = '350';
@@ -2793,6 +3312,19 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
     map.on('move zoom viewreset', () => {
       syncVectorCamera(map);
+      scheduleStationLabelLayout();
+      if (latestRef.current.cameraDimension !== '2.5d') {
+        const z = map.getZoom();
+        const key = `${getZoomLabelTier(z)}:${Math.round(z * 2)}`;
+        if (key !== lastLineRenderKeyRef.current) {
+          lastLineRenderKeyRef.current = key;
+          if (latestRef.current.replayOverlay?.active) {
+            renderReplayLayerRef.current();
+          } else {
+            renderLinesLayer();
+          }
+        }
+      }
     });
 
     map.on('dragstart', () => {
@@ -2813,6 +3345,17 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     map.on('moveend zoomend', () => {
       if (latestRef.current.cameraDimension === '2.5d') return;
       syncVectorCamera(map);
+      scheduleStationLabelLayout();
+      const zEnd = map.getZoom();
+      const keyEnd = `${getZoomLabelTier(zEnd)}:${Math.round(zEnd * 2)}`;
+      if (keyEnd !== lastLineRenderKeyRef.current) {
+        lastLineRenderKeyRef.current = keyEnd;
+        if (latestRef.current.replayOverlay?.active) {
+          renderReplayLayerRef.current();
+        } else {
+          renderLinesLayer();
+        }
+      }
       if (followCameraRef.current.isProgrammaticMove) {
         const now = performance.now();
         if (now - followCameraRef.current.lastUiSyncMs > 600) {
@@ -3769,12 +4312,17 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       cur.mapViewMode,
       cur.realism
     );
+    const liveMlZoom = Math.max(
+      MIN_CITY_ZOOM,
+      Math.min(MAX_CITY_ZOOM, mlMap.getZoom() + 1)
+    );
+    lastLineRenderKeyRef.current = `${getZoomLabelTier(liveMlZoom)}:${Math.round(liveMlZoom * 2)}`;
     sync25dLinesLayer({
       mlMap,
       lines: cur.lines,
       stations: cur.stations,
-      depots: cur.depots,
-      substations: cur.substations,
+      depots: cur.replayOverlay?.active ? {} : cur.depots,
+      substations: cur.replayOverlay?.active ? {} : cur.substations,
       powerGridReport: cur.powerGridReport,
       activeLineId: cur.activeLineId,
       selection: cur.selection,
@@ -3783,7 +4331,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       activeFaults: cur.activeFaults ?? [],
       hideUiForScreenshot: cur.hideUiForScreenshot,
       trackRenderMode: cur.trackRenderMode,
-      zoomLevel: cur.zoomLevel,
+      zoomLevel: liveMlZoom,
+      replayActive: Boolean(cur.replayOverlay?.active),
       dragStationOverride: dragging25dStationRef.current,
       dragDepotOverride: dragging25dDepotRef.current,
       dragSubstationOverride: dragging25dSubstationRef.current,
@@ -3799,7 +4348,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       trackedPassengerState: cur.trackedPassengerState,
       hideUiForScreenshot: cur.hideUiForScreenshot,
     });
-    sync25dReplayLayer(mlMap, cur.replayOverlay);
+    sync25dReplayLayer(mlMap, cur.replayOverlay, liveMlZoom);
     sync25dExtraOverlays();
   }, [sync25dExtraOverlays]);
 
@@ -4003,6 +4552,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
             sync25dAllVectorLayers();
             sync25dAllEntitiesRef.current();
             updateScaleForMlMap(mlMap);
+            scheduleStationLabelLayout();
             runBuildingHeightEnrichment();
           } else if (mapRef.current) {
             syncVectorCamera(mapRef.current);
@@ -4011,6 +4561,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
 
         mlMap.on('move', () => {
           if (latestRef.current.cameraDimension !== '2.5d') return;
+          scheduleStationLabelLayout();
+          const zMl = mlMap.getZoom() + 1;
+          const keyMl = `${getZoomLabelTier(zMl)}:${Math.round(zMl * 2)}`;
+          if (keyMl !== lastLineRenderKeyRef.current) {
+            sync25dAllVectorLayers();
+          }
           updateScaleForMlMap(mlMap);
           if (latestRef.current.layerVisibility.graticule && mlLoadedRef.current) {
             sync25dDistrictsAndGraticule(
@@ -4083,6 +4639,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
           }
           latestRef.current.onSyncFromMap({ lat: c.lat, lng: c.lng }, z);
           updateScaleForMlMap(mlMap);
+          scheduleStationLabelLayout();
           runBuildingHeightEnrichment();
         });
 
@@ -5082,6 +5639,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         const existing = mlTrains.get(sample.trainId);
         if (!existing) {
           const el = document.createElement('div');
+          el.classList.add('mf-ml-train-marker');
           el.innerHTML = buildTrainIconHtml(
             sample.color,
             screenBearing,
@@ -5229,6 +5787,12 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
       }
       }
     }
+    }
+    const activeContainer =
+      curDim === '2.5d' ? mlContainerRef.current : mapRef.current?.getContainer();
+    const activeTier = activeContainer?.dataset.mfZoomTier;
+    if (activeTier === 'far' || activeTier === 'mid') {
+      scheduleStationLabelLayout();
     }
     const targetFollowId = latestRef.current.followingTrainId;
     const followState = followCameraRef.current;
@@ -5419,137 +5983,95 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     syncTrainsLayer,
   ]);
 
-  // 建造順序回放覆蓋層（2D 幽靈虛線預覽 + 沿曲線生長筆刷頭，2.5D 由 sync25dReplayLayer 同步）
-  useEffect(() => {
+  // 建造順序回放覆蓋層（單一連續細實線，無分段、無虛線、無光暈、無筆刷點）
+  const renderReplayLayer = useCallback(() => {
+    const curOverlay = latestRef.current.replayOverlay;
+    const isReplayActive = Boolean(curOverlay?.active);
+    const leafletEl = mapRef.current?.getContainer();
+    if (leafletEl) {
+      if (isReplayActive) {
+        leafletEl.dataset.mfReplay = 'true';
+      } else {
+        delete leafletEl.dataset.mfReplay;
+      }
+    }
+    const mlEl = mlContainerRef.current;
+    if (mlEl) {
+      if (isReplayActive) {
+        mlEl.dataset.mfReplay = 'true';
+      } else {
+        delete mlEl.dataset.mfReplay;
+      }
+    }
+
     const group = replayLayerRef.current;
     if (group) {
       group.clearLayers();
-      if (replayOverlay?.active && cameraDimension !== '2.5d') {
-        if (replayOverlay.showFutureGhost) {
-          for (const seg of replayOverlay.ghostSegments) {
-            const pts = sampleSegmentCurve(
-              seg.fromPos,
-              seg.toPos,
-              seg.waypoints,
-              18
-            );
-            if (pts.length >= 2) {
+      if (curOverlay?.active && latestRef.current.cameraDimension !== '2.5d') {
+        const liveZoom = mapRef.current?.getZoom() ?? latestRef.current.zoomLevel;
+        const strokeWeight = computeReplayStrokeWidth(liveZoom);
+        const convertDisplay = latestRef.current.toDisplay;
+
+        if (curOverlay.showFutureGhost) {
+          for (const gl of curOverlay.ghostLines) {
+            if (gl.points.length >= 2) {
               L.polyline(
-                pts.map((p) => toDisplay(p)),
+                gl.points.map((p) => convertDisplay(p)),
                 {
                   pane: 'metro-replay-pane',
-                  color: seg.color,
-                  weight: 2.2,
-                  opacity: 0.22,
-                  dashArray: '5 5',
+                  color: gl.color,
+                  weight: strokeWeight,
+                  opacity: 0.16,
+                  lineCap: 'round',
+                  lineJoin: 'round',
                   interactive: false,
                 }
               ).addTo(group);
             }
           }
-          for (const st of replayOverlay.ghostStations) {
-            L.circleMarker(toDisplay(st.position), {
-              pane: 'metro-replay-pane',
-              radius: 3.2,
-              color: '#94a3b8',
-              weight: 1.2,
-              fillColor: '#ffffff',
-              fillOpacity: 0.5,
-              opacity: 0.45,
-              interactive: false,
-            }).addTo(group);
-          }
         }
 
-        for (const grow of replayOverlay.growingSegments) {
-          const fullPts = sampleSegmentCurve(
-            grow.fromPos,
-            grow.toPos,
-            grow.waypoints,
-            28
-          );
-          if (fullPts.length < 2) continue;
-          const clamped = Math.max(0, Math.min(1, grow.progress));
-          const segLens: number[] = [];
-          let totalLen = 0;
-          for (let i = 0; i < fullPts.length - 1; i += 1) {
-            const len = Math.hypot(
-              fullPts[i + 1].lng - fullPts[i].lng,
-              fullPts[i + 1].lat - fullPts[i].lat
-            );
-            segLens.push(len);
-            totalLen += len;
-          }
-          const targetLen = totalLen * clamped;
-          let accum = 0;
-          const sliced: GeoPoint[] = [fullPts[0]];
-          let tip: GeoPoint = fullPts[0];
-          for (let i = 0; i < segLens.length; i += 1) {
-            const segLen = segLens[i];
-            if (accum + segLen >= targetLen) {
-              const localT = segLen > 1e-12 ? (targetLen - accum) / segLen : 0;
-              tip = {
-                lat: fullPts[i].lat + (fullPts[i + 1].lat - fullPts[i].lat) * localT,
-                lng: fullPts[i].lng + (fullPts[i + 1].lng - fullPts[i].lng) * localT,
-              };
-              sliced.push(tip);
-              break;
-            }
-            sliced.push(fullPts[i + 1]);
-            tip = fullPts[i + 1];
-            accum += segLen;
-          }
-          if (sliced.length >= 2) {
-            const latLngs = sliced.map((p) => toDisplay(p));
-            L.polyline(latLngs, {
-              pane: 'metro-replay-pane',
-              color: grow.color,
-              weight: 11,
-              opacity: 0.28,
-              lineCap: 'round',
-              lineJoin: 'round',
-              interactive: false,
-            }).addTo(group);
-            L.polyline(latLngs, {
-              pane: 'metro-replay-pane',
-              color: grow.color,
-              weight: 4.8,
-              opacity: 0.96,
-              dashArray: grow.isPlanned ? '6 5' : undefined,
-              lineCap: 'round',
-              lineJoin: 'round',
-              interactive: false,
-            }).addTo(group);
-          }
-          if (clamped > 0.02 && clamped < 0.995) {
-            L.circleMarker(toDisplay(tip), {
-              pane: 'metro-replay-pane',
-              radius: 9,
-              color: grow.color,
-              weight: 0,
-              fillColor: grow.color,
-              fillOpacity: 0.28,
-              interactive: false,
-            }).addTo(group);
-            L.circleMarker(toDisplay(tip), {
-              pane: 'metro-replay-pane',
-              radius: 5.5,
-              color: grow.color,
-              weight: 2.8,
-              fillColor: '#ffffff',
-              fillOpacity: 1,
-              interactive: false,
-            }).addTo(group);
+        for (const cl of curOverlay.continuousLines) {
+          if (cl.points.length >= 2) {
+            L.polyline(
+              cl.points.map((p) => convertDisplay(p)),
+              {
+                pane: 'metro-replay-pane',
+                color: cl.color,
+                weight: strokeWeight,
+                opacity: 1,
+                lineCap: 'round',
+                lineJoin: 'round',
+                interactive: false,
+              }
+            ).addTo(group);
           }
         }
       }
     }
 
     const mlMap = mlMapRef.current;
-    if (mlMap && mlLoadedRef.current && cameraDimension === '2.5d') {
-      sync25dReplayLayer(mlMap, replayOverlay);
+    if (mlMap && mlLoadedRef.current && latestRef.current.cameraDimension === '2.5d') {
+      const liveMlZoom = Math.max(
+        MIN_CITY_ZOOM,
+        Math.min(MAX_CITY_ZOOM, mlMap.getZoom() + 1)
+      );
+      sync25dReplayLayer(mlMap, curOverlay, liveMlZoom);
     }
-  }, [replayOverlay, cameraDimension, toDisplay]);
+  }, []);
+
+  useEffect(() => {
+    renderReplayLayerRef.current = renderReplayLayer;
+  }, [renderReplayLayer]);
+
+  useEffect(() => {
+    renderReplayLayer();
+    if (cameraDimension === '2.5d') {
+      sync25dAllEntitiesRef.current();
+    } else {
+      renderLinesLayer();
+    }
+  }, [replayOverlay, cameraDimension, toDisplay, renderReplayLayer, renderLinesLayer]);
 
   // 同步车站节点 Marker（持久化实例以保证拖拽丝滑不中断，并响应当前工具模式）
   useEffect(() => {
@@ -5738,6 +6260,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         }
       }
     }
+    scheduleStationLabelLayout();
   }, [
     stations,
     stationLineMembership,
@@ -5747,6 +6270,7 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
     brushVisual,
     toDisplay,
     renderLinesLayer,
+    scheduleStationLabelLayout,
   ]);
 
   // 同步车辆段 / 停车场 Marker（支持拖拽、橡皮擦删除、画笔拉线接驳正线）
@@ -5877,7 +6401,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         marker.dragging?.disable();
       }
     }
-  }, [depots, lines, selection, toolMode, brushVisual, toDisplay, renderLinesLayer]);
+    scheduleStationLabelLayout();
+  }, [depots, lines, selection, toolMode, brushVisual, toDisplay, renderLinesLayer, scheduleStationLabelLayout]);
 
   // 同步主变电所 Marker（支持拖拽、橡皮擦删除、点击查看负荷与连线线路）
   useEffect(() => {
@@ -5976,9 +6501,11 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         marker.dragging?.disable();
       }
     }
+    scheduleStationLabelLayout();
   }, [
     powerGridReport,
     renderLinesLayer,
+    scheduleStationLabelLayout,
     selection,
     substations,
     toDisplay,
@@ -6429,7 +6956,8 @@ export const LeafletBlueprintMap: React.FC<LeafletBlueprintMapProps> = ({
         }
       }
     }
-  }, [sync25dLinesWithDrag]);
+    scheduleStationLabelLayout();
+  }, [scheduleStationLabelLayout, sync25dLinesWithDrag]);
 
   sync25dAllEntitiesRef.current = sync25dEntityMarkers;
 

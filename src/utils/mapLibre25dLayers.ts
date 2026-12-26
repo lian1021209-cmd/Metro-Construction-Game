@@ -464,9 +464,8 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
       layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
       paint: {
         'line-color': ['get', 'color'],
-        'line-width': 2.2,
-        'line-opacity': 0.22,
-        'line-dasharray': [2.2, 2.2],
+        'line-width': ['coalesce', ['get', 'width'], 2.2],
+        'line-opacity': 0.16,
       },
     });
   }
@@ -514,8 +513,8 @@ export function ensure25dMetroSourcesAndLayers(mlMap: MapLibreMap): void {
       layout: { visibility: 'none', 'line-cap': 'round', 'line-join': 'round' },
       paint: {
         'line-color': ['get', 'color'],
-        'line-width': 4.8,
-        'line-opacity': 0.96,
+        'line-width': ['coalesce', ['get', 'width'], 2.2],
+        'line-opacity': 1,
       },
     });
   }
@@ -700,6 +699,7 @@ export function sync25dLinesLayer(params: {
   hideUiForScreenshot: boolean;
   trackRenderMode?: TrackRenderMode;
   zoomLevel?: number;
+  replayActive?: boolean;
   dragStationOverride?: { stationId: string; position: GeoPoint } | null;
   dragDepotOverride?: { depotId: string; position: GeoPoint } | null;
   dragSubstationOverride?: { substationId: string; position: GeoPoint } | null;
@@ -725,13 +725,23 @@ export function sync25dLinesLayer(params: {
     hideUiForScreenshot,
     trackRenderMode = 'simple',
     zoomLevel,
+    replayActive = false,
     dragStationOverride,
     dragDepotOverride,
     dragSubstationOverride,
     dragWaypointOverride,
   } = params;
+  if (replayActive) {
+    // 回放模式由 sync25dReplayLayer 獨立繪製單一連續細實線，避免疊加分段線／白邊／股道
+    setSourceData(mlMap, SRC_SUBSTATION_COV, EMPTY_FC);
+    setSourceData(mlMap, SRC_PLATFORMS, EMPTY_FC);
+    setSourceData(mlMap, SRC_LINES, EMPTY_FC);
+    return;
+  }
   const isSchematic = trackRenderMode === 'schematic';
   const effectiveZoom = zoomLevel ?? Math.max(10, Math.min(18, mlMap.getZoom() + 1));
+  const isFarZoom = effectiveZoom < 12;
+  const isMidZoom = !isFarZoom && effectiveZoom < 13.5;
   const refCenter = mlMap.getCenter();
   const halfGaugeMeters = computeHalfGaugeMeters(refCenter.lat, effectiveZoom);
 
@@ -740,9 +750,9 @@ export function sync25dLinesLayer(params: {
       ? dragStationOverride.position
       : st.position;
 
-  // 1. 变电所覆盖圈与馈线
+  // 1. 变电所覆盖圈与馈线（远景只保留线路与地图）
   const subCovFeatures: GeoJSON.Feature[] = [];
-  if (selection?.kind === 'substation' && !hideUiForScreenshot) {
+  if (!isFarZoom && selection?.kind === 'substation' && !hideUiForScreenshot) {
     const selSub = substations[selection.substationId];
     if (selSub) {
       const subPos =
@@ -824,6 +834,74 @@ export function sync25dLinesLayer(params: {
 
   // 2. 轨道段 + 车辆段联络线
   const lineFeatures: GeoJSON.Feature[] = [];
+  const platformFeatures: GeoJSON.Feature[] = [];
+
+  if (isFarZoom) {
+    // 远景（zoom < 12）：每条线路按连通区段合并为单一连续细实线，无分段、无虚线、无粗白边
+    const slimWidth = Math.max(
+      1.3,
+      Math.min(2.4, 1.3 + ((effectiveZoom - 8) / 4) * 1.1)
+    );
+    for (const line of lines) {
+      const isActive = line.id === activeLineId;
+      const lineW = isActive ? slimWidth + 0.5 : slimWidth;
+      const opacity =
+        mapViewMode === 'od-flow' ? 0.5 : isActive ? 1 : 0.9;
+      for (const sec of getLineSections(line)) {
+        const stitched: number[][] = [];
+        for (let idx = 0; idx < sec.length - 1; idx += 1) {
+          const fromId = sec[idx];
+          const toId = sec[idx + 1];
+          const fromSt = stations[fromId];
+          const toSt = stations[toId];
+          if (!fromSt || !toSt) continue;
+          const segMeta = resolveOrientedSegmentMeta(
+            line.segmentMeta,
+            fromId,
+            toId
+          );
+          const activeWaypoints =
+            dragWaypointOverride &&
+            dragWaypointOverride.lineId === line.id &&
+            dragWaypointOverride.fromId === fromId &&
+            dragWaypointOverride.toId === toId
+              ? dragWaypointOverride.waypoints
+              : segMeta.waypoints;
+          const curveGeoPts = sampleSegmentCurve(
+            getStationPos(fromSt),
+            getStationPos(toSt),
+            activeWaypoints
+          );
+          for (let k = 0; k < curveGeoPts.length; k++) {
+            if (idx > 0 && k === 0 && stitched.length > 0) continue;
+            stitched.push([curveGeoPts[k].lng, curveGeoPts[k].lat]);
+          }
+        }
+        if (stitched.length >= 2) {
+          lineFeatures.push({
+            type: 'Feature',
+            properties: {
+              kind: 'core',
+              dashKind: 'solid',
+              color: line.color,
+              width: lineW,
+              opacity,
+            },
+            geometry: { type: 'LineString', coordinates: stitched },
+          });
+        }
+      }
+    }
+    setSourceData(mlMap, SRC_PLATFORMS, {
+      type: 'FeatureCollection',
+      features: platformFeatures,
+    });
+    setSourceData(mlMap, SRC_LINES, {
+      type: 'FeatureCollection',
+      features: lineFeatures,
+    });
+    return;
+  }
 
   for (const depot of Object.values(depots)) {
     if (!depot.connectedStationId) continue;
@@ -846,8 +924,8 @@ export function sync25dLinesLayer(params: {
       type: 'Feature',
       properties: {
         kind: 'casing',
-        width: isDepotSel ? 7 : 5.5,
-        opacity: mapViewMode === 'od-flow' ? 0.55 : 0.9,
+        width: isDepotSel ? 5.2 : 4,
+        opacity: mapViewMode === 'od-flow' ? 0.55 : 0.85,
       },
       geometry: { type: 'LineString', coordinates: coords },
     });
@@ -857,14 +935,12 @@ export function sync25dLinesLayer(params: {
         kind: 'core',
         dashKind: 'planned',
         color: isDepotSel ? '#0284c7' : '#64748b',
-        width: 2.8,
+        width: 2.2,
         opacity: mapViewMode === 'od-flow' ? 0.45 : 0.9,
       },
       geometry: { type: 'LineString', coordinates: coords },
     });
   }
-
-  const platformFeatures: GeoJSON.Feature[] = [];
 
   if (isSchematic) {
     const schematics = buildNetworkTrackSchematics({
@@ -874,8 +950,8 @@ export function sync25dLinesLayer(params: {
       getStationPos,
       dragWaypointOverride,
     });
-    const railWidth = effectiveZoom >= 14 ? 2.5 : 1.9;
-    const casingWidth = railWidth + 2.4;
+    const railWidth = effectiveZoom >= 14 ? 2.2 : isMidZoom ? 1.35 : 1.75;
+    const casingWidth = railWidth + (isMidZoom ? 1.3 : 1.8);
 
     for (const sc of schematics) {
       const line = lines.find((l) => l.id === sc.lineId);
@@ -1197,7 +1273,13 @@ export function sync25dLinesLayer(params: {
             odEvaluation.segments[undirectedSegmentKey(line.id, fromId, toId)];
 
           let strokeColor = line.color;
-          let baseWeight = isActive ? 6 : 4.5;
+          let baseWeight = isMidZoom
+            ? isActive
+              ? 3.8
+              : 2.8
+            : isActive
+            ? 4.8
+            : 3.6;
           let restOpacity = underConstruction
             ? isSelected
               ? 0.85
@@ -1214,15 +1296,15 @@ export function sync25dLinesLayer(params: {
               const lf = segFlow?.loadFactor ?? 0;
               if (lf >= 0.9) {
                 strokeColor = '#e11d48';
-                baseWeight = 7.2;
+                baseWeight = isMidZoom ? 4.8 : 5.8;
                 restOpacity = 0.98;
               } else if (lf >= 0.65) {
                 strokeColor = '#d97706';
-                baseWeight = 6.2;
+                baseWeight = isMidZoom ? 4.1 : 5.0;
                 restOpacity = 0.96;
               } else {
                 strokeColor = '#16a34a';
-                baseWeight = 5.2;
+                baseWeight = isMidZoom ? 3.4 : 4.2;
                 restOpacity = 0.92;
               }
             }
@@ -1258,13 +1340,13 @@ export function sync25dLinesLayer(params: {
             type: 'Feature',
             properties: {
               kind: 'casing',
-              width: baseWeight + 5,
+              width: baseWeight + (isMidZoom ? 2 : 2.8),
               opacity:
                 mapViewMode === 'od-flow'
                   ? 0.55
                   : underConstruction
-                  ? 0.82
-                  : 0.98,
+                  ? 0.8
+                  : 0.96,
             },
             geometry: { type: 'LineString', coordinates: coords },
           });
@@ -1615,9 +1697,20 @@ function slicePolylineByFraction(
   return { sliced: pts, tip: pts[pts.length - 1] };
 }
 
+export function computeReplayStrokeWidth(zoom: number): number {
+  if (zoom < 12) {
+    return Math.max(1.3, Math.min(2.4, 1.3 + ((zoom - 8) / 4) * 1.1));
+  }
+  if (zoom < 13.5) {
+    return 2.4 + ((zoom - 12) / 1.5) * 0.6;
+  }
+  return Math.min(3.8, 3.0 + ((zoom - 13.5) / 3) * 0.8);
+}
+
 export function sync25dReplayLayer(
   mlMap: MapLibreMap,
-  replayOverlay: ReplayOverlayState | null | undefined
+  replayOverlay: ReplayOverlayState | null | undefined,
+  zoomLevel?: number
 ): void {
   if (!mlMap.getSource(SRC_REPLAY)) return;
   if (!replayOverlay || !replayOverlay.active) {
@@ -1625,55 +1718,34 @@ export function sync25dReplayLayer(
     return;
   }
 
+  const effectiveZoom = zoomLevel ?? Math.max(8, Math.min(18, mlMap.getZoom() + 1));
+  const strokeWidth = computeReplayStrokeWidth(effectiveZoom);
   const features: GeoJSON.Feature[] = [];
 
   if (replayOverlay.showFutureGhost) {
-    for (const seg of replayOverlay.ghostSegments) {
-      const pts = sampleSegmentCurve(seg.fromPos, seg.toPos, seg.waypoints, 18);
-      if (pts.length >= 2) {
+    for (const gl of replayOverlay.ghostLines) {
+      if (gl.points.length >= 2) {
         features.push({
           type: 'Feature',
-          properties: { kind: 'ghost-line', color: seg.color },
+          properties: { kind: 'ghost-line', color: gl.color, width: strokeWidth },
           geometry: {
             type: 'LineString',
-            coordinates: pts.map((p) => [p.lng, p.lat]),
+            coordinates: gl.points.map((p) => [p.lng, p.lat]),
           },
         });
       }
     }
-    for (const st of replayOverlay.ghostStations) {
-      features.push({
-        type: 'Feature',
-        properties: { kind: 'ghost-pt' },
-        geometry: {
-          type: 'Point',
-          coordinates: [st.position.lng, st.position.lat],
-        },
-      });
-    }
   }
 
-  for (const grow of replayOverlay.growingSegments) {
-    const fullPts = sampleSegmentCurve(grow.fromPos, grow.toPos, grow.waypoints, 28);
-    const { sliced, tip } = slicePolylineByFraction(fullPts, grow.progress);
-    if (sliced.length >= 2) {
-      const coords = sliced.map((p) => [p.lng, p.lat]);
+  for (const cl of replayOverlay.continuousLines) {
+    if (cl.points.length >= 2) {
       features.push({
         type: 'Feature',
-        properties: { kind: 'glow', color: grow.color },
-        geometry: { type: 'LineString', coordinates: coords },
-      });
-      features.push({
-        type: 'Feature',
-        properties: { kind: 'core', color: grow.color },
-        geometry: { type: 'LineString', coordinates: coords },
-      });
-    }
-    if (tip && grow.progress > 0.02 && grow.progress < 0.995) {
-      features.push({
-        type: 'Feature',
-        properties: { kind: 'brush', color: grow.color },
-        geometry: { type: 'Point', coordinates: [tip.lng, tip.lat] },
+        properties: { kind: 'core', color: cl.color, width: strokeWidth },
+        geometry: {
+          type: 'LineString',
+          coordinates: cl.points.map((p) => [p.lng, p.lat]),
+        },
       });
     }
   }
